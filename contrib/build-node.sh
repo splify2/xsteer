@@ -68,4 +68,7 @@ for arch do
     test "$(docker image inspect "$tag" --format '{{.Architecture}}')" = "$arch"
     docker save -o "dist/xsteer-node-$arch.tar" "$tag"
     (cd dist && sha256sum "xsteer-node-$arch.tar" > "xsteer-node-$arch.tar.sha256")
+    tar -czf "dist/xsteer-node-$arch-install.tar.gz" install.sh compose.yaml compose.off.yaml \
+        -C dist "xsteer-node-$arch.tar" "xsteer-node-$arch.tar.sha256"
+    (cd dist && sha256sum "xsteer-node-$arch-install.tar.gz" > "xsteer-node-$arch-install.tar.gz.sha256")
 done
