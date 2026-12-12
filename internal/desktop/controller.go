@@ -1,0 +1,215 @@
+package desktop
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/splify2/xsteer/client"
+	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/tun"
+)
+
+const ServiceName = "XsteerTunnel"
+
+type Command struct {
+	Action  string
+	Profile *Profile `json:",omitempty"`
+}
+
+type PathState struct {
+	Slowdown string
+	Reroute  string
+}
+
+type Status struct {
+	Active, Connected, Stopping        bool
+	Endpoint, Transport, Cipher, Error string
+	Path                               PathState
+	MTU                                int
+	Sent, Received                     uint64
+	Log                                []string
+}
+
+type Runner func(context.Context, Profile, *Controller) error
+
+// Один туннель на машину. Пока очистка не закончена, новый запуск запрещён.
+type Controller struct {
+	mu      sync.Mutex
+	run     Runner
+	status  Status
+	cancel  context.CancelFunc
+	done    chan struct{}
+	current *client.Client
+	full    bool
+}
+
+func NewController(run Runner) *Controller { return &Controller{run: run} }
+
+func (c *Controller) Ready(live *client.Client) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.current = live
+}
+func (c *Controller) Negotiated(i client.StreamInfo) {
+	c.mu.Lock()
+	c.status.Transport = i.Transport
+	c.status.Cipher = i.Cipher
+	c.mu.Unlock()
+	if i.Channel.Mask != 0 {
+		c.Logf("xsteer 2, %s, X25519 + ML-KEM-768, маска 0x%02x, хаб %s до %s",
+			i.Transport, i.Channel.Mask, conf.KeyFP(i.Channel.Peer.Key), date(i.Channel.Peer.End))
+	}
+}
+
+func (c *Controller) Logf(format string, args ...any) {
+	line := fmt.Sprintf(format, args...)
+	if len(line) > 512 {
+		line = line[:512]
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.status.Log = append(c.status.Log, time.Now().Format("15:04:05")+"  "+line)
+	if len(c.status.Log) > 80 {
+		c.status.Log = c.status.Log[1:]
+	}
+}
+
+func (c *Controller) Snapshot() Status {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st := c.status
+	st.Log = append([]string(nil), st.Log...)
+	if c.current != nil {
+		live := c.current.StateNow()
+		st.Connected = live.Up && (!c.full || c.current.DefaultRouteActive()) && !st.Stopping
+		st.MTU, st.Sent, st.Received = live.MTU, live.TXBytes, live.RXBytes
+	}
+	return st
+}
+
+func (c *Controller) start(parent context.Context, p Profile) error {
+	_, s, e := p.TunnelConfig()
+	if e != nil {
+		return e
+	}
+	s.Wipe()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cancel != nil || parent.Err() != nil {
+		return errors.New("туннель уже запущен или служба останавливается")
+	}
+	ctx, cancel := context.WithCancel(parent)
+	c.cancel = cancel
+	c.done = make(chan struct{})
+	c.full = p.Policy.Full
+	c.status = Status{Active: true, Endpoint: p.Nodes[p.Selected].Endpoint}
+	go func() {
+		defer cancel()
+		err := c.run(ctx, p, c)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.cancel = nil
+		c.current = nil
+		c.status.Active = false
+		c.status.Stopping = false
+		if err != nil && !errors.Is(err, context.Canceled) {
+			c.status.Error = err.Error()
+		}
+		close(c.done)
+	}()
+	return nil
+}
+
+func (c *Controller) Stop() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cancel != nil {
+		c.status.Stopping = true
+		c.cancel()
+		return c.done
+	}
+	done := make(chan struct{})
+	close(done)
+	return done
+}
+
+func (c *Controller) Handle(ctx context.Context, cmd Command) Status {
+	var e error
+	switch {
+	case cmd.Action == "status" && cmd.Profile == nil:
+	case cmd.Action == "stop" && cmd.Profile == nil:
+		c.Stop()
+	case cmd.Action == "start" && cmd.Profile != nil:
+		e = c.start(ctx, *cmd.Profile)
+	default:
+		e = errors.New("неизвестная команда службы")
+	}
+	st := c.Snapshot()
+	if e != nil {
+		st.Error = e.Error()
+	}
+	return st
+}
+
+// Явная граница сообщения исключает неограниченное чтение из канала.
+const frameLimit = 128 << 10
+
+func writeMessage(w io.Writer, v any) error {
+	b, e := json.Marshal(v)
+	if e != nil {
+		return e
+	}
+	defer clear(b)
+	if len(b) > frameLimit {
+		return errors.New("слишком большое сообщение")
+	}
+	if _, e = w.Write(binary.BigEndian.AppendUint32(nil, uint32(len(b)))); e != nil {
+		return e
+	}
+	_, e = w.Write(b)
+	return e
+}
+func readMessage(r io.Reader, v any) error {
+	var size [4]byte
+	if _, e := io.ReadFull(r, size[:]); e != nil {
+		return e
+	}
+	n := binary.BigEndian.Uint32(size[:])
+	if n == 0 || n > frameLimit {
+		return errors.New("неверная длина сообщения")
+	}
+	b := make([]byte, n)
+	defer clear(b)
+	if _, e := io.ReadFull(r, b); e != nil {
+		return e
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if e := dec.Decode(v); e != nil {
+		return e
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return errors.New("лишние данные")
+	}
+	return nil
+}
+
+func (c *Controller) runClient(ctx context.Context, cfg *conf.Conf, sec *conf.Secrets, dev tun.Device, full, kill bool, control Control) error {
+	var streamState func(int)
+	if d, ok := dev.(interface{ StreamState(int) }); ok {
+		streamState = d.StreamState
+	}
+	return client.Run(ctx, client.Options{
+		StreamState: streamState,
+		Conf:        cfg, Sec: sec, Stream: true, Managed: true, GuardDefault: full, KeepDefaultRoute: kill, FixedEndpoint: true,
+		Conns: 1, Devs: []tun.Device{dev}, ExternalDeviceOwner: true, AESPreferred: true,
+		DialControl: control, Ready: c.Ready, Logf: c.Logf, Negotiated: c.Negotiated,
+	})
+}

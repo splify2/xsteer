@@ -1,783 +1,327 @@
-//go:build windows
-
-// xsteer-gui — управляющий интерфейс для Windows.
-//
-// ЧТО ЭТО И ЧЕГО НЕ ДЕЛАЕТ. Это тонкая оболочка над xsteer.exe, а не второй клиент: сам туннель
-// по-прежнему ведёт xsteer.exe, а окно показывает список конфигураций, поднимает и снимает
-// выбранную и рисует её состояние. Так у десктопного человека появляется то, ради чего ставят
-// WireGuard именно с интерфейсом: список туннелей, кнопка «подключить» и видимое состояние — без
-// командной строки и без запоминания ключей.
-//
-// РАСКЛАДКА ВЗЯТА С AmneziaWG, и намеренно: человек, у которого он уже стоит, не должен здесь
-// ничего изучать заново. Отсюда две закладки (туннели и журнал), разбор конфигурации на понятные
-// поля в двух рамках («Интерфейс» и «Пир») вместо простыни текста, правка в отдельном окне по
-// кнопке, а не вечно открытый редактор, и список слева с точкой состояния у каждого туннеля.
-//
-// ПОЧЕМУ walk. Тот же набор (lxn/walk поверх Win32), на котором сделан менеджер WireGuard для
-// Windows: родные элементы управления, без своего рантайма и без Electron. Манифест (общие
-// элементы управления v6 и требование прав администратора) вшит ресурсом — без прав не создать
-// устройство Wintun, без манифеста walk не поднимет окно.
-//
-// ОДИН ТУННЕЛЬ ЗА РАЗ. Полный туннель по определению один: два маршрута по умолчанию не уживаются.
-// Поэтому подключение нового сначала снимает прежний — как и в WireGuard.
+// Окно работает от имени пользователя. Только служба управляет Wintun.
 package main
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
 	"fmt"
 	"image"
 	_ "image/png"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
-	"sync"
-	"syscall"
 	"time"
 
 	"github.com/lxn/walk"
-	dcl "github.com/lxn/walk/declarative"
+	d "github.com/lxn/walk/declarative"
+	"github.com/splify2/xsteer/internal/desktop"
 )
 
-// rsrc_windows_amd64.syso несёт манифест и значок .exe. Он лежит в репозитории готовым, чтобы
-// обычная `go build` его подхватила без внешних инструментов. Пересоздать при смене манифеста:
-//
-//go:generate go run github.com/akavel/rsrc@v0.10.2 -manifest xsteer-gui.exe.manifest -ico xsteer.ico -o rsrc_windows_amd64.syso
+//go:generate go run github.com/akavel/rsrc@v0.10.2 -arch amd64 -manifest xsteer-gui.exe.manifest -ico xsteer.ico -o rsrc_windows_amd64.syso
+//go:generate go run github.com/akavel/rsrc@v0.10.2 -arch arm64 -manifest xsteer-gui.exe.manifest -ico xsteer.ico -o rsrc_windows_arm64.syso
 
 //go:embed xsteer.png
 var iconPNG []byte
 
-// Цвета точки состояния: зелёная — несёт трафик, жёлтая — поднимается, серая — снят.
-var (
-	colorUp      = walk.RGB(0x2e, 0xa0, 0x43)
-	colorPending = walk.RGB(0xc8, 0x8a, 0x00)
-	colorDown    = walk.RGB(0x88, 0x88, 0x88)
-)
+// Открытый ключ издателя и монотонный номер сборки задаёт сборочный скрипт.
+var UpdateKey string
+var Build = "0"
 
-// state — то, что xsteer.exe пишет в файл по ключу --state. Копия полей из client.State: тянуть
-// пакет client в интерфейс ради семи полей не стоит.
-type state struct {
-	Up           bool   `json:"up"`
-	Device       string `json:"device"`
-	Conns        int    `json:"conns"`
-	MTU          int    `json:"mtu"`
-	Hub          string `json:"hub"`
-	HandshakeAge int64  `json:"handshake_age"`
-	TXBytes      uint64 `json:"tx_bytes"`
-	RXBytes      uint64 `json:"rx_bytes"`
+type app struct {
+	mw                                           *walk.MainWindow
+	tray                                         *walk.NotifyIcon
+	tabs                                         *walk.TabWidget
+	title, summary, detail, routeState, activity *walk.Label
+	connect, stopJob                             *walk.PushButton
+	profiles, nodes, transport                   *walk.ComboBox
+	link, root, label, key, routes, host, hash   *walk.LineEdit
+	children, kill, auto, login                  *walk.CheckBox
+	scope, running                               *walk.ComboBox
+	apps                                         *walk.ListBox
+	hint                                         *walk.TextLabel
+	addExe, fromFile, refreshExe, removeExe      *walk.PushButton
+	paths, processPaths                          []string
+	info, results, log                           lines
+	store                                        desktop.Store
+	vault                                        desktop.Vault
+	report                                       desktop.Report
+	state                                        desktop.Status
+	changing, online, first, autostart, modern   bool
+	cancel                                       context.CancelFunc
 }
 
-// app держит всё изменяемое состояние окна в одном месте: так проще рассуждать о том, что
-// трогается из таймера, а что — из обработчиков кнопок (всё через mw.Synchronize, в одном потоке).
-type app struct {
-	mw   *walk.MainWindow
-	ni   *walk.NotifyIcon
-	tabs *walk.TabWidget
-	list *walk.ListBox
+func row(w ...d.Widget) d.Widget {
+	return d.Composite{Layout: d.HBox{MarginsZero: true, Spacing: 9}, Children: w}
+}
+func label(s string) d.Widget { return d.Label{Text: s, MinSize: d.Size{Width: 115}} }
+func button(s string, f func()) d.Widget {
+	return d.PushButton{Text: s, OnClicked: f, MinSize: d.Size{Width: 96, Height: 30}}
+}
+func page(title string, w ...d.Widget) d.TabPage {
+	return d.TabPage{Title: title, Layout: d.VBox{Spacing: 12, Margins: d.Margins{Left: 18, Right: 18, Top: 18, Bottom: 18}}, Children: w}
+}
+func head(s string) d.Widget {
+	return d.Label{Text: s, Font: d.Font{Family: "Segoe UI", PointSize: 12, Bold: true}}
+}
 
-	// Рамка «Интерфейс»: заголовок несёт имя туннеля, как в эталоне.
-	gbIface *walk.GroupBox
-	dot     *walk.Label
-	stState *walk.Label
-	stPub   *walk.TextLabel
-	stMTU   *walk.Label
-	stAddrs *walk.Label
-	stDNS   *walk.Label
-	stShake *walk.Label
-	stMove  *walk.Label
+// Для вывода используем список. В Wine многострочный EDIT при замене
+// диагностического текста целиком мог аварийно завершать процесс.
+type lines struct {
+	view *walk.ListBox
+	text string
+}
 
-	// Рамка «Пир».
-	pPub     *walk.TextLabel
-	pAllowed *walk.TextLabel
-	pServer  *walk.Label
+func (l *lines) Text() string { return l.text }
+func (l *lines) SetText(s string) {
+	if s == l.text {
+		return
+	}
+	l.text = s
+	var model []string
+	for _, line := range strings.Split(s, "\r\n") {
+		r := []rune(line)
+		for len(r) > 82 {
+			cut := 82
+			for cut > 35 && r[cut] != ' ' {
+				cut--
+			}
+			if cut == 35 {
+				cut = 82
+			}
+			model = append(model, string(r[:cut]))
+			r = r[cut:]
+		}
+		model = append(model, string(r))
+	}
+	l.view.SetModel(model)
+}
+func output(to *lines) d.Widget {
+	return d.ListBox{AssignTo: &to.view, StretchFactor: 1, Font: d.Font{Family: "Consolas", PointSize: 10}, ToolTipText: "Двойной щелчок копирует весь текст", OnItemActivated: func() { walk.Clipboard().SetText(to.text) }}
+}
 
-	btnToggle *walk.PushButton
-	btnEdit   *walk.PushButton
-	logView   *walk.TextEdit
-
-	names    []string // имена туннелей в порядке списка
-	confDir  string
-	stateDir string
-	exeDir   string
-	logSize  int64 // сколько журнала уже показано, чтобы не перерисовывать зря
-
-	mu     sync.Mutex
-	active string    // имя поднятого туннеля, пусто — ничего не поднято
-	cmd    *exec.Cmd // процесс xsteer.exe активного туннеля
+func (a *app) window(icon *walk.Icon) error {
+	return (d.MainWindow{
+		AssignTo: &a.mw, Title: "xsteer", Icon: icon,
+		Font:    d.Font{Family: "Segoe UI", PointSize: 10},
+		MinSize: d.Size{Width: 740, Height: 555}, Size: d.Size{Width: 825, Height: 635},
+		Layout: d.VBox{Spacing: 12, Margins: d.Margins{Left: 21, Right: 21, Top: 16, Bottom: 12}},
+		Children: []d.Widget{
+			row(d.Label{AssignTo: &a.title, Text: "xsteer", Font: d.Font{Family: "Segoe UI", PointSize: 21, Bold: true}}, d.HSpacer{},
+				d.PushButton{AssignTo: &a.connect, Text: "Подключить", MinSize: d.Size{Width: 170, Height: 43}, OnClicked: a.toggle}),
+			d.Label{AssignTo: &a.summary, Text: "Проверяем службу…"},
+			d.TabWidget{AssignTo: &a.tabs, StretchFactor: 1, Pages: []d.TabPage{
+				page("Подключение",
+					head("Сеть и нода"),
+					row(label("Профиль"), d.ComboBox{AssignTo: &a.profiles, StretchFactor: 5}, button("Добавить", func() { a.tabs.SetCurrentIndex(1) }), button("Удалить", a.remove)),
+					row(label("Нода"), d.ComboBox{AssignTo: &a.nodes, StretchFactor: 5}, button("Сравнить", func() { a.tabs.SetCurrentIndex(3) })),
+					row(label("Транспорт"), d.ComboBox{AssignTo: &a.transport, Model: []string{"Авто · QUIC, затем TCP", "TCP", "QUIC"}}, d.HSpacer{}),
+					d.Label{AssignTo: &a.detail, Text: "Добавьте профиль в разделе «Доступ»."},
+					d.Label{AssignTo: &a.routeState, Text: "Замедление и перестроение маршрута — нет данных"},
+					d.VSpacer{},
+					row(d.CheckBox{AssignTo: &a.login, Text: "Открывать xsteer при входе в Windows", OnClicked: a.onLogin}, d.HSpacer{}),
+					row(d.CheckBox{AssignTo: &a.auto, Text: "Подключать выбранный профиль при запуске", OnClicked: a.onAuto}, d.HSpacer{})),
+				page("Доступ",
+					head("Добавить сеть"),
+					row(label("Имя"), d.LineEdit{AssignTo: &a.label, MaxLength: 48, CueBanner: "Можно оставить пустым"}),
+					row(label("Ссылка"), d.LineEdit{AssignTo: &a.link, MaxLength: 16384, PasswordMode: true, CueBanner: "xsboot:// или xs://"}, button("Добавить", a.importLink), button("Файл или QR", a.importFile)),
+					row(label("Корень CA"), d.LineEdit{AssignTo: &a.root, MaxLength: 90, CueBanner: "Публичный ключ в base64 для сверки или импорта"}, button("Из файла", a.importRoot)),
+					head("Устройство выбранного профиля"),
+					row(label("Открытый ключ"), d.LineEdit{AssignTo: &a.key, ReadOnly: true}, button("Копировать", func() { walk.Clipboard().SetText(a.key.Text()) })),
+					output(&a.info),
+					row(button("Регистрация / продление", a.enroll), button("Получить отзывы", a.revokeList), button("Заблокировать здесь", a.revoke), d.HSpacer{})),
+				a.tunnelPage(),
+				page("Проверка",
+					row(label("Имя для xdns"), d.LineEdit{AssignTo: &a.host, Text: "example.com", MaxLength: 253}),
+					row(label("Объект xdown"), d.LineEdit{AssignTo: &a.hash, CueBanner: "SHA-256 тестовой публикации, иначе загрузка пропускается", MaxLength: 64}),
+					d.TextLabel{MinSize: d.Size{Width: 580}, Text: "Проверка занимает слот туннеля. Для xlossless нужен эхо-сервер у провайдера. xlink может создать заявку. Отчёт содержит адреса нод и отпечатки сертификатов."},
+					output(&a.results),
+					row(button("Проверить все ноды", a.check), d.HSpacer{}, button("Сохранить JSON", func() { a.export(true) }), button("Сохранить текст", func() { a.export(false) }))),
+				page("Журнал", output(&a.log), row(d.HSpacer{}, button("Сохранить журнал", func() { a.saveFile("xsteer.log", []byte(a.log.Text())) }))),
+				page("Обновление", head("Сборка "+Build),
+					d.TextLabel{MinSize: d.Size{Width: 580}, Text: "Выберите манифест JSON от издателя xsteer. Подпись, версия и SHA-256 установщика проверяются для обоих способов загрузки."},
+					d.TextLabel{MinSize: d.Size{Width: 580}, Text: updateNotice()},
+					row(button("Через xdown", func() { a.update(true) }), button("Скачать по HTTPS", func() { a.update(false) }), d.HSpacer{}), d.VSpacer{}),
+			}},
+			row(d.Label{AssignTo: &a.activity, Text: "Готово", StretchFactor: 1}, d.HSpacer{}, d.PushButton{AssignTo: &a.stopJob, Text: "Отменить", Enabled: false, OnClicked: func() {
+				if a.cancel != nil {
+					a.cancel()
+				}
+			}}),
+		},
+	}).Create()
 }
 
 func main() {
-	a := &app{}
-	if err := a.paths(); err != nil {
-		walk.MsgBox(nil, "xsteer", "не удалось определить каталоги: "+err.Error(), walk.MsgBoxIconError)
+	if len(os.Args) > 1 && os.Args[1] == "--help" {
+		fmt.Println("xsteer — профили, подключение и проверка сети. Для туннеля установите службу xsteer.")
 		return
 	}
-	icon := loadIcon()
-
-	// Ширина колонки значений задана явно, и у TextLabel она же включает перенос строк: ключи и
-	// длинный список AllowedIPs обязаны переноситься, а не растягивать окно.
-	const valW = 260
-
-	if err := (dcl.MainWindow{
-		AssignTo: &a.mw,
-		Title:    "xsteer",
-		Icon:     icon,
-		MinSize:  dcl.Size{Width: 600, Height: 470},
-		Size:     dcl.Size{Width: 665, Height: 520},
-		Layout:   dcl.VBox{MarginsZero: true},
-		// Строки меню нет, как и в эталоне: импорт и создание — в split-кнопке под списком,
-		// удаление и папка — кнопками там же, «Выход» — в меню трея.
-		Children: []dcl.Widget{
-			dcl.TabWidget{
-				AssignTo: &a.tabs,
-				Pages: []dcl.TabPage{
-					{
-						Title:  "Туннели",
-						Layout: dcl.HBox{Spacing: 8},
-						Children: []dcl.Widget{
-							// ---- слева: список туннелей и действия под ним ---------------
-							dcl.Composite{
-								Layout:  dcl.VBox{MarginsZero: true, Spacing: 4},
-								MinSize: dcl.Size{Width: 215},
-								Children: []dcl.Widget{
-									dcl.ListBox{
-										AssignTo:              &a.list,
-										OnCurrentIndexChanged: a.onSelect,
-									},
-									dcl.Composite{
-										Layout: dcl.HBox{MarginsZero: true, Spacing: 4},
-										Children: []dcl.Widget{
-											// Split-кнопка, как в эталоне: клик — импорт из файла,
-											// стрелка — выбор «из файла» или «новый пустой».
-											dcl.SplitButton{
-												Text:      "Добавить туннель",
-												OnClicked: a.onImport,
-												MenuItems: []dcl.MenuItem{
-													dcl.Action{Text: "Добавить из &файла…", OnTriggered: a.onImport},
-													dcl.Action{Text: "&Новый пустой…", OnTriggered: a.onNew},
-												},
-											},
-											// Узкие кнопки-значки, как в эталоне: крестик — удалить,
-											// папка — открыть каталог конфигураций.
-											dcl.PushButton{Text: "✕", MaxSize: dcl.Size{Width: 34},
-												ToolTipText: "Удалить туннель", OnClicked: a.onDelete},
-											dcl.PushButton{Text: "🗀", MaxSize: dcl.Size{Width: 34},
-												ToolTipText: "Открыть папку конфигураций", OnClicked: a.onFolder},
-											dcl.HSpacer{},
-										},
-									},
-								},
-							},
-							// ---- справа: разобранная конфигурация и состояние ------------
-							dcl.Composite{
-								StretchFactor: 2,
-								// Без Alignment: с ним весь столбец повисал по центру с пустотой
-								// сверху. Пустоту забирает единственный VSpacer перед кнопкой
-								// «Редактировать» — рамки прижаты к верху, кнопка к низу.
-								Layout: dcl.VBox{MarginsZero: true, Spacing: 8},
-								Children: []dcl.Widget{
-									// ScrollView жаден по высоте: он забирает всё место над кнопкой
-									// «Редактировать», поэтому рамки прижаты к верху, а не висят по
-									// центру (VSpacer слак не забирал). Заодно длинное содержимое
-									// прокручивается — тот же приём, что у менеджера WireGuard.
-									dcl.ScrollView{
-										HorizontalFixed: true,
-										Layout:          dcl.VBox{MarginsZero: true, Spacing: 8},
-										Children: []dcl.Widget{
-											dcl.GroupBox{
-												AssignTo: &a.gbIface,
-												Title:    "Интерфейс",
-												// Две колонки без распорок: ширину рамке даёт растяжение по
-												// HBox (StretchFactor выше), а не третья колонка.
-												Layout: dcl.Grid{Columns: 2, Spacing: 6},
-												Children: []dcl.Widget{
-													dcl.Label{Text: "Статус:", TextAlignment: dcl.AlignFar,
-														MinSize: dcl.Size{Width: 140}},
-													dcl.Composite{
-														Layout: dcl.HBox{MarginsZero: true, Spacing: 4},
-														Children: []dcl.Widget{
-															dcl.Label{AssignTo: &a.dot, Text: "●", TextColor: colorDown},
-															dcl.Label{AssignTo: &a.stState, Text: "—"},
-															dcl.HSpacer{},
-														},
-													},
-
-													dcl.Label{Text: "Публичный ключ:", TextAlignment: dcl.AlignFar},
-													dcl.TextLabel{AssignTo: &a.stPub, Text: "—",
-														MinSize: dcl.Size{Width: valW}},
-
-													dcl.Label{Text: "MTU:", TextAlignment: dcl.AlignFar},
-													dcl.Label{AssignTo: &a.stMTU, Text: "—"},
-
-													dcl.Label{Text: "IP-адреса:", TextAlignment: dcl.AlignFar},
-													dcl.Label{AssignTo: &a.stAddrs, Text: "—"},
-
-													dcl.Label{Text: "DNS-серверы:", TextAlignment: dcl.AlignFar},
-													dcl.Label{AssignTo: &a.stDNS, Text: "—"},
-
-													// Двух строк ниже у эталона нет, а они здесь самые
-													// полезные: живое подтверждение, что канал несёт
-													// трафик, а не просто «поднят».
-													dcl.Label{Text: "Соединение поднято:", TextAlignment: dcl.AlignFar},
-													dcl.Label{AssignTo: &a.stShake, Text: "—"},
-
-													dcl.Label{Text: "Передача:", TextAlignment: dcl.AlignFar},
-													dcl.Label{AssignTo: &a.stMove, Text: "—"},
-
-													// Пустая ячейка занимает колонку подписей: кнопка встаёт
-													// ровно под значениями, как «Подключить» у эталона.
-													dcl.Label{Text: ""},
-													dcl.Composite{
-														Layout: dcl.HBox{MarginsZero: true},
-														Children: []dcl.Widget{
-															dcl.PushButton{AssignTo: &a.btnToggle, Text: "Подключить",
-																MinSize: dcl.Size{Width: 110}, OnClicked: a.onToggle},
-															dcl.HSpacer{},
-														},
-													},
-												},
-											},
-											dcl.GroupBox{
-												Title:  "Пир",
-												Layout: dcl.Grid{Columns: 2, Spacing: 6},
-												Children: []dcl.Widget{
-													dcl.Label{Text: "Публичный ключ:", TextAlignment: dcl.AlignFar,
-														MinSize: dcl.Size{Width: 140}},
-													dcl.TextLabel{AssignTo: &a.pPub, Text: "—",
-														MinSize: dcl.Size{Width: valW}},
-
-													dcl.Label{Text: "Разрешённые IP-адреса:", TextAlignment: dcl.AlignFar},
-													dcl.TextLabel{AssignTo: &a.pAllowed, Text: "—",
-														MinSize: dcl.Size{Width: valW}},
-
-													dcl.Label{Text: "IP-адрес сервера:", TextAlignment: dcl.AlignFar},
-													dcl.Label{AssignTo: &a.pServer, Text: "—"},
-												},
-											},
-										},
-									},
-									dcl.Composite{
-										Layout: dcl.HBox{MarginsZero: true},
-										Children: []dcl.Widget{
-											dcl.HSpacer{},
-											dcl.PushButton{AssignTo: &a.btnEdit, Text: "Редактировать",
-												MinSize: dcl.Size{Width: 140}, OnClicked: a.onEdit},
-										},
-									},
-								},
-							},
-						},
-					},
-					{
-						Title:  "Журнал",
-						Layout: dcl.VBox{},
-						Children: []dcl.Widget{
-							// Журнал показывается текстом, а не таблицей: строки пишет сам клиент в
-							// файл, и разбирать свой же вывод на колонки значило бы ломаться от
-							// каждой правки формулировки в журнале.
-							dcl.TextEdit{
-								AssignTo: &a.logView,
-								ReadOnly: true,
-								VScroll:  true,
-								HScroll:  true,
-								Font:     dcl.Font{Family: "Consolas", PointSize: 9},
-							},
-							dcl.Composite{
-								Layout: dcl.HBox{MarginsZero: true},
-								Children: []dcl.Widget{
-									dcl.PushButton{Text: "Открыть папку", OnClicked: a.onFolder},
-									dcl.HSpacer{},
-									dcl.PushButton{Text: "Сохранить", MinSize: dcl.Size{Width: 140},
-										OnClicked: a.onSaveLog},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}).Create(); err != nil {
-		walk.MsgBox(nil, "xsteer", "окно не создалось: "+err.Error(), walk.MsgBoxIconError)
+	dir, e := os.UserConfigDir()
+	if e != nil {
+		walk.MsgBox(nil, "xsteer", e.Error(), walk.MsgBoxIconError)
 		return
 	}
-
-	// Трей: закрытие окна прячет его туда, а не завершает — как у WireGuard, где менеджер
-	// продолжает держать туннель и после закрытия окна.
+	a := &app{first: true, store: desktop.UserStore(filepath.Join(dir, "xsteer", "profiles.dpapi"))}
+	a.vault, e = a.store.Load()
+	if e != nil {
+		walk.MsgBox(nil, "xsteer", "Не удалось расшифровать профили. Файл сохранён без изменений.\n"+e.Error(), walk.MsgBoxIconError)
+		return
+	}
+	img, _, _ := image.Decode(bytes.NewReader(iconPNG))
+	icon, _ := walk.NewIconFromImage(img)
+	if e = a.window(icon); e != nil {
+		walk.MsgBox(nil, "xsteer", e.Error(), walk.MsgBoxIconError)
+		return
+	}
+	a.login.SetChecked(loginEnabled())
+	a.auto.SetChecked(a.vault.AutoConnect)
+	a.autostart = a.vault.AutoConnect && len(a.vault.Profiles) > 0
+	a.scope.CurrentIndexChanged().Attach(a.modeChanged)
+	a.profiles.CurrentIndexChanged().Attach(a.selectProfile)
+	a.nodes.CurrentIndexChanged().Attach(a.selectNode)
+	a.transport.CurrentIndexChanged().Attach(a.selectNode)
+	a.refresh()
+	if len(a.vault.Profiles) == 0 {
+		a.tabs.SetCurrentIndex(1)
+	}
 	a.setupTray(icon)
-	a.mw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
-		if reason == walk.CloseReasonUser {
-			*canceled = true
+	a.mw.Closing().Attach(func(cancel *bool, reason walk.CloseReason) {
+		if reason == walk.CloseReasonUser && a.tray != nil {
+			*cancel = true
 			a.mw.Hide()
 		}
 	})
-
-	a.refresh()
-	a.onSelect()
-
-	// Опрос раз в секунду: состояние и журнал активного туннеля. Всё в потоке окна через
-	// Synchronize — walk не терпит доступа к элементам из чужой горутины.
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
 	go func() {
-		t := time.NewTicker(time.Second)
-		defer t.Stop()
-		for range t.C {
-			a.mw.Synchronize(func() {
-				a.updateStatus()
-				a.updateLog()
-			})
+		for ctx.Err() == nil {
+			st, e := desktop.Call(ctx, desktop.Command{Action: "status"})
+			if ctx.Err() != nil {
+				return
+			}
+			a.mw.Synchronize(func() { a.display(st, e) })
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
 		}
 	}()
-
 	a.mw.Run()
 }
 
-// paths раскладывает рабочие каталоги. Конфигурации и состояние — в %APPDATA%\xsteer; xsteer.exe
-// ищется рядом с этим бинарником, потому что в архив они кладутся вместе.
-func (a *app) paths() error {
-	cfg, err := os.UserConfigDir()
-	if err != nil {
-		return err
-	}
-	a.confDir = filepath.Join(cfg, "xsteer", "tunnels")
-	a.stateDir = filepath.Join(cfg, "xsteer", "state")
-	if err := os.MkdirAll(a.confDir, 0700); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(a.stateDir, 0700); err != nil {
-		return err
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	a.exeDir = filepath.Dir(exe)
-	return nil
-}
-
-func loadIcon() *walk.Icon {
-	img, _, err := image.Decode(bytes.NewReader(iconPNG))
-	if err != nil {
-		return nil
-	}
-	ic, err := walk.NewIconFromImage(img)
-	if err != nil {
-		return nil
-	}
-	return ic
-}
-
 func (a *app) setupTray(icon *walk.Icon) {
-	ni, err := walk.NewNotifyIcon(a.mw)
-	if err != nil {
+	ni, e := walk.NewNotifyIcon(a.mw)
+	if e != nil {
 		return
 	}
-	a.ni = ni
-	if icon != nil {
-		ni.SetIcon(icon)
-	}
+	ni.SetIcon(icon)
 	ni.SetToolTip("xsteer")
-	ni.SetVisible(true)
-	ni.MouseDown().Attach(func(x, y int, button walk.MouseButton) {
-		if button == walk.LeftButton {
-			a.show()
+	if ni.SetVisible(true) != nil {
+		ni.Dispose()
+		return
+	}
+	a.tray = ni
+	show := func() { a.mw.Show(); a.mw.SetFocus() }
+	ni.MouseDown().Attach(func(_, _ int, b walk.MouseButton) {
+		if b == walk.LeftButton {
+			show()
 		}
 	})
-	show := walk.NewAction()
-	show.SetText("Показать")
-	show.Triggered().Attach(a.show)
-	ni.ContextMenu().Actions().Add(show)
-	quit := walk.NewAction()
-	quit.SetText("Выход")
-	quit.Triggered().Attach(a.quit)
-	ni.ContextMenu().Actions().Add(quit)
-}
-
-func (a *app) show() {
-	a.mw.Show()
-	a.mw.SetFocus()
-}
-
-func (a *app) quit() {
-	a.disconnectNow()
-	if a.ni != nil {
-		a.ni.SetVisible(false)
+	add := func(name string, fn func()) {
+		act := walk.NewAction()
+		act.SetText(name)
+		act.Triggered().Attach(fn)
+		ni.ContextMenu().Actions().Add(act)
 	}
-	walk.App().Exit(0)
-}
-
-// refresh перечитывает каталог конфигураций в список, сохраняя выбор. Точка состояния рисуется
-// прямо в строке: у поднятого туннеля она закрашена, у остальных пустая.
-func (a *app) refresh() {
-	was := a.selected()
-	entries, _ := os.ReadDir(a.confDir)
-	a.names = a.names[:0]
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
+	add("Показать", show)
+	add("Подключить / отключить", a.toggle)
+	add("Выйти из интерфейса", func() {
+		if a.cancel != nil {
+			a.cancel()
 		}
-		if strings.HasSuffix(strings.ToLower(e.Name()), ".conf") {
-			a.names = append(a.names, strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())))
-		}
-	}
-	sort.Strings(a.names)
-
-	a.mu.Lock()
-	active := a.active
-	a.mu.Unlock()
-	shown := make([]string, len(a.names))
-	for i, n := range a.names {
-		if n == active {
-			shown[i] = "● " + n
-		} else {
-			shown[i] = "○ " + n
-		}
-	}
-	a.list.SetModel(shown)
-	if was != "" {
-		a.selectByName(was)
-	} else if len(a.names) > 0 {
-		a.list.SetCurrentIndex(0)
-	}
+		ni.Dispose()
+		walk.App().Exit(0)
+	})
 }
 
-func (a *app) selected() string {
-	i := a.list.CurrentIndex()
-	if i < 0 || i >= len(a.names) {
-		return ""
+func (a *app) display(st desktop.Status, err error) {
+	old := a.state
+	a.online = err == nil
+	if err == nil {
+		a.state = st
 	}
-	return a.names[i]
-}
-
-func (a *app) confPath(name string) string  { return filepath.Join(a.confDir, name+".conf") }
-func (a *app) statePath(name string) string { return filepath.Join(a.stateDir, name+".json") }
-func (a *app) logPath(name string) string   { return filepath.Join(a.stateDir, name+".log") }
-
-func (a *app) selectByName(name string) {
-	for i, n := range a.names {
-		if n == name {
-			a.list.SetCurrentIndex(i)
-			return
-		}
+	word := "Отключено"
+	color := walk.RGB(70, 80, 98)
+	line := "Добавьте профиль или выберите существующий"
+	if p, ok := a.selected(); ok {
+		line = p.Name + "   ·   " + p.Nodes[p.Selected].Endpoint
 	}
-}
-
-// onSelect перерисовывает обе рамки по выбранной конфигурации.
-func (a *app) onSelect() {
-	name := a.selected()
-	if name == "" {
-		a.gbIface.SetTitle("Интерфейс")
-		for _, l := range []*walk.TextLabel{a.stPub, a.pPub, a.pAllowed} {
-			l.SetText("—")
+	if err != nil {
+		word = "Служба недоступна"
+		line = err.Error()
+	} else if st.Active {
+		line = st.Endpoint
+		word = "Подключение…"
+		if st.Connected {
+			word = "Подключено"
+			color = walk.RGB(23, 123, 93)
+			line += fmt.Sprintf("   ·   %s   ·   %s   ·   MTU %d   ·   ↓ %.2f   ↑ %.2f МиБ", strings.ToUpper(st.Transport), st.Cipher, st.MTU, float64(st.Received)/(1<<20), float64(st.Sent)/(1<<20))
+		} else if st.Error != "" {
+			word = "Сбой туннеля"
+			line = st.Error
+		} else if st.Stopping {
+			word = "Отключение…"
 		}
-		for _, l := range []*walk.Label{a.stMTU, a.stAddrs, a.stDNS, a.pServer} {
-			l.SetText("—")
-		}
-		a.updateStatus()
-		a.updateButtons()
-		return
+	} else if st.Error != "" {
+		line = st.Error
 	}
-	a.gbIface.SetTitle("Интерфейс: " + name)
-	c := parseConf(readText(a.confPath(name)))
-	a.stPub.SetText(dash(c.SelfPub))
-	a.stMTU.SetText(dashDefault(c.MTU, "согласуется сам"))
-	a.stAddrs.SetText(dash(c.Address))
-	a.stDNS.SetText(dashDefault(c.DNS, "не заданы"))
-	a.pPub.SetText(dash(c.PeerPub))
-	a.pAllowed.SetText(dash(c.Allowed))
-	a.pServer.SetText(dash(c.Endpoint))
-	a.logSize = -1 // журнал перечитать заново: туннель другой
-	a.updateStatus()
-	a.updateButtons()
-	a.updateLog()
-}
-
-func (a *app) updateButtons() {
-	a.mu.Lock()
-	active := a.active
-	a.mu.Unlock()
-	sel := a.selected()
-	a.btnToggle.SetEnabled(sel != "")
-	a.btnEdit.SetEnabled(sel != "")
-	if sel != "" && active == sel {
-		a.btnToggle.SetText("Отключить")
+	a.title.SetText(word)
+	a.title.SetTextColor(color)
+	a.summary.SetText(line)
+	if st.Path.Slowdown != "" || st.Path.Reroute != "" {
+		a.routeState.SetText("Замедление — " + st.Path.Slowdown + "   ·   Маршрут — " + st.Path.Reroute)
 	} else {
-		a.btnToggle.SetText("Подключить")
+		a.routeState.SetText("Замедление и перестроение маршрута — нет данных")
 	}
-}
-
-func (a *app) onToggle() {
-	a.mu.Lock()
-	active := a.active
-	a.mu.Unlock()
-	sel := a.selected()
-	if sel == "" {
-		return
-	}
-	if active == sel {
-		a.disconnectNow()
-	} else if err := a.connect(sel); err != nil {
-		walk.MsgBox(a.mw, "xsteer", "не подключилось: "+err.Error(), walk.MsgBoxIconError)
-	}
-	a.refresh()
-	a.updateButtons()
-	a.updateStatus()
-}
-
-// updateStatus рисует живые поля: точку, словесное состояние, возраст соединения и счётчики.
-func (a *app) updateStatus() {
-	a.mu.Lock()
-	active := a.active
-	a.mu.Unlock()
-	name := a.selected()
-
-	if name == "" || active != name {
-		a.dot.SetTextColor(colorDown)
-		a.stState.SetText("отключён")
-		a.stShake.SetText("—")
-		a.stMove.SetText("—")
-		a.trayTip("xsteer — отключён")
-		return
-	}
-	st, err := readState(a.statePath(name))
-	if err != nil || !st.Up {
-		a.dot.SetTextColor(colorPending)
-		a.stState.SetText("подключается…")
-		if err == nil {
-			a.stShake.SetText(since(st.HandshakeAge))
-		}
-		a.trayTip("xsteer — " + name + " (подключается)")
-		return
-	}
-	a.dot.SetTextColor(colorUp)
-	word := "подключён"
-	if st.Conns > 1 {
-		word = fmt.Sprintf("подключён, соединений %d", st.Conns)
-	}
-	a.stState.SetText(word)
-	if st.MTU > 0 {
-		a.stMTU.SetText(fmt.Sprint(st.MTU))
-	}
-	if st.Device != "" {
-		a.gbIface.SetTitle("Интерфейс: " + name + " (" + st.Device + ")")
-	}
-	a.stShake.SetText(since(st.HandshakeAge))
-	a.stMove.SetText(fmt.Sprintf("↓ %s   ↑ %s", human(st.RXBytes), human(st.TXBytes)))
-	a.trayTip("xsteer — " + name + " (подключён)")
-}
-
-// updateLog подтягивает журнал выбранного туннеля, только если он вырос: SetText на каждом такте
-// сбрасывал бы позицию прокрутки и выделение.
-func (a *app) updateLog() {
-	name := a.selected()
-	if name == "" {
-		return
-	}
-	fi, err := os.Stat(a.logPath(name))
-	if err != nil {
-		if a.logSize != 0 {
-			a.logView.SetText("")
-			a.logSize = 0
-		}
-		return
-	}
-	if fi.Size() == a.logSize {
-		return
-	}
-	a.logSize = fi.Size()
-	b, err := os.ReadFile(a.logPath(name))
-	if err != nil {
-		return
-	}
-	a.logView.SetText(strings.ReplaceAll(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n", "\r\n"))
-}
-
-func (a *app) onSaveLog() {
-	name := a.selected()
-	if name == "" {
-		return
-	}
-	dlg := &walk.FileDialog{Title: "Сохранить журнал",
-		Filter: "Текст (*.txt)|*.txt|Все файлы (*.*)|*.*", FilePath: name + ".txt"}
-	ok, err := dlg.ShowSave(a.mw)
-	if err != nil || !ok {
-		return
-	}
-	b, err := os.ReadFile(a.logPath(name))
-	if err != nil {
-		walk.MsgBox(a.mw, "xsteer", "журнала пока нет", walk.MsgBoxIconWarning)
-		return
-	}
-	if err := os.WriteFile(dlg.FilePath, b, 0600); err != nil {
-		walk.MsgBox(a.mw, "xsteer", "не сохранилось: "+err.Error(), walk.MsgBoxIconError)
-	}
-}
-
-func (a *app) onFolder() { _ = exec.Command("explorer.exe", a.confDir).Start() }
-
-func (a *app) onImport() {
-	dlg := &walk.FileDialog{Title: "Добавить туннель из файла",
-		Filter: "Конфигурации xsteer (*.conf)|*.conf|Все файлы (*.*)|*.*"}
-	ok, err := dlg.ShowOpen(a.mw)
-	if err != nil || !ok {
-		return
-	}
-	name := strings.TrimSuffix(filepath.Base(dlg.FilePath), filepath.Ext(dlg.FilePath))
-	b, err := os.ReadFile(dlg.FilePath)
-	if err != nil {
-		walk.MsgBox(a.mw, "xsteer", "файл не прочитался: "+err.Error(), walk.MsgBoxIconError)
-		return
-	}
-	if err := os.WriteFile(a.confPath(name), b, 0600); err != nil {
-		walk.MsgBox(a.mw, "xsteer", "не записалось: "+err.Error(), walk.MsgBoxIconError)
-		return
-	}
-	a.refresh()
-	a.selectByName(name)
-	a.onSelect()
-}
-
-func (a *app) onNew() {
-	name, ok := promptName(a.mw)
-	if !ok || name == "" {
-		return
-	}
-	if _, err := os.Stat(a.confPath(name)); err == nil {
-		walk.MsgBox(a.mw, "xsteer", "туннель с таким именем уже есть", walk.MsgBoxIconWarning)
-		return
-	}
-	tmpl := "[Interface]\nPrivateKey = \nAddress = 10.9.0.2/24\nSNI = www.microsoft.com\n\n" +
-		"[Peer]\nPublicKey = \nAllowedIPs = 0.0.0.0/0\nEndpoint = ВАШ_ХАБ:3389\nPersistentKeepalive = 25\n"
-	if err := os.WriteFile(a.confPath(name), []byte(tmpl), 0600); err != nil {
-		walk.MsgBox(a.mw, "xsteer", "не создалось: "+err.Error(), walk.MsgBoxIconError)
-		return
-	}
-	a.refresh()
-	a.selectByName(name)
-	a.onSelect()
-	a.onEdit()
-}
-
-// onEdit открывает правку в отдельном окне — как в эталоне. Вечно открытый редактор в главном окне
-// занимал половину места и провоцировал правку поднятого туннеля «на ходу».
-func (a *app) onEdit() {
-	name := a.selected()
-	if name == "" {
-		return
-	}
-	text, newName, ok := editTunnel(a.mw, name, readText(a.confPath(name)))
-	if !ok {
-		return
-	}
-	if err := os.WriteFile(a.confPath(name), []byte(text), 0600); err != nil {
-		walk.MsgBox(a.mw, "xsteer", "не сохранилось: "+err.Error(), walk.MsgBoxIconError)
-		return
-	}
-	if newName != "" && newName != name {
-		if _, err := os.Stat(a.confPath(newName)); err == nil {
-			walk.MsgBox(a.mw, "xsteer", "туннель «"+newName+"» уже есть — имя оставлено прежним",
-				walk.MsgBoxIconWarning)
-		} else if err := os.Rename(a.confPath(name), a.confPath(newName)); err == nil {
-			a.mu.Lock()
-			if a.active == name {
-				a.active = newName
-			}
-			a.mu.Unlock()
-			name = newName
+	if a.tray != nil {
+		a.tray.SetToolTip("xsteer — " + word)
+		if !a.first && err == nil && (old.Connected != st.Connected || old.Active && !st.Active) {
+			a.tray.ShowInfo("xsteer", word+"\n"+line)
 		}
 	}
-	a.refresh()
-	a.selectByName(name)
-	a.onSelect()
-
-	a.mu.Lock()
-	active := a.active
-	a.mu.Unlock()
-	if active == name {
-		walk.MsgBox(a.mw, "xsteer",
-			"Сохранено. Туннель поднят — чтобы новые настройки применились, переподключите его.",
-			walk.MsgBoxIconInformation)
+	a.first = false
+	log := strings.Join(st.Log, "\r\n")
+	if st.Error != "" {
+		log += "\r\n" + st.Error
+	}
+	if err == nil && log != a.log.Text() {
+		a.log.SetText(log)
+	}
+	a.buttons()
+	if a.autostart && a.online && a.cancel == nil {
+		a.autostart = false
+		if !st.Active {
+			a.toggle()
+		}
 	}
 }
 
-func (a *app) onDelete() {
-	name := a.selected()
-	if name == "" {
-		return
+func (a *app) buttons() {
+	active := a.state.Active
+	if active {
+		a.connect.SetText("Отключить")
+	} else {
+		a.connect.SetText("Подключить")
 	}
-	if walk.MsgBox(a.mw, "xsteer", "Удалить туннель «"+name+"»? Файл конфигурации будет стёрт.",
-		walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) != walk.DlgCmdYes {
-		return
-	}
-	a.mu.Lock()
-	active := a.active
-	a.mu.Unlock()
-	if active == name {
-		a.disconnectNow()
-	}
-	os.Remove(a.confPath(name))
-	os.Remove(a.statePath(name))
-	os.Remove(a.logPath(name))
-	a.refresh()
-	a.onSelect()
-}
-
-// connect поднимает туннель name. Прежний, если был, снимается: полный туннель один.
-func (a *app) connect(name string) error {
-	a.disconnectNow()
-	exe := filepath.Join(a.exeDir, "xsteer.exe")
-	if _, err := os.Stat(exe); err != nil {
-		return fmt.Errorf("не найден xsteer.exe рядом с интерфейсом (%s)", exe)
-	}
-	cmd := exec.Command(exe, "up", a.confPath(name), "--dev", "xsteer", "--state", a.statePath(name))
-	// Без своего окна консоли: интерфейс запускает клиента невидимо, как служба.
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
-	// Журнал клиента — в файл: закладка «Журнал» показывает именно его, и человеку не нужно
-	// поднимать окно консоли, чтобы понять, почему не поднялось.
-	if lf, err := os.Create(a.logPath(name)); err == nil {
-		cmd.Stdout = lf
-		cmd.Stderr = lf
-	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	a.mu.Lock()
-	a.active = name
-	a.cmd = cmd
-	a.mu.Unlock()
-	a.logSize = -1
-	return nil
-}
-
-// disconnectNow снимает активный туннель, если он есть. Безопасна к повторному вызову.
-func (a *app) disconnectNow() {
-	a.mu.Lock()
-	cmd := a.cmd
-	a.active = ""
-	a.cmd = nil
-	a.mu.Unlock()
-	if cmd != nil && cmd.Process != nil {
-		cmd.Process.Kill()
-		cmd.Wait()
-	}
-}
-
-func (a *app) trayTip(s string) {
-	if a.ni != nil {
-		a.ni.SetToolTip(s)
-	}
-}
-
-func human(b uint64) string {
-	const u = 1024
-	if b < u {
-		return fmt.Sprintf("%d Б", b)
-	}
-	div, exp := uint64(u), 0
-	for n := b / u; n >= u; n /= u {
-		div *= u
-		exp++
-	}
-	pfx := []rune("КМГТ")
-	return fmt.Sprintf("%.1f %ciБ", float64(b)/float64(div), pfx[exp])
+	_, ok := a.selected()
+	a.connect.SetEnabled(a.online && !a.state.Stopping && a.cancel == nil && (active || ok))
+	a.tabs.SetEnabled(a.cancel == nil)
+	a.profiles.SetEnabled(!active)
+	a.scope.SetEnabled(!active)
+	a.tunnelControls()
+	a.nodes.SetEnabled(ok && !active)
+	a.transport.SetEnabled(ok && !active && a.modern)
+	a.stopJob.SetEnabled(a.cancel != nil)
 }

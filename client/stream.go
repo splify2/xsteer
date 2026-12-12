@@ -91,14 +91,14 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 	return c.streamAttempt(ctx, id, dev, c.netChanged())
 }
 
-func (c *Client) pathAddr() ([4]byte, error) {
+func (c *Client) streamEgress(ctx context.Context) ([4]byte, error) {
 	if c.dialControl == nil {
 		return linkEgress(c.hub.addr)
 	}
 	// Проверяем тот же физический интерфейс, а не адрес собственного TUN.
 	d := net.Dialer{Control: c.dialControl, Timeout: time.Second}
 	addr := net.JoinHostPort(c.opt.Conf.Peers[0].Endpoint, fmt.Sprint(c.streamPort()))
-	nc, err := d.Dial("udp4", addr)
+	nc, err := d.DialContext(ctx, "udp4", addr)
 	if err != nil {
 		return [4]byte{}, err
 	}
@@ -222,6 +222,7 @@ func (c *Client) prepare(ctx context.Context, id int, nc net.Conn, path xlink.Pa
 			p.stopRevoked()
 			return nil, err
 		}
+		p.channel = ch
 		st.Until = ch.Until
 		p.packets, err = hs.NewTunPackets(nc, tx, rx, ch, func() { c.stats.dropped.Add(1) })
 		if err != nil {
@@ -259,8 +260,26 @@ func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *pre
 	live.rx.Store(nowMS())
 	c.logf("соединение %d: рукопожатие прошло, шифр %s, MTU %d (поток), ключи меняются каждые %d МиБ",
 		id, tx.Kind(), mtu, noise.EpochBytes>>20)
+	info := StreamInfo{Transport: "tcp", Cipher: tx.Kind().String(), MTU: mtu, Channel: p.channel}
+	if _, ok := nc.(noise.DatagramConn); ok {
+		info.Transport = "quic"
+	}
+	if c.opt.Negotiated != nil {
+		c.opt.Negotiated(info)
+	}
+	if c.probe != nil {
+		c.probe.StreamInfo = info
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = nc.SetDeadline(deadline)
+		}
+		return nil, c.probe.measure(st, tx, rx)
+	}
 	if id == 0 {
 		c.applyMTU(dev, dev.Name(), mtu, "согласовано в рукопожатии (поток)")
+	}
+	if id == 0 && c.opt.StreamState != nil {
+		c.opt.StreamState(mtu)
+		defer c.opt.StreamState(0)
 	}
 	c.mtuPub.Store(int64(mtu))
 	c.stats.up.Add(1)

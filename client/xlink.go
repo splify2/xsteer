@@ -23,6 +23,7 @@ type PathStatus struct {
 type prepared struct {
 	nc                    net.Conn
 	packets               *noise.TunPackets
+	channel               noise.Channel
 	stopRevoked           func() bool
 	st                    *wire.Stream
 	tx, rx                *noise.Keys
@@ -212,7 +213,7 @@ func (c *Client) change(ctx context.Context, m *monitor, ready chan<- *prepared)
 				continue
 			}
 			c.probeAfter[m.id] = now.Add(2 * time.Minute)
-			if c.opt.KillSwitch {
+			if c.opt.KillSwitch || c.opt.FixedEndpoint {
 				req.list = xlink.Directory{}
 			}
 			paths := candidates(cur.path, m.home, req.list, uint64(now.Unix()), round)

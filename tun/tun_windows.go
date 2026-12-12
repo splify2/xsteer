@@ -546,3 +546,6 @@ func luidOf(name string) (winipcfg.LUID, error) {
 	}
 	return l, nil
 }
+
+// InterfaceLUID возвращает идентификатор именно открытого нами адаптера.
+func InterfaceLUID(name string) (winipcfg.LUID, error) { return luidOf(name) }

@@ -103,6 +103,10 @@ type Options struct {
 	// Закрывает их всё равно клиент: устройство — это очередь и признак закрытия, а не владение
 	// объектом системы, и у встраивающего остаётся его собственный объект.
 	Devs []tun.Device
+	// Для службы, которая продолжит работать после отключения. Вызывающая
+	// сторона сама закроет переданные устройства после снятия маршрутов.
+	// Run обязан дождаться всех обращений к устройствам и ключам.
+	ExternalDeviceOwner bool
 	// NoNetWatch — не следить за сменой сети своими силами.
 	//
 	// Своё слежение там, где нет netlink, сводится к опросу адреса выхода раз в пять секунд
@@ -118,6 +122,18 @@ type Options struct {
 	// наружу ничего не отдаёт. Встраивающему это нужно для двух вещей — двигать поколение сети
 	// (NetChanged) и снимать состояние (StateNow) без файла на диске.
 	Ready func(*Client)
+	// Для внешнего владельца устройства. Сокеты обходят туннель, а сторож
+	// включает уже подготовленный маршрут только после ответа хаба.
+	DialControl  func(string, string, syscall.RawConn) error
+	GuardDefault bool
+	// Защитой управляет внешняя служба. WFP разрешает ей только сокеты
+	// выбранного хаба. При обрыве полный маршрут остаётся в туннеле.
+	KeepDefaultRoute bool
+	FixedEndpoint    bool
+	Negotiated       func(StreamInfo)
+	// Служба меняет защиту приложений синхронно с сессией номер ноль.
+	// На входе передаётся согласованный MTU, на выходе — ноль.
+	StreamState func(int)
 	// NoBatch — не собирать кадры в одну запись и не разрезать записи между сегментами.
 	//
 	// Нужно ровно для одного: разговора с хабом на C, который ни пачек, ни сборки пока не умеет.
@@ -140,6 +156,8 @@ type Client struct {
 	hub                  hubInfo
 	devs                 []tun.Device
 	guard                *link.Guard
+	probe                *Measurement
+	defaultUp            atomic.Bool
 
 	// dialControl — хук, привязывающий НАШ сокет к физическому интерфейсу, чтобы соединение к
 	// хабу не уходило в туннель. nil означает «привязки нет»: либо система её не требует
@@ -349,40 +367,51 @@ func (c *Client) logf(f string, a ...any) {
 	fmt.Fprintf(os.Stderr, "xsteer: "+f+"\n", a...)
 }
 
-// Run поднимает туннель и работает до отмены контекста.
-func Run(ctx context.Context, opt Options) error {
+// Один набор проверок и настроек TLS для туннеля и диагностики.
+func newClient(opt Options) (*Client, error) {
 	if opt.Conf == nil || opt.Sec == nil || !opt.Sec.HasPriv {
-		return errors.New("нет конфигурации или приватного ключа")
+		return nil, errors.New("нет конфигурации или приватного ключа")
 	}
 	if err := opt.Conf.ValidateTLS(conf.RoleSpoke); err != nil {
-		return err
+		return nil, err
 	}
 	store, err := opt.Conf.OpenTrust()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if opt.Conf.Provider {
 		trust, _ := store.Snapshot()
 		if _, err := trust.Local(opt.Sec.Priv, false, 1, uint64(time.Now().Unix())); err != nil {
-			return err
+			return nil, err
 		}
 		opt.Stream = true
 	}
 	if len(opt.Conf.Peers) != 1 {
-		return errors.New("у пира ровно один хаб")
+		return nil, errors.New("у пира ровно один хаб")
 	}
 	carrier, err := transport.NewClient(opt.Conf.TLSName, opt.Conf.TLSCAFile)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	c := &Client{opt: opt, carrier: carrier, trust: store}
+	c := &Client{opt: opt, carrier: carrier, trust: store, dialControl: opt.DialControl}
 	p := &opt.Conf.Peers[0]
 	ip, err := parseIP4(p.Endpoint)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	c.hub = hubInfo{addr: ip, port: p.EndpointPort, pub: p.Pub,
 		str: fmt.Sprintf("%s:%d", p.Endpoint, p.EndpointPort)}
+	return c, nil
+}
+
+// Run поднимает туннель и работает до отмены контекста.
+func Run(ctx context.Context, opt Options) error {
+	c, err := newClient(opt)
+	if err != nil {
+		return err
+	}
+	opt = c.opt
+	p := &opt.Conf.Peers[0]
 	if opt.KillSwitch {
 		if err := c.validateLock(); err != nil {
 			return err
@@ -425,7 +454,7 @@ func Run(ctx context.Context, opt Options) error {
 	}()
 	name := devs[0].Name()
 	if opt.KillSwitch {
-		endpoint := netip.AddrPortFrom(netip.AddrFrom4(ip), uint16(c.streamPort()))
+		endpoint := netip.AddrPortFrom(netip.AddrFrom4(c.hub.addr), uint16(c.streamPort()))
 		unlock, err := tun.LockNetwork(name, endpoint)
 		if err != nil {
 			return fmt.Errorf("Kill Switch не установлен: %w", err)
@@ -572,6 +601,13 @@ func Run(ctx context.Context, opt Options) error {
 			}
 		}
 	} else {
+		if opt.GuardDefault {
+			c.wg.Add(1)
+			go func() {
+				defer c.wg.Done()
+				c.routeGuard(ctx, name)
+			}()
+		}
 		if got := tun.DevMTU(name); got > 0 {
 			mtu = c.devMTU(name, got)
 		}
@@ -603,7 +639,7 @@ func Run(ctx context.Context, opt Options) error {
 		}()
 	}
 	if opt.Conf.RevokedFile != "" {
-		c.wg.Go(func() { store.Watch(ctx, c.logf) })
+		c.wg.Go(func() { c.trust.Watch(ctx, c.logf) })
 	}
 	if opt.Ready != nil {
 		opt.Ready(c)
@@ -636,6 +672,10 @@ func Run(ctx context.Context, opt Options) error {
 	// Урок, ради которого побудка появилась, при этом никуда не делся: по Ctrl-C процесс обязан
 	// уйти, иначе правило против RST остаётся в nftables, а файл состояния врёт «up». Его держит
 	// не закрытие, а отсрочка ниже и то, что каждый цикл смотрит на контекст.
+	if !ownDevs && opt.ExternalDeviceOwner {
+		c.wg.Wait()
+		return ctx.Err()
+	}
 	if !drainThenClose(ctx, &c.wg, 3*time.Second, c.closeDevs) {
 		// Кто-то всё-таки не проснулся. Уходим и говорим об этом: висящий процесс хуже, чем
 		// незакрытая горутина в процессе, который сейчас завершится. Устройства при этом НЕ
@@ -805,6 +845,7 @@ func (c *Client) routeGuard(ctx context.Context, name string) {
 				retryAfter = now + guardBackoff.Milliseconds()
 				continue
 			}
+			c.defaultUp.Store(true)
 			state, trialStart, txAt, rxAt = stTrial, now, tx, rx
 			c.logf("%s: хаб отвечает — пробую увести маршрут по умолчанию в туннель "+
 				"(испытание %d с)", name, int(guardTrial.Seconds()))
@@ -825,12 +866,13 @@ func (c *Client) routeGuard(ctx context.Context, name string) {
 				trialStart = now
 				continue
 			}
-			if c.opt.KillSwitch {
+			if c.opt.KillSwitch || c.opt.KeepDefaultRoute {
 				state, okSince = stOK, now
 				c.logf("%s: за %d с из туннеля не пришло ни одного пакета, но --kill-switch "+
 					"держит маршрут: трафик наружу НЕ идёт", name, int(guardTrial.Seconds()))
 				continue
 			}
+			c.defaultUp.Store(false)
 			tun.DefaultRouteDown(name)
 			state, retryAfter = stWait, now+guardBackoff.Milliseconds()
 			lastQuiet = now
@@ -852,7 +894,7 @@ func (c *Client) routeGuard(ctx context.Context, name string) {
 				}
 				continue
 			}
-			if c.opt.KillSwitch {
+			if c.opt.KillSwitch || c.opt.KeepDefaultRoute {
 				if now-lastQuiet >= guardQuiet.Milliseconds() {
 					c.logf("туннель молчит %d с, но --kill-switch держит маршрут: трафик наружу "+
 						"НЕ идёт", (now-okSince)/1000)
@@ -860,6 +902,7 @@ func (c *Client) routeGuard(ctx context.Context, name string) {
 				}
 				continue
 			}
+			c.defaultUp.Store(false)
 			tun.DefaultRouteDown(name)
 			state, retryAfter = stWait, now+guardBackoff.Milliseconds()
 			lastQuiet = now

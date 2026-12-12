@@ -50,7 +50,7 @@ func (c *Client) watchNet(ctx context.Context) {
 	// Что ядро отвечало в прошлый раз. Ноль означает «пути нет».
 	var have [4]byte
 	var had bool
-	if a, err := c.pathAddr(); err == nil {
+	if a, err := c.streamEgress(ctx); err == nil {
 		have, had = a, true
 	}
 
@@ -61,7 +61,7 @@ func (c *Client) watchNet(ctx context.Context) {
 	}
 
 	check := func() {
-		a, err := c.pathAddr()
+		a, err := c.streamEgress(ctx)
 		now, ok := a, err == nil
 		if ok == had && now == have {
 			return
