@@ -46,6 +46,7 @@ func (p *prepared) close() {
 }
 
 type monitor struct {
+	assembly xlink.Assembly
 	current  *prepared
 	home     xlink.Path
 	meter    xlink.Meter
@@ -70,6 +71,7 @@ func (c *Client) startMonitor(p *prepared, home xlink.Path, id int) *monitor {
 		return nil
 	}
 	m := &monitor{current: p, home: home, id: id, requests: make(chan search, 1)}
+	m.list, _ = xlink.Verify(c.opt.Conf.SignedNodes, c.opt.Conf.Trust, uint64(time.Now().Unix()))
 	r := &xlink.Report{Capacity: xlink.Capacity{CPU: noise.CipherKbps(p.tx.Kind()), Limit: c.opt.Conf.LinkKbps},
 		EntryIP: binary.BigEndian.Uint32(p.path.Addr.Addr().AsSlice()), Port: uint32(p.path.Addr.Port()), Transport: uint32(p.path.Transport),
 		Action: p.action, Result: p.result, Shelf: p.shelf}
@@ -99,8 +101,8 @@ func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	now := time.Now()
 	if len(b) > xlink.ReportSize {
 		trust, _ := c.trust.Snapshot()
-		list, e := xlink.ReadDirectory(b[xlink.ReportSize:], trust, uint64(now.Unix()))
-		if e == nil && list.Start >= m.list.Start {
+		list, e := xlink.ReadDirectory(m.assembly.Add(b[xlink.ReportSize:]), trust, uint64(now.Unix()))
+		if n, ok := list.Find(m.home.Key); e == nil && list.Start >= m.list.Start && (trust.Names == nil || ok && n.Name == trust.Names[m.home.Key]) {
 			m.list = list
 		}
 	}
@@ -215,6 +217,9 @@ func (c *Client) change(ctx context.Context, m *monitor, ready chan<- *prepared)
 			c.probeAfter[m.id] = now.Add(2 * time.Minute)
 			if c.opt.KillSwitch || c.opt.FixedEndpoint {
 				req.list = xlink.Directory{}
+			}
+			if names := req.list.Names(); names != nil {
+				dial.Trust.Names = names
 			}
 			paths := candidates(cur.path, m.home, req.list, uint64(now.Unix()), round)
 			if !back && len(req.list.Nodes) > 0 {

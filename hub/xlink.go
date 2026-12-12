@@ -153,6 +153,7 @@ func (h *Hub) pathLoop(ctx context.Context) {
 			if len(d.Nodes) == 0 {
 				continue
 			}
+			trust.Names = d.Names()
 			n := d.Nodes[index%len(d.Nodes)]
 			index++
 			me, e := trust.Local(h.opt.Sec.Priv, true, provider.Link, uint64(now.Unix()))
@@ -193,6 +194,7 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 	var d xlink.Directory
 	if mesh || f.Op == xlink.RelayOp {
 		d, _ = h.directory(trust)
+		trust.Names = d.Names()
 		me, err := trust.Local(h.opt.Sec.Priv, true, provider.Link, uint64(time.Now().Unix()))
 		if err != nil {
 			return
@@ -201,7 +203,7 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 			return
 		}
 		if mesh {
-			if _, ok := d.Find(key); !ok || me.Key == key {
+			if peer, ok := d.Find(key); !ok || peer.Name != s.Channel.Peer.Name || me.Key == key {
 				return
 			}
 		}
@@ -223,12 +225,12 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 		_ = xlink.ServeProbe(s, local)
 		return
 	}
-	if nested || f.Op != xlink.RelayOp || len(p) != 32 || s.Channel.Peer.Rights&provider.Tun == 0 {
+	if nested || f.Op != xlink.RelayOp || len(p) < 32 || len(p) > 285 || s.Channel.Peer.Rights&provider.Tun == 0 {
 		return
 	}
 	exit := [32]byte(p)
 	target, ok := d.Find(exit)
-	if !ok {
+	if !ok || target.Name != string(p[32:]) {
 		return
 	}
 	me, err := trust.Local(h.opt.Sec.Priv, true, provider.Tun|provider.Link, uint64(time.Now().Unix()))
@@ -263,7 +265,7 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 	}
 	defer session.Close()
 	upstream.SetDeadline(time.Now().Add(5 * time.Second))
-	if xlink.Open(session, exit) != nil || s.Write(xlink.ReadyOp, 0, nil) != nil {
+	if xlink.Open(session, exit, target.Name) != nil || s.Write(xlink.ReadyOp, 0, nil) != nil {
 		return
 	}
 	until := time.Unix(int64(min(s.Channel.Until, session.Channel.Until, d.End)), 0)
@@ -306,7 +308,7 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 	b := r.Encode()
 	if id%15 == 1 {
 		_, list := h.directory(h.pathTrust())
-		b = append(b, xlink.UpdateDirectory(list, h.paths.links.Snapshot())...)
+		b = append(b, xlink.Fragment(xlink.UpdateDirectory(list, h.paths.links.Snapshot()), (id-1)/15)...)
 	}
 	return s.tx.WriteLink(s.st, xlink.ReplyOp, id, b)
 }

@@ -271,3 +271,42 @@ func ReadDirectory(b []byte, t provider.Trust, now uint64) (Directory, error) {
 	}
 	return d, nil
 }
+
+// Fragment передаёт за отчёт не более одной части. Полный каталог
+// становится виден только после сборки и проверки подписи.
+func Fragment(raw []byte, round uint32) []byte {
+	if len(raw) <= 8000 {
+		return raw
+	}
+	offset := int(round%uint32((len(raw)+7999)/8000)) * 8000
+	b := be.AppendUint16([]byte("XSF3"), uint16(len(raw)))
+	b = be.AppendUint16(b, uint16(offset))
+	return append(b, raw[offset:min(offset+8000, len(raw))]...)
+}
+
+type Assembly struct {
+	data  []byte
+	total int
+}
+
+func (a *Assembly) Add(b []byte) []byte {
+	if len(b) < 8 || string(b[:4]) != "XSF3" {
+		*a = Assembly{}
+		return b
+	}
+	n, off := int(be.Uint16(b[4:])), int(be.Uint16(b[6:]))
+	if off == 0 {
+		*a = Assembly{total: n}
+	}
+	if n != a.total || n <= 8000 || n > DirectoryMax+6+8*MaxNodes || off != len(a.data) || off >= n || len(b)-8 != min(8000, n-off) {
+		*a = Assembly{}
+		return nil
+	}
+	a.data = append(a.data, b[8:]...)
+	if len(a.data) < n {
+		return nil
+	}
+	out := a.data
+	*a = Assembly{}
+	return out
+}

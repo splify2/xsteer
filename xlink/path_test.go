@@ -223,3 +223,19 @@ func TestNamedDirectory(t *testing.T) {
 		t.Fatal("повтор имени")
 	}
 }
+func TestAssembly(t *testing.T) {
+	var a Assembly
+	raw := make([]byte, DirectoryMax)
+	for i := range raw {
+		raw[i] = byte(i)
+	}
+	if a.Add(Fragment(raw, 1)) != nil {
+		t.Fatal("нет начала")
+	}
+	for i := uint32(0); i < 5; i++ {
+		b := a.Add(Fragment(raw, i))
+		if i < 4 && b != nil || i == 4 && string(b) != string(raw) {
+			t.Fatal(i)
+		}
+	}
+}
