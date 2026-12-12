@@ -298,3 +298,18 @@ func FlowHash(ip []byte) uint32 {
 	}
 	return h
 }
+
+// MarkDSCP сохраняет ECN и обновляет контрольную сумму IPv4.
+func MarkDSCP(p []byte, code byte) {
+	if len(p) < 20 || p[0]>>4 != 4 || code > 63 {
+		return
+	}
+	n := int(p[0]&15) * 4
+	if n < 20 || n > len(p) {
+		return
+	}
+	p[1] = (code << 2) | (p[1] & 3)
+	p[10], p[11] = 0, 0
+	sum := ipCsum(p, n)
+	p[10], p[11] = byte(sum>>8), byte(sum)
+}

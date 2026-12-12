@@ -1,0 +1,193 @@
+// Package qos классифицирует IPv4 без доступа к полезной нагрузке.
+package qos
+
+import (
+	"encoding/binary"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type Class byte
+
+const (
+	Normal Class = iota
+	Fast
+	Bulk
+)
+
+type Rule struct {
+	Protocol byte
+	Port     uint16
+	Class    Class
+}
+
+func ParseRule(text string) (Rule, bool) {
+	p := strings.Split(text, "/")
+	if len(p) != 3 {
+		return Rule{}, false
+	}
+	port, e := strconv.ParseUint(p[1], 10, 16)
+	proto := map[string]byte{"tcp": 6, "udp": 17}[p[0]]
+	class, ok := map[string]Class{"normal": Normal, "xlossless": Fast, "bulk": Bulk}[p[2]]
+	return Rule{proto, uint16(port), class}, ok && proto != 0 && e == nil && port != 0
+}
+func (r Rule) String() string {
+	proto := "tcp"
+	if r.Protocol == 17 {
+		proto = "udp"
+	}
+	return proto + "/" + strconv.Itoa(int(r.Port)) + "/" + [...]string{"normal", "xlossless", "bulk"}[r.Class]
+}
+
+type key struct {
+	peer  int
+	a, b  uint32
+	x, y  uint16
+	proto byte
+}
+type direction struct {
+	at                                   int64
+	bytes, packets, large, small, rhythm uint64
+	window                               uint16
+	growth                               bool
+}
+type flow struct {
+	side        [2]direction
+	first, last int64
+	class       Class
+	id, seq     uint32
+}
+type Decision struct {
+	Class     Class
+	Flow, Seq uint32
+}
+type Table struct {
+	mu     sync.Mutex
+	flows  map[key]*flow
+	serial uint32
+	sweep  int64
+}
+type Stats struct {
+	Normal, Fast, Bulk                int
+	Before, After, Recovered, QueueUS uint64
+}
+type Counters struct{ Before, Recovered, Delay atomic.Uint64 }
+
+func (t *Table) Snapshot(now time.Time, c *Counters) Stats {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var s Stats
+	for _, f := range t.flows {
+		if now.UnixMilli()-f.last > 10000 {
+			continue
+		}
+		switch f.class {
+		case Normal:
+			s.Normal++
+		case Bulk:
+			s.Bulk++
+		case Fast:
+			s.Fast++
+		}
+	}
+	s.Recovered = c.Recovered.Load()
+	s.Before = c.Before.Load()
+	s.After = s.Before - min(s.Before, s.Recovered)
+	s.QueueUS = c.Delay.Load()
+	return s
+}
+func (t *Table) Observe(peer int, p []byte, now time.Time, rules []Rule, sequence bool) Decision {
+	if len(p) < 28 || p[0]>>4 != 4 || p[6]&63 != 0 || p[7] != 0 || p[9] != 6 && p[9] != 17 {
+		return Decision{}
+	}
+	off := int(p[0]&15) * 4
+	if off < 20 || off+8 > len(p) || p[9] == 6 && off+20 > len(p) {
+		return Decision{}
+	}
+	be := binary.BigEndian
+	k := key{peer, be.Uint32(p[12:]), be.Uint32(p[16:]), be.Uint16(p[off:]), be.Uint16(p[off+2:]), p[9]}
+	side := 0
+	if k.a > k.b || k.a == k.b && k.x > k.y {
+		k.a, k.b = k.b, k.a
+		k.x, k.y = k.y, k.x
+		side = 1
+	}
+	ms := now.UnixMilli()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if ms >= t.sweep {
+		for k, v := range t.flows {
+			if ms-v.last > 30000 {
+				delete(t.flows, k)
+			}
+		}
+		t.sweep = ms + 5000
+	}
+	f := t.flows[k]
+	if f == nil {
+		if len(t.flows) >= 16384 {
+			return Decision{}
+		}
+		if t.flows == nil {
+			t.flows = make(map[key]*flow)
+		}
+		f = new(flow)
+		t.flows[k] = f
+	}
+	if f.id == 0 || ms-f.last > 5000 || ms < f.last || k.proto == 6 && p[off+13]&0x12 == 2 {
+		t.serial++
+		*f = flow{id: t.serial, first: ms}
+	}
+	f.last = ms
+	a, b := &f.side[side], &f.side[1-side]
+	gap := ms - a.at
+	a.at = ms
+	a.packets++
+	a.bytes += uint64(len(p))
+	if len(p) >= 1100 {
+		a.large++
+	}
+	if len(p) <= 768 {
+		a.small++
+		if gap >= 5 && gap <= 50 {
+			a.rhythm++
+		}
+	}
+	if k.proto == 6 {
+		w := be.Uint16(p[off+14:])
+		if a.window > 0 && w > a.window {
+			a.growth = true
+		}
+		a.window = w
+	}
+	dt := uint64(ms - f.first)
+	if f.class != Bulk {
+		f.class = Normal
+		heavy, other := a, b
+		if b.bytes > a.bytes {
+			heavy, other = b, a
+		}
+		switch {
+		case dt >= 2500 && heavy.bytes >= dt*128 && heavy.bytes > other.bytes*4 && heavy.large*3 >= heavy.packets*2 && (k.proto == 17 || other.growth || heavy.bytes >= dt*512):
+			f.class = Bulk
+		case dt >= 100 && ms-b.at < 250 && a.rhythm >= 6 && b.rhythm >= 6 &&
+			a.rhythm*2 >= a.packets && b.rhythm*2 >= b.packets && a.small*5 >= a.packets*4 && b.small*5 >= b.packets*4 && a.bytes+b.bytes <= dt*160:
+			f.class = Fast
+		}
+	}
+	for _, r := range rules {
+		if r.Protocol == k.proto && (r.Port == k.x || r.Port == k.y) {
+			f.class = r.Class
+			break
+		}
+	}
+	d := Decision{Class: f.class, Flow: f.id}
+	if sequence && f.class == Bulk {
+		f.seq++
+		d.Seq = f.seq
+	}
+	return d
+}

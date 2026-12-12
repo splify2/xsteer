@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/transport"
@@ -293,6 +294,9 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 	}
 	if h.opt.Policy != nil {
 		h.opt.Policy.Observe(key, req)
+		if metrics, ok := h.opt.Policy.(interface{ ObserveClasses(qos.Stats) }); ok {
+			metrics.ObserveClasses(h.flows.Snapshot(now, &h.qstats))
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -303,6 +307,9 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 	nc, _ := s.nc.(net.Conn)
 	stats := xlink.Stats(nc)
 	r := m.Measure(now, req.Received, rel+received, stats)
+	if s.packets != nil {
+		s.packets.Loss.Store(max(req.Loss, r.Loss))
+	}
 	c := h.opt.Conf
 	r.CPU = noise.CipherKbps(s.tx.Kind())
 	r.Limit = c.LinkKbps
@@ -311,6 +318,7 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 	}
 	r.Uplink, r.Busy = h.paths.book.Update(now, xlink.ID{Key: key, Conn: s.connID}, m.Outgoing, req)
 	r.Class, r.Confidence, r.Shelf = m.Push(xlink.Sample{Rate: r.Rate, RTT: max(r.RTT, req.RTT), Loss: max(r.Loss, req.Loss)}, r.Capacity, req.Capacity)
+	r.Classes = h.flows.Snapshot(now, &h.qstats)
 	h.paths.local.Update(now, xlink.ID{Key: key, Conn: s.connID}, 0, r)
 	b := r.Encode()
 	if id%15 == 1 {
@@ -319,9 +327,12 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 	}
 	return s.tx.WriteLink(s.st, xlink.ReplyOp, id, b)
 }
-func readReport(b []byte) (xlink.Report, uint32, error) {
+func readReport(b []byte, classes bool) (xlink.Report, uint32, error) {
 	f, p, e := wire.ParseFrame(b, 2)
 	r, ok := xlink.Decode(p)
+	if classes {
+		r, ok = xlink.DecodeClasses(p)
+	}
 	if e != nil || !ok || f.Op != xlink.ReportOp || f.ID == 0 {
 		return r, 0, noise.ErrChannel
 	}

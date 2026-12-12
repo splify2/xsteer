@@ -7,8 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"github.com/splify2/xsteer/provider"
-	"github.com/splify2/xsteer/xlink"
 	"net"
 	"net/netip"
 	"runtime"
@@ -16,6 +14,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/splify2/xsteer/internal/qos"
+	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/xlink"
 )
 
 // Пределы. Совпадают с движком на C (XS_PEERS_MAX и прочие) — конфигурация носится между
@@ -77,6 +79,8 @@ type Peer struct {
 
 // Conf — всё, что можно печатать. Секретов здесь нет ни одного.
 type Conf struct {
+	Traffic        []qos.Rule
+	DSCP           byte
 	GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error) `json:"-"`
 	TokenLabel     string
 	SignedNodes    []byte
@@ -337,6 +341,12 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 
 		if inPeer == sectIface {
 			switch {
+			case ieq(key, "TrafficClass"):
+				r, ok := qos.ParseRule(val)
+				if !ok || len(c.Traffic) >= 64 {
+					return nil, nil, fmt.Errorf("TrafficClass требует udp/порт/xlossless, tcp/порт/bulk или normal")
+				}
+				c.Traffic = append(c.Traffic, r)
 			case ieq(key, "LosslessPort"):
 				port, e := strconv.ParseUint(val, 10, 16)
 				if role != RoleHub || e != nil || port == 0 || c.LosslessPort != 0 {

@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/link"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/route"
@@ -56,9 +57,13 @@ const streamWatchMS = 200
 // Отдельно от c.stats.lastRx, и это не дублирование: тот общий на все соединения клиента, и живое
 // соседнее соединение скрывало бы мёртвое.
 type streamLive struct {
-	tx, rx  atomic.Int64
-	packets *noise.TunPackets
-	monitor *monitor
+	priorityUntil atomic.Int64
+	out           *qos.Queue
+	classes       bool
+	write         sync.Mutex
+	tx, rx        atomic.Int64
+	packets       *noise.TunPackets
+	monitor       *monitor
 }
 
 // streamJudge — решение «путь мёртв» для потока: мы отправили ПОСЛЕ последнего приёма, и тишина
@@ -193,6 +198,9 @@ func (c *Client) prepare(ctx context.Context, id int, nc net.Conn, path xlink.Pa
 	st := wire.NewStream(nc)
 	hs := &noise.HS{Provider: c.opt.Conf.Provider, TunDatagrams: path.Key == c.hub.pub && noise.CanDatagram(nc)}
 	defer hs.Wipe()
+	if hs.Provider {
+		hs.ClassFlag = noise.FlagClasses
+	}
 
 	mtuSay := wire.MTUDefault
 	if c.opt.Conf.MTU > 0 && c.opt.Conf.MTU < mtuSay {
@@ -223,6 +231,7 @@ func (c *Client) prepare(ctx context.Context, id int, nc net.Conn, path xlink.Pa
 			return nil, err
 		}
 		p.channel = ch
+		p.classes = hs.Peer.Flags&hs.ClassFlag != 0
 		st.Until = ch.Until
 		p.packets, err = hs.NewTunPackets(nc, tx, rx, ch, func() { c.stats.dropped.Add(1) })
 		if err != nil {
@@ -299,7 +308,17 @@ func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *pre
 
 	sctx, stop := context.WithCancel(ctx)
 	defer stop()
-	done := make(chan error, 3)
+	workers := 3
+	done := make(chan error, 4)
+	if p.classes {
+		live.out = qos.NewQueue()
+		live.classes = p.classes
+		p.packets.SetCounters(&c.qstats)
+		c.lanes[id].Store(live)
+		defer c.lanes[id].CompareAndSwap(live, nil)
+		workers++
+		go func() { done <- c.sendQueued(sctx, p, live) }()
+	}
 	go func() { done <- c.streamIn(sctx, id, st, rx, dev, live) }()
 	go func() { done <- c.streamOut(sctx, id, st, tx, dev, mtu, live) }()
 	go func() { done <- c.streamWatch(sctx, live) }()
@@ -312,7 +331,7 @@ func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *pre
 	}
 	var next *prepared
 	var err error
-	count := 3
+	count := workers
 	select {
 	case err = <-done:
 		count--
@@ -374,6 +393,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 	last := nowMS()
 	lastProbe := int64(0)
 	lastReport := nowMS()
+	send := func(n int) error { live.write.Lock(); defer live.write.Unlock(); return c.streamSend(st, tx, row, n) }
 	for ctx.Err() == nil {
 		// Проба живости. В потоке согласовывать MTU нечем — сегментацией распоряжается ядро, — но
 		// проба нужна не ради размера: хаб отвечает на неё эхом, и это ЕДИНСТВЕННЫЙ признак того,
@@ -390,7 +410,10 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 		// «тишина при активной отправке» (streamWatch) оборвало бы живую сессию. В C она уходит
 		// из тела цикла безусловно — теперь и здесь.
 		if now := nowMS(); live.monitor != nil && now-lastReport >= streamProbeMS {
-			if err := live.monitor.send(); err != nil {
+			live.write.Lock()
+			err := live.monitor.send()
+			live.write.Unlock()
+			if err != nil {
 				return err
 			}
 			lastReport = now
@@ -398,7 +421,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 		}
 		if now := nowMS(); now-lastProbe >= streamProbeMS {
 			if n, ok := wire.ProbeBuild(row[wire.HdrRoom:wire.HdrRoom+wire.ProbeMin], wire.ProbeMin); ok {
-				if err := c.streamSend(st, tx, row, n); err != nil {
+				if err := send(n); err != nil {
 					return err
 				}
 				last = now
@@ -406,7 +429,19 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 			}
 			lastProbe = now
 		}
-		ok, err := dev.WaitRead(200 * time.Millisecond)
+		var ok bool
+		var err error
+		if c.opt.Conf.Provider && len(c.devs) > 0 && id >= len(c.devs) {
+			// У дополнительных соединений нет собственного читателя TUN.
+			// На единственной очереди один читатель сохраняет порядок отправки.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(200 * time.Millisecond):
+			}
+		} else {
+			ok, err = dev.WaitRead(200 * time.Millisecond)
+		}
 		if err != nil {
 			return err
 		}
@@ -414,7 +449,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 			// Keepalive: пустая запись с разбросом интервала. Настоящий TCP держит соединение
 			// своими средствами лишь через часы, а отображение NAT живёт минуты.
 			if keep > 0 && nowMS()-last >= keep {
-				if err := c.streamSend(st, tx, row, 0); err != nil {
+				if err := send(0); err != nil {
 					return err
 				}
 				last = nowMS()
@@ -430,7 +465,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 		// настроил совместимость с хабом, который пачек не понимает, и ищет причину где угодно,
 		// только не в нём.
 		maxFrames := wire.BatchFramesMax
-		if c.opt.NoBatch || live.packets != nil {
+		if c.opt.NoBatch || live.out != nil || live.packets != nil {
 			maxFrames = 1
 		}
 		for len(frames) < maxFrames {
@@ -470,7 +505,9 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 				continue
 			}
 		}
-		if !live.packets.Send(row[wire.HdrRoom : wire.HdrRoom+pn]) {
+		if live.out != nil {
+			c.enqueue(live, row[wire.HdrRoom:wire.HdrRoom+pn])
+		} else if !live.packets.Send(row[wire.HdrRoom : wire.HdrRoom+pn]) {
 			if err := c.streamSend(st, tx, row, pn); err != nil {
 				return err
 			}
@@ -503,12 +540,36 @@ func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *nois
 	dev tun.Device, live *streamLive) error {
 	s := &sess{} // нужен onFrame: в потоке из него используется только запись в устройство
 	var mu sync.Mutex
+	if live.classes {
+		tickCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		defer func() { cancel(); <-done }()
+		go func() {
+			defer close(done)
+			tick := time.NewTicker(5 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-tickCtx.Done():
+					return
+				case now := <-tick.C:
+					mu.Lock()
+					flush := false
+					c.order.Tick(now, func(b []byte) { c.receive(s, id, b, dev, live); flush = true })
+					if flush {
+						_ = dev.Flush()
+					}
+					mu.Unlock()
+				}
+			}
+		}()
+	}
 	if live.packets != nil {
 		live.packets.Start(ctx, func(pt []byte) {
 			mu.Lock()
 			defer mu.Unlock()
 			live.rx.Store(nowMS())
-			c.onFrame(s, id, pt, dev)
+			c.receive(s, id, pt, dev, live)
 			_ = dev.Flush()
 		})
 	}
@@ -538,11 +599,11 @@ func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *nois
 		live.rx.Store(nowMS())
 		mu.Lock()
 		if len(pt) > 0 && pt[0] == wire.CtlBatch {
-			if !wire.BatchIter(pt, func(f []byte) { c.onFrame(s, id, f, dev) }) {
+			if !wire.BatchIter(pt, func(f []byte) { c.receive(s, id, f, dev, live) }) {
 				c.stats.dropped.Add(1)
 			}
 		} else {
-			c.onFrame(s, id, pt, dev)
+			c.receive(s, id, pt, dev, live)
 		}
 		// ВСПЛЕСК КОНЧИЛСЯ ЗДЕСЬ, и устройству надо об этом сказать.
 		//

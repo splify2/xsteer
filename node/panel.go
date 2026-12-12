@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/skip2/go-qrcode"
+	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
 )
@@ -268,6 +269,17 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 			return "", denied
 		}
 		return n.issue(Grant{Full: f("full") == "yes", Exit: f("exit"), SNI: f("sni"), NodeName: f("node_label"), Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
+	}
+	if op == "classes" {
+		var rules []qos.Rule
+		for _, line := range strings.Fields(f("rules")) {
+			r, ok := qos.ParseRule(line)
+			if !ok || len(rules) >= 64 {
+				return "", denied
+			}
+			rules = append(rules, r)
+		}
+		return "", n.change("администратор", "Классы xtun", src, func(s *Network) error { s.Traffic = rules; return nil })
 	}
 	if op == "replicate" {
 		return "", n.replicate(key, f("node"), src)
