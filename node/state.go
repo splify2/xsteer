@@ -20,7 +20,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -497,9 +496,6 @@ func (n *Node) issue(g Grant, pin, source string) (string, error) {
 	})
 	return link, e
 }
-func (t *Token) allows(node string) bool {
-	return t != nil && !t.Revoked && t.Until > now() && (len(t.Nodes) == 0 || slices.Contains(t.Nodes, node))
-}
 func (s *Network) redeem(raw Key, join bool) (*Token, error) {
 	h := sha256.Sum256(raw[:])
 	t := s.token(id(h))
@@ -562,7 +558,7 @@ func (n *Node) register(raw, key Key, source string) ([]byte, error) {
 			}
 		}
 		for i, m := range s.Members {
-			if t.allows(m.ID) && (m.ID == n.id || now()-n.stats[m.ID].Seen < 12) {
+			if s.allows(t, m.ID) && (m.ID == n.id || now()-n.stats[m.ID].Seen < 12) {
 				out = append([]byte("XSB3"), s.Root[:]...)
 				out = append(out, flags|0x40, byte(len(t.Label)))
 				out = append(out, t.Label...)

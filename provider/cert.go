@@ -29,11 +29,18 @@ const (
 )
 
 type Trust struct {
+	// Blocked принадлежит опубликованному снимку управляемой сети.
+	Blocked map[[32]byte]bool
 	Names   map[[32]byte]string
 	Root    [32]byte
 	Chain   []byte
 	Revoked [][32]byte
 }
+
+func (t Trust) IsRevoked(k [32]byte) bool {
+	return t.Blocked[k] || slices.Contains(t.Revoked, k)
+}
+
 type Cert struct {
 	Name       string
 	Role       byte
@@ -108,12 +115,12 @@ func (c Cert) signedBy(k [32]byte, b []byte) bool {
 
 func (t Trust) Verify(chain []byte, key [32]byte, hub bool, need uint16, now uint64) (Cert, error) {
 	certs, e := ParseChain(chain)
-	if e != nil || t.Root == [32]byte{} || slices.Contains(t.Revoked, t.Root) {
+	if e != nil || t.Root == [32]byte{} || t.IsRevoked(t.Root) {
 		return Cert{}, ErrCert
 	}
 	p := Cert{Key: t.Root, End: ^uint64(0), Rights: 0xffff}
 	for _, c := range certs {
-		if !c.follows(p) || slices.Contains(t.Revoked, c.Key) || now < c.Start || now >= c.End || c.Rights&need != need || !c.signedBy(p.Key, chain) {
+		if !c.follows(p) || t.IsRevoked(c.Key) || now < c.Start || now >= c.End || c.Rights&need != need || !c.signedBy(p.Key, chain) {
 			return Cert{}, ErrCert
 		}
 		chain = chain[Size+len(c.Name):]

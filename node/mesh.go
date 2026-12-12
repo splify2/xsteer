@@ -136,12 +136,7 @@ func (n *Node) trust(s *Network) provider.Trust {
 	if e != nil {
 		return provider.Trust{}
 	}
-	t := provider.Trust{Root: s.Root, Chain: leaf, Names: s.index.names}
-	for _, d := range s.Devices {
-		if d.Revoked || s.token(d.Token) == nil || s.token(d.Token).Revoked {
-			t.Revoked = append(t.Revoked, d.Key)
-		}
-	}
+	t := provider.Trust{Root: s.Root, Chain: leaf, Names: s.index.names, Blocked: s.index.blocked}
 	n.cached = t
 	return t
 }
@@ -158,7 +153,7 @@ func (n *Node) Lookup(key Key) (int, provider.Trust, uint16) {
 		return -1, trust, provider.Down
 	}
 	t := s.token(d.Token)
-	if d.Revoked || !t.allows(n.id) {
+	if d.Revoked || !s.allows(t, n.id) {
 		return -1, trust, 0
 	}
 	if len(d.Chain) == 0 {
@@ -184,7 +179,7 @@ func (n *Node) Link(x *noise.Session, key Key) {
 	n.mu.Lock()
 	s := &n.data.Network
 	d := s.device(key)
-	if d == nil || d.Revoked || !s.token(d.Token).allows(n.id) {
+	if d == nil || d.Revoked || !s.allows(s.token(d.Token), n.id) {
 		n.mu.Unlock()
 		return
 	}
@@ -583,7 +578,7 @@ func (n *Node) Observe(key Key, r xlink.Report) {
 	defer n.mu.Unlock()
 	s := &n.data.Network
 	d := s.device(key)
-	if d == nil || d.Revoked || !s.token(d.Token).allows(n.id) || s.token(d.Token).Rights&provider.Link == 0 {
+	if d == nil || d.Revoked || !s.allows(s.token(d.Token), n.id) || s.token(d.Token).Rights&provider.Link == 0 {
 		return
 	}
 	n.recordReport(r)
@@ -601,7 +596,7 @@ func (n *Node) deviceLink(x *noise.Session, key Key, op byte, channel uint32, p 
 	n.mu.Lock()
 	s := &n.data.Network
 	d := s.device(key)
-	if d == nil || d.Revoked || !s.token(d.Token).allows(n.id) || s.token(d.Token).Rights&provider.Link == 0 {
+	if d == nil || d.Revoked || !s.allows(s.token(d.Token), n.id) || s.token(d.Token).Rights&provider.Link == 0 {
 		n.mu.Unlock()
 		return
 	}
@@ -610,7 +605,13 @@ func (n *Node) deviceLink(x *noise.Session, key Key, op byte, channel uint32, p 
 	switch {
 	case op == 5 && channel == 0 && len(p) == 0:
 		reply = 6
-		for _, k := range n.trust(s).Revoked {
+		// Клиентский ответ 6 старого формата допускает не более 64 ключей.
+		// Никогда не выдаём неполный набор за полный.
+		if len(s.index.blocked) > 64 {
+			n.mu.Unlock()
+			return
+		}
+		for k := range s.index.blocked {
 			out = append(out, k[:]...)
 		}
 	case op == 7 && channel != 0 && len(p) == 72 && be.Uint32(p[40:]) <= 3 && be.Uint32(p[44:]) <= 100 && be.Uint32(p[32:]) <= 1000:

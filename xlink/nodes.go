@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/splify2/xsteer/provider"
@@ -72,7 +71,7 @@ func (d Directory) Sign(sk ed25519.PrivateKey) ([]byte, error) {
 }
 func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 	var d Directory
-	if len(b) < 132 || len(b) > DirectoryMax || (string(b[:4]) != "XSN3" && string(b[:4]) != "XSN2") || t.Root == [32]byte{} || slices.Contains(t.Revoked, t.Root) || !ed25519.Verify(t.Root[:], b[:len(b)-64], b[len(b)-64:]) {
+	if len(b) < 132 || len(b) > DirectoryMax || (string(b[:4]) != "XSN3" && string(b[:4]) != "XSN2") || t.Root == [32]byte{} || t.IsRevoked(t.Root) || !ed25519.Verify(t.Root[:], b[:len(b)-64], b[len(b)-64:]) {
 		return d, provider.ErrCert
 	}
 	d.Start, d.End = be.Uint64(b[4:]), be.Uint64(b[12:])
@@ -106,7 +105,11 @@ func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 				return Directory{}, provider.ErrCert
 			}
 			size := int(p[0])
-			n.Name = string(p[1:1+size]) + "." + domain + ".xst"
+			label := string(p[1 : 1+size])
+			if !provider.Label(label) {
+				return Directory{}, provider.ErrCert
+			}
+			n.Name = label + "." + domain + ".xst"
 			if _, _, ok := provider.SplitName(n.Name); !ok || names[n.Name] || keys[n.Key] {
 				return Directory{}, provider.ErrCert
 			}
@@ -125,7 +128,7 @@ func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 			return Directory{}, provider.ErrCert
 		}
 		addresses[n.Addr] = true
-		if !slices.Contains(t.Revoked, n.Key) {
+		if !t.IsRevoked(n.Key) {
 			d.Nodes = append(d.Nodes, n)
 		}
 	}

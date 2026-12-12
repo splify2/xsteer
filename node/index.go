@@ -2,11 +2,12 @@ package node
 
 import (
 	"fmt"
+	"slices"
+	"strings"
+
 	"github.com/splify2/xsteer/hub"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/xlink"
-	"slices"
-	"strings"
 )
 
 const maxTokens = 16384
@@ -17,13 +18,19 @@ const maxAudit = 100000
 type index struct {
 	members, tokens, devices map[string]int
 	names                    map[Key]string
+	blocked                  map[Key]bool
+	access                   [][xlink.MaxNodes / 64]uint64
 }
 
 func (s *Network) reindex() error {
 	if len(s.Members) > xlink.MaxNodes || len(s.Tokens) > maxTokens || len(s.Devices) > hub.DeviceSlots || len(s.Audit) > maxAudit || s.Cursor < 0 || s.Cursor >= maxAudit || len(s.Audit) < maxAudit && s.Cursor != 0 {
 		return denied
 	}
-	v := index{make(map[string]int, len(s.Members)), make(map[string]int, len(s.Tokens)), make(map[string]int, len(s.Devices)), make(map[Key]string)}
+	v := index{
+		members: make(map[string]int, len(s.Members)), tokens: make(map[string]int, len(s.Tokens)), devices: make(map[string]int, len(s.Devices)),
+		names: make(map[Key]string, len(s.Members)), blocked: make(map[Key]bool),
+		access: make([][xlink.MaxNodes / 64]uint64, len(s.Tokens)),
+	}
 	for i, m := range s.Members {
 		if _, ok := v.members[m.ID]; ok {
 			return denied
@@ -36,16 +43,35 @@ func (s *Network) reindex() error {
 			return denied
 		}
 		v.tokens[t.ID] = i
+		for _, id := range t.Nodes {
+			j, ok := v.members[id]
+			if !ok {
+				return denied
+			}
+			v.access[i][j/64] |= 1 << (j % 64)
+		}
 	}
 	for i, d := range s.Devices {
 		if _, ok := v.devices[d.ID]; ok || d.ID != id(d.Key) || d.Slot != i {
 			return denied
 		}
 		v.devices[d.ID] = i
+		if j, ok := v.tokens[d.Token]; d.Revoked || !ok || s.Tokens[j].Revoked {
+			v.blocked[d.Key] = true
+		}
 	}
 	s.index = v
 	return nil
 }
+func (s *Network) allows(t *Token, node string) bool {
+	if t == nil || t.Revoked || t.Until <= now() {
+		return false
+	}
+	i, hasToken := s.index.tokens[t.ID]
+	j, hasNode := s.index.members[node]
+	return hasToken && hasNode && (len(t.Nodes) == 0 || s.index.access[i][j/64]&(1<<(j%64)) != 0)
+}
+
 func (s *Network) member(k string) *Member {
 	if i, ok := s.index.members[k]; ok {
 		return &s.Members[i]
@@ -129,6 +155,16 @@ func (s *Network) provision(k Key, m *Member) error {
 func (s *Network) assignDomain(k Key, d string) error {
 	if !provider.Domain(d) || len(d) > 246 {
 		return denied
+	}
+	old, err := xlink.Verify(s.Signed, provider.Trust{Root: s.Root}, uint64(now()))
+	if err != nil || len(old.Nodes) != len(s.Members) {
+		return denied
+	}
+	for i, m := range s.Members {
+		v := old.Nodes[i]
+		if v.Name != "" || v.Key != m.Key || v.Addr != m.Address || m.ID != id(v.Key) {
+			return denied
+		}
 	}
 	s.Domain = d
 	for i := range s.Members {
