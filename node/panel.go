@@ -8,6 +8,7 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -228,7 +229,12 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		link, e := p.action(op, src, r)
 		if e != nil {
 			w.WriteHeader(400)
-			p.render(w, true, csrf, "Операция отклонена. Проверьте права, параметры и доступность корня.", "", nil)
+			msg := "Операция отклонена. Проверьте права, параметры и доступность корня."
+			var ue userError
+			if errors.As(e, &ue) {
+				msg = string(ue)
+			}
+			p.render(w, true, csrf, msg, "", nil)
 			return
 		}
 		if link != "" {

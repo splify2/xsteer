@@ -143,8 +143,8 @@ details>summary{cursor:pointer;color:var(--text2)}details[open]>summary{margin-b
 <div class="row">{{if online $m.Seen}}<span class="status on">Работает</span>{{else}}<span class="status off">Нет связи</span>{{end}}
 {{if and $.Active (ne .ID $.ID)}}<details><summary>Передать управление</summary><form method="post" class="row">{{template "csrf" $}}<input type="hidden" name="id" value="{{.ID}}"><label class="check"><input required type="checkbox" name="confirm" value="yes">Передать управление сетью этому серверу</label><button name="op" value="transfer">Передать</button></form></details>{{end}}</div></div>{{end}}</div>
 {{if .Active}}<form method="post" class="card">{{template "csrf" .}}<input type="hidden" name="role" value="join"><input type="hidden" name="rights" value="1"><input type="hidden" name="days" value="1"><input type="hidden" name="limit" value="1"><input type="hidden" name="label" value="Новый сервер">{{range $i, $s := .SNI}}{{if eq $i 0}}<input type="hidden" name="sni" value="{{$s}}">{{end}}{{end}}
-<h2>Добавить сервер</h2><p>Создайте приглашение и запустите на новом сервере <code>install.sh --join 'ссылка'</code></p>
-<div class="row"><input name="node_label" maxlength="63" placeholder="Короткое имя, необязательно" aria-label="Короткое имя сервера"><button name="op" value="issue">Создать приглашение для сервера</button></div></form>{{end}}
+<h2>Добавить сервер</h2><p>Создайте приглашение и запустите на новом сервере <code>install.sh --join 'ссылка'</code>. Имя можно не указывать, оно подберётся само</p>
+<div class="row"><input name="node_label" maxlength="63" pattern="[a-zA-Z0-9-]{1,63}" title="Латинские буквы, цифры и дефис" placeholder="Короткое имя, например ab" aria-label="Короткое имя сервера"><button name="op" value="issue">Создать приглашение для сервера</button></div></form>{{end}}
 </section>
 
 <section id="settings" class="tab">

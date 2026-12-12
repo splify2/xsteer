@@ -96,7 +96,19 @@ func (s Network) clone() Network {
 	s.Audit = slices.Clone(s.Audit)
 	return s
 }
+
+// userError несёт понятное администратору объяснение отказа.
+type userError string
+
+func (e userError) Error() string { return string(e) }
+
+const (
+	errNameBad   = userError("Имя сервера: латинские строчные буквы, цифры и дефис, до 63 знаков")
+	errNameTaken = userError("Это имя уже занято сервером или неиспользованным приглашением. Оставьте поле пустым, и имя подберётся само")
+)
+
 func (s *Network) allocate(label string) (string, error) {
+	label = strings.ToLower(strings.TrimSpace(label))
 	used := map[string]bool{}
 	for _, m := range s.Members {
 		used[m.Name] = true
@@ -116,13 +128,13 @@ func (s *Network) allocate(label string) (string, error) {
 		}
 		name := l + "." + s.Domain + ".xst"
 		if !provider.Label(l) || len(name) > 253 {
-			return "", denied
+			return "", errNameBad
 		}
 		if !used[name] {
 			return name, nil
 		}
 		if label != "" {
-			return "", denied
+			return "", errNameTaken
 		}
 	}
 	return "", denied
