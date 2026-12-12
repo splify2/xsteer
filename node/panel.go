@@ -496,6 +496,10 @@ func (p *panel) changePassword(r *http.Request, src string) bool {
 	n.data.Password, n.data.Salt = hash, salt
 	s := n.data.Network
 	if s.Manager == n.id {
+		if n.archive(s) != nil {
+			n.data = old
+			return false
+		}
 		s.Audit = slices.Clone(s.Audit)
 		s.record("администратор", "Смена пароля", src)
 		s.Revision++

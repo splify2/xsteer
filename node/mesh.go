@@ -75,12 +75,20 @@ func (n *Node) join(link, pin string) (s Network, e error) {
 	if e != nil {
 		return s, e
 	}
+	if _, domain, _ := provider.SplitName(t.Name); n.cfg.Domain != "" && domain != n.cfg.Domain {
+		return s, denied
+	}
 	req, _ := json.Marshal(n.member())
 	raw, e := bootstrap.Post(context.Background(), t, "/v2/join", req, nil)
 	if e != nil || json.Unmarshal(raw, &s) != nil || s.Root != t.Root || s.validate() != nil {
 		return Network{}, denied
 	}
-	return s, nil
+	for _, m := range s.Members {
+		if m.Name == t.Name && m.Panel == t.Address {
+			return s, nil
+		}
+	}
+	return Network{}, denied
 }
 
 func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
@@ -130,13 +138,11 @@ func (n *Node) trust(s *Network) provider.Trust {
 	}
 	t := provider.Trust{Root: s.Root, Chain: leaf}
 	if s.Domain != "" {
-		t.Names = make(map[Key]string, len(s.Members))
+		t.Names = s.indices().names
 		t.NamesUntil = be.Uint64(s.Signed[12:])
-		for _, m := range s.Members {
-			t.Names[m.Key] = m.Name
-		}
 	}
 	t.Revoked = s.indices().revoked
+	t.RevocationIndex = s.indices().denied
 	return t
 }
 func (n *Node) Lookup(key Key) (int, provider.Trust, uint16) {
@@ -381,6 +387,9 @@ func (n *Node) promote(target, source string) error {
 	} else {
 		s.Revision = 0
 	}
+	if err := n.archive(s); err != nil {
+		return err
+	}
 	s.record("администратор", "Аварийное назначение · "+target, source)
 	return n.save(s)
 }
@@ -463,7 +472,7 @@ func LoadConfig(dir string) (Config, error) {
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return c, e
 	}
-	for name, v := range map[string]*string{"IP": &c.IP, "DOMAIN": &c.Domain, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
+	for name, v := range map[string]*string{"IP": &c.IP, "IPV6": &c.IPv6, "TUNNEL": &c.Tunnel, "DOMAIN": &c.Domain, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
 		if b := os.Getenv("XNODE_" + name); b != "" {
 			*v = b
 		}
@@ -568,7 +577,7 @@ func (n *Node) delegate(s *Network, m Member) error {
 	req, _ := json.Marshal(m)
 	b, e := meshRPC(*s.member(s.Main), s.TLSCA, n.data.Private, n.trust(s), signMember, req)
 	var d delegation
-	if e != nil || json.Unmarshal(b, &d) != nil || d.Member.Name != m.Name || d.Member.Key != m.Key || d.Member.Issuer != m.Issuer || d.Member.Panel != m.Panel || d.Member.Address != m.Address {
+	if e != nil || json.Unmarshal(b, &d) != nil || d.Member.Name != m.Name || d.Member.Key != m.Key || d.Member.Issuer != m.Issuer || d.Member.Panel != m.Panel || d.Member.Address != m.Address || d.Member.IPv6 != m.IPv6 || d.Member.Tunnel != m.Tunnel {
 		return denied
 	}
 	if m.ID == s.Manager {

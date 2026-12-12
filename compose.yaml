@@ -4,6 +4,8 @@ services:
     build: .
     environment:
       XNODE_DOMAIN: ${XNODE_DOMAIN:-}
+      XNODE_IPV6: ${XNODE_IPV6:-}
+      XNODE_TUNNEL: ${XNODE_TUNNEL:-}
       XNODE_IP: ${XNODE_IP:?Укажите публичный IPv4}
     ports:
       - "80:80/tcp"

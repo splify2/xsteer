@@ -1,4 +1,4 @@
-// Package provider проверяет цепочки XSC2. Закрепление корня передаётся
+// Package provider проверяет цепочки XSC2 и XSC3. Закрепление корня передаётся
 // отдельно от цепочки, присланной собеседником.
 package provider
 
@@ -29,11 +29,12 @@ const (
 )
 
 type Trust struct {
-	Names      map[[32]byte]string
-	NamesUntil uint64
-	Root       [32]byte
-	Chain      []byte
-	Revoked    [][32]byte
+	Names           map[[32]byte]string
+	NamesUntil      uint64
+	Root            [32]byte
+	Chain           []byte
+	Revoked         [][32]byte
+	RevocationIndex map[[32]byte]bool
 }
 type Cert struct {
 	Role       byte
@@ -43,7 +44,7 @@ type Cert struct {
 	Name       string
 }
 
-var ErrCert = errors.New("XSC2 — неверная подпись, роль, права, срок или отзыв")
+var ErrCert = errors.New("XSC2/XSC3 — неверная подпись, роль, права, срок или отзыв")
 var be = binary.BigEndian
 
 func (c Cert) Sign(k ed25519.PrivateKey) ([]byte, error) {
@@ -112,15 +113,25 @@ func (c Cert) delegates(child Cert) bool {
 		child.Start >= c.Start && child.End <= c.End && child.Rights & ^c.Rights == 0 && c.permits(child)
 }
 
+// IsRevoked использует индекс неизменяемого снимка. После добавления
+// локальных запретов проверяем также дополненную часть списка.
+func (t Trust) IsRevoked(key [32]byte) bool {
+	n := len(t.RevocationIndex)
+	if n > len(t.Revoked) {
+		n = 0
+	}
+	return t.RevocationIndex[key] || slices.Contains(t.Revoked[n:], key)
+}
+
 func (t Trust) Verify(chain []byte, key [32]byte, hub bool, need uint16, now uint64) (Cert, error) {
-	if t.Root == [32]byte{} || slices.Contains(t.Revoked, t.Root) {
+	if t.Root == [32]byte{} || t.IsRevoked(t.Root) {
 		return Cert{}, ErrCert
 	}
 	parent := Cert{Key: t.Root, End: ^uint64(0), Rights: 0xffff}
 	for len(chain) > 0 {
 		c, rest, e := Decode(chain)
 		end := len(chain) - len(rest)
-		if e != nil || !parent.delegates(c) || now < c.Start || now >= c.End || c.Rights&need != need || slices.Contains(t.Revoked, c.Key) ||
+		if e != nil || !parent.delegates(c) || now < c.Start || now >= c.End || c.Rights&need != need || t.IsRevoked(c.Key) ||
 			!ed25519.Verify(parent.Key[:], chain[:end-64], chain[end-64:end]) {
 			return Cert{}, ErrCert
 		}

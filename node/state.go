@@ -26,7 +26,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/splify2/xsteer/bootstrap"
 	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/xlink"
@@ -38,6 +37,7 @@ var be = binary.BigEndian
 
 type Key = [32]byte
 type Config struct {
+	IPv6, Tunnel                         string
 	Domain                               string
 	Dir                                  string `json:"-"`
 	IP                                   string
@@ -51,6 +51,7 @@ func (c Config) address(port int) netip.AddrPort {
 }
 
 type Member struct {
+	IPv6, Tunnel   netip.Addr
 	Name           string
 	ID             string
 	Key, Issuer    Key
@@ -165,7 +166,7 @@ func (s *Network) sign(k Key) error {
 	}
 	d := xlink.Directory{Start: uint64(now() - 60), End: uint64(time.Now().AddDate(1, 0, 0).Unix())}
 	for _, m := range s.Members {
-		d.Nodes = append(d.Nodes, xlink.Node{Key: m.Key, Name: m.Name, Addr: m.Address, Modes: 3})
+		d.Nodes = append(d.Nodes, xlink.Node{Key: m.Key, Name: m.Name, IPv6: m.IPv6, Tunnel: m.Tunnel, Addr: m.Address, Modes: 3})
 	}
 	b, err := d.Sign(signing(k))
 	if err == nil {
@@ -177,7 +178,8 @@ func (s *Network) validate() error {
 	if !s.reindex() {
 		return denied
 	}
-	list, e := bootstrap.Verify(s.Root, s.Signed, uint64(now()))
+	dir, e := xlink.Verify(s.Signed, provider.Trust{Root: s.Root}, uint64(now()))
+	list := dir.Nodes
 	if e != nil || len(list) != len(s.Members) || s.member(s.Manager) == nil || s.member(s.Main) == nil {
 		return denied
 	}
@@ -194,7 +196,7 @@ func (s *Network) validate() error {
 		if s.Domain != "" && (!named || domain != s.Domain || parent.Name != domain+".xst") || s.Domain == "" && (m.Name != "" || parent.Name != "") {
 			return denied
 		}
-		if m.verifyTLS(roots) != nil || v.Key != m.Key || v.Address != m.Address || m.ID != id(v.Key) || v.Name != m.Name || err != nil || len(rest) != 0 || parent.Role != provider.Intermediate || parent.Key != m.Issuer || !ed25519.Verify(s.Root[:], m.Parent[:len(m.Parent)-64], m.Parent[len(m.Parent)-64:]) {
+		if m.verifyTLS(roots) != nil || v.Key != m.Key || v.Addr != m.Address || v.IPv6 != m.IPv6 || v.Tunnel != m.Tunnel || m.ID != id(v.Key) || v.Name != m.Name || err != nil || len(rest) != 0 || parent.Role != provider.Intermediate || parent.Key != m.Issuer || !ed25519.Verify(s.Root[:], m.Parent[:len(m.Parent)-64], m.Parent[len(m.Parent)-64:]) {
 			return denied
 		}
 	}
@@ -208,7 +210,9 @@ func (n *Node) root() (k Key, e error) {
 	return Key(b), nil
 }
 func (n *Node) member() Member {
-	return Member{ID: n.id, Key: pub(n.data.Private), Issuer: verifyKey(n.data.Issuer), TLSPublic: verifyKey(n.data.TLSPrivate), Address: n.cfg.address(n.cfg.Hub), Panel: n.cfg.address(n.cfg.HTTPS)}
+	ip6, _ := netip.ParseAddr(n.cfg.IPv6)
+	tunnel, _ := netip.ParseAddr(n.cfg.Tunnel)
+	return Member{IPv6: ip6, Tunnel: tunnel, ID: n.id, Key: pub(n.data.Private), Issuer: verifyKey(n.data.Issuer), TLSPublic: verifyKey(n.data.TLSPrivate), Address: n.cfg.address(n.cfg.Hub), Panel: n.cfg.address(n.cfg.HTTPS)}
 }
 func (s *Network) reserved(k Key) bool {
 	if k == (Key{}) || k == s.Root || s.member(id(k)) != nil {
@@ -324,6 +328,15 @@ func (n *Node) commit(actor, action, source string, f func(*Network) error) erro
 }
 
 func Open(c Config, join, pin string) (*Node, error) {
+	for _, value := range []string{c.IPv6, c.Tunnel} {
+		if value == "" {
+			continue
+		}
+		addr, err := netip.ParseAddr(value)
+		if err != nil || addr.IsUnspecified() || addr.IsMulticast() || addr.Is4In6() || addr.Zone() != "" || value == c.IPv6 && !addr.Is6() {
+			return nil, errors.New("проверьте адреса XNODE_IPV6 и XNODE_TUNNEL")
+		}
+	}
 	ip, e := netip.ParseAddr(c.IP)
 	if e != nil || !ip.Is4() || ip.IsUnspecified() || ip.IsMulticast() {
 		return nil, errors.New("задайте IPv4 ноды в XNODE_IP")
@@ -405,7 +418,7 @@ func Open(c Config, join, pin string) (*Node, error) {
 			return nil, err
 		}
 	}
-	if m == nil || s.validate() != nil || m.Issuer != verifyKey(n.data.Issuer) || m.Address != n.member().Address || m.Panel != n.member().Panel || n.data.Password == (Key{}) {
+	if m == nil || s.validate() != nil || m.Issuer != verifyKey(n.data.Issuer) || m.Address != n.member().Address || m.Panel != n.member().Panel || m.IPv6 != n.member().IPv6 || m.Tunnel != n.member().Tunnel || n.data.Password == (Key{}) {
 		return nil, errors.New("состояние или адрес ноды не совпадает с подписанным списком")
 	}
 	if n.tls, e = certificates(c); e != nil {
