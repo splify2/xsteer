@@ -109,11 +109,13 @@ type Network struct {
 	AuditKey      Key
 }
 type local struct {
+	Generation                      Key
 	Private, Issuer, Salt, Password Key
 	TLSPrivate                      Key
 	Network                         Network
 }
 type Node struct {
+	journal  journal
 	snapshot *snapshot
 	delta    []byte
 	cached   *provider.Trust
@@ -289,27 +291,6 @@ func (s *Network) add(m Member, k Key) error {
 	s.Members = append(s.Members, m)
 	return s.sign(k)
 }
-func (n *Node) save(s Network) error {
-	if s.reindex() != nil {
-		return denied
-	}
-	if e := n.archive(s); e != nil {
-		return e
-	}
-	d := n.data
-	d.Network = s
-	b, e := json.Marshal(d)
-	if e == nil {
-		e = write(n.path("state.json"), b)
-	}
-	if e == nil {
-		n.delta = difference(&n.data.Network, &s)
-		n.snapshot = nil
-		n.data = d
-		n.cached = nil
-	}
-	return e
-}
 func (s *Network) record(actor, action, source string) {
 	e := Event{Time: now(), Actor: actor, Action: action}
 	if source != "" {
@@ -348,7 +329,7 @@ func (n *Node) commit(actor, action, source string, f func(*Network) error) erro
 	}
 	s.Revision++
 	s.record(actor, action, source)
-	e := n.save(s)
+	e := n.persist(s, previous == n.data.Issuer)
 	if e != nil {
 		n.data.Issuer = previous
 	}
@@ -407,7 +388,7 @@ func Open(c Config, join, pin string) (*Node, error) {
 		if e != nil {
 			return nil, e
 		}
-		if e = json.Unmarshal(b, &n.data); e != nil {
+		if e = json.Unmarshal(b, &n.data); e != nil || n.replay() != nil {
 			return nil, denied
 		}
 		n.id = id(pub(n.data.Private))

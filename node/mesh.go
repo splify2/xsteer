@@ -370,7 +370,7 @@ func (n *Node) syncOnce(ctx context.Context) error {
 		if err != nil || next.Domain != s.Domain || next.validate() != nil || !bytes.Equal(next.TLSCA, s.TLSCA) || next.Root != s.Root || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
 			return denied
 		}
-		if e = n.save(next); e != nil {
+		if e = n.persist(next, bytes.HasPrefix(data, []byte("XSD3"))); e != nil {
 			return e
 		}
 	}
