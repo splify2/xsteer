@@ -25,6 +25,7 @@ const Limit = 1 << 30
 var Pending = errors.New("заявка ожидает одобрения")
 var queue sync.Mutex
 var slots = make(chan struct{}, 8)
+var privateSlots = make(chan struct{}, 16)
 
 func name(dir string, k [32]byte, suffix string) string {
 	return filepath.Join(dir, hex.EncodeToString(k[:])+suffix)
@@ -97,14 +98,18 @@ func Serve(s *noise.Session, dir string, key [32]byte, revoked [][32]byte) error
 	if dir == "" {
 		return noise.ErrChannel
 	}
+	pool := slots
+	if s.Channel.Mask == provider.Down && s.Channel.Mode == 0 {
+		pool = privateSlots
+	}
 	select {
-	case slots <- struct{}{}:
-		defer func() { <-slots }()
+	case pool <- struct{}{}:
+		defer func() { <-pool }()
 	default:
 		return noise.ErrChannel
 	}
 	f, p, e := s.Read()
-	if e != nil || (f.Op != 1 && f.Op != 5) {
+	if e != nil {
 		return noise.ErrChannel
 	}
 	switch s.Channel.Mask {
@@ -147,6 +152,13 @@ func Serve(s *noise.Session, dir string, key [32]byte, revoked [][32]byte) error
 			}
 		}
 	case provider.Down:
+		if f.Op == ManifestOp && f.ID == 0 && len(p) == 32 {
+			file, m, e := published(dir, [32]byte(p))
+			if e != nil {
+				return e
+			}
+			return servePieces(s, file, m)
+		}
 		if f.Op != 1 || len(p) != 40 {
 			return noise.ErrChannel
 		}
@@ -263,7 +275,7 @@ func Enroll(s *noise.Session, t provider.Trust, key [32]byte, now uint64) ([]byt
 
 func Publish(dir, path string) ([32]byte, error) {
 	var id [32]byte
-	f, _, e := sharedFile(path, Limit)
+	f, size, e := sharedFile(path, Limit)
 	if e != nil {
 		return id, e
 	}
@@ -273,15 +285,14 @@ func Publish(dir, path string) ([32]byte, error) {
 		return id, e
 	}
 	defer os.Remove(out.Name())
-	h := sha256.New()
-	n, e := io.Copy(io.MultiWriter(out, h), io.LimitReader(f, Limit+1))
+	m, e := digest(io.TeeReader(f, out), size)
 	if e = errors.Join(e, out.Close()); e != nil {
 		return id, e
 	}
-	if n > Limit {
-		return id, noise.ErrChannel
+	id = m.ID
+	if e = atomicFile(dir, name(dir, id, ".xdm"), m.encode()); e != nil {
+		return id, e
 	}
-	copy(id[:], h.Sum(nil))
 	return id, os.Rename(out.Name(), name(dir, id, ".pub"))
 }
 func Download(s *noise.Session, id [32]byte, output string) error {

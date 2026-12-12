@@ -58,6 +58,7 @@ func usage() {
     xsteer approve КАТАЛОГ КЛЮЧ ЦЕПОЧКА АДРЕС/ПРЕФИКС
     xsteer revocations ПРОФИЛЬ НОВЫЙ получить список отзыва через xlink
     xsteer publish КАТАЛОГ ФАЙЛ      опубликовать для xdown
+    xsteer down URL|SHA256 [-o ФАЙЛ] [-j N] [-c ПРОФИЛЬ]  загрузка через xdown
     xsteer fetch ПРОФИЛЬ SHA256 НОВЫЙ  скачать опубликованный файл
     xsteer genkey                    приватный ключ в base64 (на диск не пишет)
     xsteer pubkey                    публичный ключ из приватного на входе
@@ -124,6 +125,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "down":
+		err = cmdDown(os.Args[2:])
 	case "probe", "approve", "publish", "fetch", "enroll", "revocations", "dns", "lossless":
 		err = cmdService(os.Args[1:])
 	case "ca":
