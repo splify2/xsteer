@@ -112,6 +112,8 @@ func TestПолитикаПакетов(t *testing.T) {
 	b := make([]byte, 48)
 	b[0], b[5], b[6], b[45] = 0x60, 8, UDP, 8
 	b[8], b[24] = 0x20, 0x30
+	be.PutUint16(b[40:], 55555)
+	be.PutUint16(b[42:], 443)
 	k, ok := Parse(b)
 	if !ok {
 		t.Fatal(k)
@@ -183,4 +185,29 @@ func finish(n uint32) uint16 {
 		n = n>>16 + n&65535
 	}
 	return ^uint16(n)
+}
+
+func TestПовторПортаUDP(t *testing.T) {
+	tab := NewTable(vpn)
+	k := Key{local, remote, UDP}
+	now := time.Now()
+	tab.Observe(Event{k, 1, 1, 10, false}, Direct, now)
+	bind := Event{Key{Local: local, Proto: UDP}, 2, 2, 20, false}
+	tab.Observe(bind, Drop, now)
+	tab.Observe(Event{k, 1, 1, 15, false}, Direct, now)
+	if _, known := tab.Lookup(k, 21); known {
+		t.Fatal("устаревший владелец порта")
+	}
+	tab.Observe(Event{k, 2, 2, 22, false}, Tunnel, now)
+	p := packet(k, 80)
+	if tab.Outbound(p, k, nic, 23, 1400, now) != Tunnel {
+		t.Fatal("смена владельца")
+	}
+	tx, _ := Parse(p)
+	bind.Closed = true
+	bind.Stamp = 24
+	tab.Observe(bind, Drop, now)
+	if _, ok := tab.Inbound(packet(Key{remote, tx.Local, UDP}, 80), now); ok {
+		t.Fatal("ответ после закрытия порта")
+	}
 }

@@ -102,6 +102,11 @@ func (d *driver) inject(b *batch, length, count int) error {
 	}
 	ok, _, err := d.send.Call(d.network, uintptr(unsafe.Pointer(&b.data[0])), uintptr(length), uintptr(unsafe.Pointer(&b.sent)), 0, uintptr(unsafe.Pointer(&b.addrs[0])), uintptr(count*addressSize), 0)
 	if ok == 0 {
+		// У отдельного пакета мог истечь TTL или исчезнуть маршрут.
+		// Такое событие не означает отказ дескриптора перехвата.
+		if err == windows.ERROR_HOST_UNREACHABLE || err == windows.ERROR_NETWORK_UNREACHABLE {
+			return nil
+		}
 		return err
 	}
 	if int(b.sent) != length {

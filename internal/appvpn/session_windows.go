@@ -32,11 +32,11 @@ func Open(parent context.Context, dev tun.Device, opt Options) (*Device, func(),
 	d.guard, d.send, d.fail = opt.Guard, drv.inject, opt.Fail
 	self := uint32(os.Getpid())
 	observe := func(e Event) {
-		if e.Local.Port() == 0 || e.Remote.Port() == 0 {
+		if e.Local.Port() == 0 || e.Remote.Port() == 0 && e.Proto != UDP {
 			return
 		}
 		action := Drop
-		if !e.Closed {
+		if !e.Closed && e.Remote.Port() != 0 {
 			if e.PID == self {
 				if e.Remote == opt.Node {
 					action = Direct

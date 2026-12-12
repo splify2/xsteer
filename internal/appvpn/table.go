@@ -26,12 +26,13 @@ type flow struct {
 }
 
 type Table struct {
-	mu      sync.Mutex
-	addr    netip.Addr
-	flows   map[Key]flow
-	reverse map[Key]Key
-	next    uint16
-	limit   int
+	mu       sync.Mutex
+	boundary [65536]int64 // Последний bind или закрытие неприсоединённого UDP-сокета.
+	addr     netip.Addr
+	flows    map[Key]flow
+	reverse  map[Key]Key
+	next     uint16
+	limit    int
 }
 
 func NewTable(addr netip.Addr) *Table {
@@ -48,11 +49,30 @@ func (t *Table) forget(k Key, f flow) {
 	delete(t.flows, k)
 }
 
+func (t *Table) stale(k Key, f flow) bool {
+	return k.Proto == UDP && f.stamp < t.boundary[k.Local.Port()]
+}
 func (t *Table) Observe(e Event, action Action, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	k := e.Key
+	if k.Proto == UDP {
+		port := k.Local.Port()
+		if e.Stamp < t.boundary[port] {
+			return
+		}
+		if k.Remote.Port() == 0 {
+			// Один UDP-сокет мог отправлять датаграммы многим адресатам.
+			// Старое решение для любого из них требует повторной проверки.
+			t.boundary[port] = e.Stamp
+			return
+		}
+	}
 	f, ok := t.flows[k]
+	if ok && t.stale(k, f) {
+		t.forget(k, f)
+		f, ok = flow{}, false
+	}
 	if ok && f.stamp > e.Stamp {
 		if !e.Closed && f.pid == e.PID && f.action == action && (f.endpoint == e.Endpoint || e.Endpoint == 0) && e.Stamp < f.since {
 			f.since = e.Stamp
@@ -89,7 +109,7 @@ func (t *Table) Sweep(now time.Time) {
 		if f.action == Drop {
 			idle = 5 * time.Second
 		}
-		if now.Sub(f.last) >= idle {
+		if t.stale(k, f) || now.Sub(f.last) >= idle {
 			t.forget(k, f)
 		}
 	}
@@ -102,7 +122,7 @@ func (t *Table) Lookup(k Key, stamp int64) (Action, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	f, ok := t.flows[k]
-	if !ok || (stamp != 0 && f.since > stamp) {
+	if !ok || t.stale(k, f) || (stamp != 0 && f.since > stamp) {
 		return Drop, false
 	}
 	return f.action, true
@@ -114,7 +134,7 @@ func (t *Table) Outbound(b []byte, k Key, iface Interface, stamp int64, mtu int,
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	f, ok := t.flows[k]
-	if !ok || stamp != 0 && f.since > stamp {
+	if !ok || t.stale(k, f) || stamp != 0 && f.since > stamp {
 		return Drop
 	}
 	f.last = now
@@ -175,6 +195,9 @@ func (t *Table) Inbound(b []byte, now time.Time) (Interface, bool) {
 		return Interface{}, false
 	}
 	f := t.flows[k]
+	if t.stale(k, f) {
+		return Interface{}, false
+	}
 	f.last = now
 	t.flows[k] = f
 	rewrite(b, k.Local, true)

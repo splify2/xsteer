@@ -45,7 +45,7 @@ func (a *address) flow() (Event, bool) {
 		return Event{}, false
 	}
 	switch a.event {
-	case 1, 2, 4, 6, 7: // создание и удаление потока, connect, accept, close
+	case 1, 2, 3, 4, 6, 7: // создание и удаление потока, bind, connect, accept, close
 	default:
 		return Event{}, false
 	}
