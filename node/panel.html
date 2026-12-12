@@ -151,7 +151,7 @@ details>summary{cursor:pointer;color:var(--text2)}details[open]>summary{margin-b
 <div class="title"><h1>Настройки</h1></div>
 <div class="card"><h2>Сеть</h2><p>Имя сети <code>{{.Domain}}.xst</code> · Адреса устройств <code>{{.Pool}}</code> · Выход в интернет {{if eq .Egress "nat"}}включён{{else}}выключен{{end}}</p><p><small>{{.TLS}}</small></p></div>
 <div class="card"><h2>Имена серверов для подключения, SNI</h2><p>Устройства подключаются с одним из этих имён, сервер подтверждает его сертификатом вашей сети</p>
-{{if .Active}}<form method="post" class="row">{{template "csrf" .}}<input name="names" required value="{{range .SNI}}{{.}} {{end}}" aria-label="Имена через пробел" style="flex:1"><button name="op" value="sni">Сохранить</button></form><p style="margin-top:8px"><small>Домены или IP через пробел</small></p>{{else}}<p>{{range .SNI}}<code>{{.}}</code> {{end}}</p>{{end}}</div>
+{{if .Active}}<form method="post" class="row">{{template "csrf" .}}<input name="names" required value="{{range .SNI}}{{.}} {{end}}" aria-label="Имена через пробел" style="flex:1"><button name="op" value="sni">Сохранить</button></form><p style="margin-top:8px"><small>Домены или IP через пробел. Первое имя используют уже выданные устройства, его не удаляйте, новые добавляйте рядом</small></p>{{else}}<p>{{range .SNI}}<code>{{.}}</code> {{end}}</p>{{end}}</div>
 <div class="card"><details><summary>Сменить пароль</summary>
 <form method="post" class="row">{{template "csrf" .}}<input type="password" name="password" placeholder="Текущий пароль" required autocomplete="current-password" aria-label="Текущий пароль">
 {{if .OTP}}<input name="otp" required placeholder="Код из аутентификатора" inputmode="numeric" aria-label="Код из аутентификатора">{{end}}

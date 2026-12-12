@@ -25,6 +25,7 @@ import (
 	"github.com/skip2/go-qrcode"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
+	"github.com/splify2/xsteer/xlink"
 )
 
 //go:embed panel.html
@@ -253,7 +254,19 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 		return "", n.promote(key, src)
 	}
 	if op == "sni" {
-		names := strings.Fields(strings.ToLower(f("names")))
+		names := strings.FieldsFunc(strings.ToLower(f("names")), func(r rune) bool { return r == ' ' || r == ',' || r == ';' || r == '\n' || r == '\t' || r == '\r' })
+		for i, v := range names {
+			v = strings.TrimPrefix(strings.TrimPrefix(v, "https://"), "http://")
+			names[i] = strings.TrimSuffix(v, "/")
+		}
+		for _, v := range names {
+			if !xlink.ValidSNI([]string{v}) {
+				return "", userError("«" + v + "» не подходит: нужен домен или IP без https://, порта и окончания .xst")
+			}
+		}
+		if !xlink.ValidSNI(names) {
+			return "", userError("Список пуст, слишком длинный или с повторами")
+		}
 		return "", n.change("администратор", "Обновление SNI", src, func(s *Network) error {
 			return n.refreshTLS(s, names)
 		})
