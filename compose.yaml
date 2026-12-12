@@ -3,6 +3,7 @@ services:
     image: xsteer-node:local
     build: .
     environment:
+      XNODE_DOMAIN: ${XNODE_DOMAIN:-}
       XNODE_IP: ${XNODE_IP:?Укажите публичный IPv4}
     ports:
       - "80:80/tcp"

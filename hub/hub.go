@@ -255,14 +255,14 @@ type Hub struct {
 	//
 	// atomic.Pointer, а не массив под замком: читается это на КАЖДЫЙ пакет, идущий пиру, а
 	// меняется раз на рукопожатие. Замок на таком отношении частот — чистая потеря.
-	peerSess [conf.PeersMax][wire.ConnsMax]atomic.Pointer[session]
+	peerSess [65536][wire.ConnsMax]atomic.Pointer[session]
 
 	ctl sync.Mutex
 	// lastStamp — последняя метка времени от каждого пира: защита от воспроизведения записанного
 	// msg1. Общая для всех воркеров: один и тот же пир приходит с разных портов, то есть к разным
 	// воркерам, и защита обязана быть общей. В памяти, а не на диске: перезапуск хаба и так
 	// требует нового рукопожатия.
-	lastStamp [conf.PeersMax]uint64
+	lastStamp [65536]uint64
 	devMTU    int
 
 	stats struct {
@@ -640,6 +640,9 @@ func Run(ctx context.Context, opt Options) error {
 		// Маршруты к сетям пиров: без них ядро не знает, что ответы им идут через это устройство, и
 		// выход в интернет работал бы только в одну сторону.
 		for i := range opt.Conf.Peers {
+			if opt.Policy != nil {
+				break
+			} // Подключённый префикс xnode уже установлен SetAddr.
 			for _, a := range opt.Conf.Peers[i].Allowed {
 				if a.Plen == 0 {
 					continue // 0.0.0.0/0 — не наш маршрут

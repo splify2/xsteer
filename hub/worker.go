@@ -754,7 +754,7 @@ func (w *worker) sendFrames(d *session, row []byte, frames [][]byte) {
 // Хеш берётся от внутренних адресов и портов, слот — по кругу от него до первого живого. Изменение
 // числа живых соединений переставит потоки один раз, и это допустимо: событие редкое.
 func (h *Hub) pick(peer int, pt []byte) *session {
-	if peer < 0 || peer >= conf.PeersMax {
+	if peer < 0 || peer >= len(h.peerSess) {
 		return nil
 	}
 	start := int(route.FlowHash(pt) % wire.ConnsMax)
@@ -996,7 +996,7 @@ func (h *Hub) retuneMTU() {
 	h.ctl.Lock()
 	defer h.ctl.Unlock()
 	best := 0
-	for p := 0; p < conf.PeersMax; p++ {
+	for p := 0; p < len(h.opt.Conf.Peers); p++ {
 		for c := 0; c < wire.ConnsMax; c++ {
 			s := h.peerSess[p][c].Load()
 			if s == nil {

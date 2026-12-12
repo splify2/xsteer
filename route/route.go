@@ -34,7 +34,8 @@ type entry struct {
 // из любого числа горутин без замка. Правка конфигурации означает новый роутер, а не правку
 // этого: подменить указатель целиком дешевле и безопаснее, чем защищать поля.
 type Router struct {
-	ent []entry
+	hosts map[uint32]int
+	ent   []entry
 }
 
 // NewRouter раскладывает префиксы всех пиров по длине по убыванию.
@@ -42,9 +43,15 @@ type Router struct {
 // Смысл сортировки в том, что после неё «самое длинное совпадение» получается ПЕРВЫМ найденным
 // — то есть без дерева, без второго прохода и без сравнения длин на горячем пути.
 func NewRouter(peers []conf.Peer) *Router {
-	r := &Router{}
+	r := &Router{hosts: make(map[uint32]int)}
 	for i := range peers {
 		for _, a := range peers[i].Allowed {
+			if a.Plen == 32 && a.Mask == 0xffffffff {
+				if _, ok := r.hosts[a.Net]; !ok {
+					r.hosts[a.Net] = i
+				}
+				continue
+			}
 			r.ent = append(r.ent, entry{net: a.Net, mask: a.Mask, peer: i, plen: a.Plen})
 		}
 	}
@@ -85,6 +92,9 @@ type Cache struct {
 func (r *Router) Lookup(dstHost uint32, c *Cache) int {
 	if c != nil && c.valid && c.dst == dstHost {
 		return c.peer
+	}
+	if peer, ok := r.hosts[dstHost]; ok {
+		return peer
 	}
 	found := -1
 	for i := range r.ent {
