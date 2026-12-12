@@ -514,7 +514,7 @@ func (n *Node) approve(s *Network, d *Device) error {
 	if t.Role == "admin" {
 		role = provider.Admin
 	}
-	chain, e := (provider.Cert{Role: role, Key: d.Key, Rights: t.Rights, Start: uint64(now()), End: uint64(t.Until)}).Issue(signing(n.data.Issuer), s.member(n.id).Parent)
+	chain, e := (provider.Cert{Role: role, Key: d.Key, Rights: t.Rights, Start: uint64(now() - 300), End: uint64(t.Until)}).Issue(signing(n.data.Issuer), s.member(n.id).Parent)
 	if e == nil {
 		d.Chain = chain
 	}
