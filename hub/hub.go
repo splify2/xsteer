@@ -240,7 +240,21 @@ type Options struct {
 }
 
 // Hub — поднятый хаб.
+// DeviceSlots — адресуемые устройства управляемой сети. У статических
+// хабов остаётся небольшой встроенный массив.
+const DeviceSlots = 1 << 16
+
+type sessionRow = [wire.ConnsMax]atomic.Pointer[session]
+
+func (h *Hub) slots(i int) *sessionRow {
+	if i < conf.PeersMax {
+		return &h.peerSess[i]
+	}
+	return &h.extra[i-conf.PeersMax]
+}
+
 type Hub struct {
+	extra   []sessionRow
 	trust   *conf.TrustStore
 	carrier transport.Server
 	paths   pathState
@@ -262,7 +276,7 @@ type Hub struct {
 	// msg1. Общая для всех воркеров: один и тот же пир приходит с разных портов, то есть к разным
 	// воркерам, и защита обязана быть общей. В памяти, а не на диске: перезапуск хаба и так
 	// требует нового рукопожатия.
-	lastStamp [conf.PeersMax]uint64
+	lastStamp [DeviceSlots]uint64
 	devMTU    int
 
 	stats struct {
@@ -576,6 +590,12 @@ func Run(ctx context.Context, opt Options) error {
 		return err
 	}
 	h := &Hub{opt: opt, router: route.NewRouter(opt.Conf.Peers), carrier: carrier, trust: store}
+	if n := len(opt.Conf.Peers); n > conf.PeersMax {
+		if n > DeviceSlots || opt.Policy == nil {
+			return fmt.Errorf("слишком много пиров")
+		}
+		h.extra = make([]sessionRow, n-conf.PeersMax)
+	}
 
 	n := workerCount(opt)
 	if opt.StreamOnly {
