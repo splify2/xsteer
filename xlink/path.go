@@ -26,6 +26,7 @@ const (
 	DoneOp     = 11
 	RelayOp    = 12
 	ReadyOp    = 13
+	PingOp     = 14
 )
 
 type Capacity struct{ CPU, Uplink, Limit, Busy uint32 }

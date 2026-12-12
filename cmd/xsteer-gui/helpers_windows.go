@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/splify2/xsteer/xlink"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/internal/desktop"
 	"github.com/splify2/xsteer/service"
+	"github.com/splify2/xsteer/xlink"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -98,11 +98,23 @@ func (a *app) toggle() {
 		cmd = desktop.Command{Action: "start", Profile: &p}
 	}
 	a.job("Обращение к службе…", func(ctx context.Context) (func(), error) {
+		var measured map[string]time.Duration
+		if cmd.Profile != nil && cmd.Profile.AutoServer {
+			measured = cmd.Profile.Latencies(ctx)
+			p := cmd.Profile.Choose(measured)
+			cmd.Profile = &p
+		}
 		st, e := desktop.Call(ctx, cmd)
 		if e == nil && st.Error != "" {
 			e = errors.New(st.Error)
 		}
-		return func() { a.display(st, nil) }, e
+		return func() {
+			if measured != nil {
+				a.latencies = measured
+				a.refresh()
+			}
+			a.display(st, nil)
+		}, e
 	})
 }
 
@@ -131,7 +143,8 @@ func (a *app) refresh() {
 	p, ok := a.selected()
 	if !ok {
 		a.info.SetText("Для регистрации добавьте ссылку или откройте профиль провайдера.")
-		a.nodes.SetModel([]string{})
+		a.servers.rows = nil
+		a.servers.box.SetModel([]string{})
 		a.key.SetText("")
 		a.detail.SetText("Добавьте профиль в разделе «Доступ».")
 		a.routes.SetText("")
@@ -151,26 +164,16 @@ func (a *app) refresh() {
 	}
 	defer s.Wipe()
 	a.modern = c.Provider
-	nodes := []string{}
-	for _, n := range p.Nodes {
-		text := n.Endpoint
-		for _, v := range a.report.Results {
-			if v.Node == n.Endpoint && v.Service == "xtun" && v.Mbps > 0 {
-				text += fmt.Sprintf("   %s %.0f мс / %.1f Мбит/с", strings.ToUpper(v.Transport), v.RTTms, v.Mbps)
-			}
-		}
-		nodes = append(nodes, text)
-	}
-	a.nodes.SetModel(nodes)
-	a.nodes.SetCurrentIndex(p.Selected)
+	dir, _ := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+	a.showServers(p, dir)
 	mode := map[string]int{"tcp": 1, "quic": 2}[c.Transport]
 	if !c.Provider {
 		mode = 1
 	}
 	a.transport.SetCurrentIndex(mode)
-	dir, _ := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
-	a.sni.SetModel(dir.SNI)
-	a.sni.SetCurrentIndex(slices.Index(dir.SNI, c.SNI))
+	namesSNI := dir.WorkingNames(c.Trust.Root)
+	a.sni.SetModel(namesSNI)
+	a.sni.SetCurrentIndex(slices.Index(namesSNI, c.SNI))
 	a.key.SetText(conf.KeyEncode(desktop.Public(s)))
 	r, _ := p.Diagnostics()
 	text := r.Text()
@@ -215,6 +218,7 @@ func (a *app) selectProfile() {
 	v.Current = i
 	a.save(v)
 	a.report = desktop.Report{}
+	a.latencies = nil
 	a.refresh()
 }
 func (a *app) selectNode() {
@@ -225,11 +229,15 @@ func (a *app) selectNode() {
 	if !ok {
 		return
 	}
-	idx, mode := a.nodes.CurrentIndex(), a.transport.CurrentIndex()
-	if idx < 0 || idx >= len(p.Nodes) || mode < 0 {
+	idx, mode := a.servers.box.CurrentIndex(), a.transport.CurrentIndex()
+	if idx < 0 || idx >= len(a.servers.rows) || mode < 0 {
 		return
 	}
-	p.Selected = idx
+	node := a.servers.rows[idx].Index
+	p.AutoServer = node < 0
+	if !p.AutoServer {
+		p.Selected = node
+	}
 	p, e := p.SetTransport([]string{"auto", "tcp", "quic"}[mode])
 	if e == nil && a.sni.CurrentIndex() >= 0 {
 		p, e = p.SetSNI(a.sni.Text())
@@ -259,6 +267,7 @@ func (a *app) remove() {
 	if a.save(v) {
 		a.auto.SetChecked(false)
 		a.report = desktop.Report{}
+		a.latencies = nil
 		a.refresh()
 	}
 }
@@ -373,6 +382,7 @@ func (a *app) add(raw, path string) {
 
 func (a *app) afterImport() {
 	a.report = desktop.Report{}
+	a.latencies = nil
 	a.link.SetText("")
 	a.root.SetText("")
 	a.label.SetText("")

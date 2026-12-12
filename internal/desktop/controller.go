@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/splify2/xsteer/client"
@@ -30,6 +31,8 @@ type PathState struct {
 }
 
 type Status struct {
+	DisplayName, Country               string
+	Directory                          []byte `json:",omitempty"`
 	Active, Connected, Stopping        bool
 	Endpoint, Transport, Cipher, Error string
 	Path                               PathState
@@ -42,6 +45,7 @@ type Runner func(context.Context, Profile, *Controller) error
 
 // Один туннель на машину. Пока очистка не закончена, новый запуск запрещён.
 type Controller struct {
+	live        atomic.Pointer[Profile]
 	ReleaseIdle func() error
 	mu          sync.Mutex
 	run         Runner
@@ -114,7 +118,7 @@ func (c *Controller) Snapshot() Status {
 }
 
 func (c *Controller) start(parent context.Context, p Profile) error {
-	_, s, e := p.TunnelConfig()
+	cfg, s, e := p.TunnelConfig()
 	if e != nil {
 		return e
 	}
@@ -129,6 +133,9 @@ func (c *Controller) start(parent context.Context, p Profile) error {
 	c.done = make(chan struct{})
 	c.full = p.Policy.Full
 	c.status = Status{Active: true, Endpoint: p.Nodes[p.Selected].Endpoint}
+	c.status.server(cfg)
+	p.live = &c.live
+	c.live.Store(&p)
 	go func() {
 		defer cancel()
 		err := c.run(ctx, p, c)
@@ -136,6 +143,7 @@ func (c *Controller) start(parent context.Context, p Profile) error {
 		defer c.mu.Unlock()
 		c.cancel = nil
 		c.current = nil
+		c.live.Store(nil)
 		c.status.Active = false
 		c.status.Stopping = false
 		if err != nil && !errors.Is(err, context.Canceled) {
@@ -228,14 +236,36 @@ func readMessage(r io.Reader, v any) error {
 	return nil
 }
 
+func (c *Controller) updateCatalog(raw []byte) error {
+	p := c.live.Load()
+	if p == nil {
+		return errProfile
+	}
+	next, err := p.ApplyDirectory(raw)
+	if err != nil {
+		return err
+	}
+	cfg, s, err := next.Open()
+	if err != nil {
+		return err
+	}
+	s.Wipe()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.status.Directory = raw
+	c.status.server(cfg)
+	c.live.Store(&next)
+	return nil
+}
+
 func (c *Controller) runClient(ctx context.Context, cfg *conf.Conf, sec *conf.Secrets, dev tun.Device, full, kill bool, control Control) error {
 	var streamState func(int)
 	if d, ok := dev.(interface{ StreamState(int) }); ok {
 		streamState = d.StreamState
 	}
 	return client.Run(ctx, client.Options{
-		StreamState: streamState,
-		Conf:        cfg, Sec: sec, Stream: true, Managed: true, GuardDefault: full, KeepDefaultRoute: kill, FixedEndpoint: true,
+		StreamState: streamState, SaveDirectory: c.updateCatalog,
+		Conf: cfg, Sec: sec, Stream: true, Managed: true, GuardDefault: full, KeepDefaultRoute: kill, FixedEndpoint: true,
 		Conns: 1, Devs: []tun.Device{dev}, ExternalDeviceOwner: true, AESPreferred: true,
 		DialControl: control, Ready: c.Ready, Logf: c.Logf, Negotiated: c.Negotiated,
 	})

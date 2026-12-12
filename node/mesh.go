@@ -686,6 +686,8 @@ func (n *Node) deviceLink(x *noise.Session, key Key, op byte, channel uint32, p 
 	var out []byte
 	var reply byte
 	switch {
+	case op == xlink.PingOp && channel != 0 && len(p) == 0:
+		reply = xlink.PingOp
 	case op == 5 && channel == 0 && len(p) == 0:
 		reply = 6
 		// Клиентский ответ 6 старого формата допускает не более 64 ключей.
