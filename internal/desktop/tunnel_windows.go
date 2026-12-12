@@ -1,0 +1,197 @@
+package desktop
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/bits"
+	"net/netip"
+	"os"
+	"syscall"
+
+	"github.com/splify2/xsteer/client"
+	"github.com/splify2/xsteer/tun"
+	"github.com/splify2/xsteer/wire"
+	"github.com/tailscale/wf"
+	"golang.org/x/sys/windows"
+)
+
+func install(s *wf.Session, luid uint64, rules []rule) error {
+	key, e := windows.GenerateGUID()
+	if e != nil {
+		return e
+	}
+	sub := wf.SublayerID(key)
+	if e = s.AddSublayer(&wf.Sublayer{ID: sub, Name: "xsteer", Weight: 0xffff}); e != nil {
+		return e
+	}
+	for _, r := range rules {
+		id, e := windows.GenerateGUID()
+		if e != nil {
+			return e
+		}
+		filter := &wf.Rule{ID: wf.RuleID(id), Sublayer: sub, Name: "xsteer", Weight: r.priority, Layer: wf.LayerALEAuthConnectV4, Action: wf.ActionBlock}
+		if r.v6 {
+			filter.Layer = wf.LayerALEAuthConnectV6
+		}
+		if r.allow {
+			filter.Action = wf.ActionPermit
+		}
+		add := func(f wf.FieldID, v any) {
+			filter.Conditions = append(filter.Conditions, &wf.Match{Field: f, Op: wf.MatchTypeEqual, Value: v})
+		}
+		if r.app != "" {
+			root, e := windows.UTF16PtrFromString(r.app[:3])
+			if e != nil || windows.GetDriveType(root) != windows.DRIVE_FIXED {
+				return errors.New("приложение должно быть на локальном диске")
+			}
+			app, e := wf.AppID(r.app)
+			if e != nil {
+				return e
+			}
+			add(wf.FieldALEAppID, app)
+		}
+		if r.loop {
+			filter.Conditions = append(filter.Conditions, &wf.Match{Field: wf.FieldFlags, Op: wf.MatchTypeFlagsAllSet, Value: wf.ConditionFlagIsLoopback})
+		}
+		if r.remote.IsValid() {
+			add(wf.FieldIPRemoteAddress, r.remote)
+		}
+		if r.tunnel {
+			add(wf.FieldIPLocalInterface, luid)
+		}
+		if r.protocol != 0 {
+			add(wf.FieldIPProtocol, r.protocol)
+		}
+		if r.port != 0 {
+			add(wf.FieldIPRemotePort, r.port)
+		}
+		if r.localPort != 0 {
+			add(wf.FieldIPLocalPort, r.localPort)
+		}
+		if e = s.AddRule(filter); e != nil {
+			return fmt.Errorf("фильтр %d — %w", r.priority, e)
+		}
+	}
+	return nil
+}
+
+// Сокеты xdns и xtun выбирают физическую карту при каждом переподключении.
+func physical(network, address string, raw syscall.RawConn) error {
+	control, _, e := tun.DialControl("xsteer")
+	if e != nil {
+		return e
+	}
+	return control(network, address, raw)
+}
+
+type managedDevice struct{ tun.Device }
+
+// Сначала служба снимает маршруты и DNS. Затем закрывается сам адаптер.
+func (managedDevice) Close() error { return nil }
+
+func RunTunnel(ctx context.Context, p Profile, c *Controller) error {
+	cfg, sec, e := p.TunnelConfig()
+	if e != nil {
+		return e
+	}
+	defer sec.Wipe()
+	const name = "xsteer"
+	dev, e := tun.Open(name)
+	if e != nil {
+		return fmt.Errorf("адаптер Wintun — %w", e)
+	}
+	defer dev.Close()
+	luid, e := tun.InterfaceLUID(name)
+	if e != nil {
+		return e
+	}
+	exe, e := os.Executable()
+	if e != nil {
+		return e
+	}
+	ep, e := netip.ParseAddrPort(p.Nodes[p.Selected].Endpoint)
+	if e != nil {
+		return e
+	}
+	routes, e := p.Policy.Prefixes()
+	if e != nil {
+		return e
+	}
+	fw, e := wf.New(&wf.Options{Name: "xsteer", Dynamic: true})
+	if e != nil {
+		return fmt.Errorf("WFP — %w", e)
+	}
+	defer fw.Close()
+	if e = install(fw, uint64(luid), firewallPlan(p.Policy, ep, exe, cfg.Provider, cfg.DNS, routes)); e != nil {
+		return fmt.Errorf("защита WFP — %w", e)
+	}
+	c.Logf("Включена защита WFP, блокировка IPv6. Защита при обрыве — %t", p.Policy.Kill)
+	// /32 исключает неявный маршрут к целой сети помимо выбранных подсетей.
+	addr := ip(cfg.Addr).String()
+	if e = tun.SetAddr(name, addr+"/32"); e != nil {
+		return fmt.Errorf("адрес Wintun — %w", e)
+	}
+	mtu := wire.MTUDefault
+	if cfg.MTU > 0 {
+		mtu = min(mtu, cfg.MTU)
+	}
+	if e = dev.SetMTU(mtu); e != nil {
+		return e
+	}
+	dns := cfg.DNS
+	if cfg.Provider {
+		stop, e := StartDNS(ctx, p, physical, "127.0.0.1:53")
+		if e != nil {
+			return fmt.Errorf("xdns или порт 53 — %w", e)
+		}
+		defer stop()
+		dns = []string{"127.0.0.1"}
+		c.Logf("xdns подключён, открытого запасного резолвера нет")
+	} else if len(dns) == 0 {
+		c.Logf("Профиль xs:// без DNS. Остаётся системный резолвер")
+	} else {
+		for _, server := range dns {
+			routes = append(routes, server+"/32")
+		}
+	}
+	defer tun.TeardownRoutes(name)
+	if len(dns) > 0 {
+		if e = tun.SetDNS(name, dns); e != nil {
+			return fmt.Errorf("настройка DNS — %w", e)
+		}
+	}
+	full, e := tun.SetupRoutes(name, routes, nil)
+	if e != nil {
+		return e
+	}
+	if len(p.Policy.Apps) > 0 {
+		// Только сокеты прокси принудительно выбирают этот запасной маршрут.
+		route := netip.MustParsePrefix("0.0.0.0/0")
+		gw := netip.IPv4Unspecified()
+		if e = luid.AddRoute(route, gw, 60000); e != nil {
+			return e
+		}
+		defer luid.DeleteRoute(route, gw)
+		row, e := luid.Interface()
+		if e != nil {
+			return e
+		}
+		control := func(_, _ string, raw syscall.RawConn) error {
+			var inner error
+			if err := raw.Control(func(fd uintptr) {
+				inner = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, 31, int(bits.ReverseBytes32(row.InterfaceIndex)))
+			}); err != nil {
+				return err
+			}
+			return inner
+		}
+		stop, e := startProxy(ctx, addr, control)
+		if e != nil {
+			return e
+		}
+		defer stop()
+		c.Logf("Прокси выбранных приложений — SOCKS5 127.0.0.1:%d", ProxyPort)
+	}
+	return client.Run(ctx, client.Options{Conf: cfg, Sec: sec, Stream: true, Managed: true, GuardDefault: full, KillSwitch: p.Policy.Kill, Conns: 1, Devs: []tun.Device{managedDevice{dev}}, AESPreferred: true, DialControl: physical, Ready: c.Ready, Logf: c.Logf, Negotiated: c.Negotiated})
+}
