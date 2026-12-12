@@ -226,6 +226,7 @@ type Options struct {
 type Hub struct {
 	trust   *conf.TrustStore
 	carrier transport.Server
+	paths   pathState
 	opt     Options
 	router  *route.Router
 	dev     []tun.Device
@@ -694,6 +695,9 @@ func Run(ctx context.Context, opt Options) error {
 	}
 	if opt.Conf.TLSCertFile != "" {
 		h.wg.Go(func() { carrier.Watch(ctx, opt.Conf.TLSCertFile, opt.Conf.TLSKeyFile, h.logf) })
+	}
+	if opt.Conf.Provider && opt.Conf.ServiceDir != "" {
+		h.wg.Go(func() { h.pathLoop(ctx) })
 	}
 	if opt.Conf.Provider && opt.Conf.Transport != "tcp" {
 		h.wg.Add(1)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"sync/atomic"
 	"time"
@@ -106,6 +107,16 @@ func (s Server) Watch(ctx context.Context, certFile, keyFile string, logf func(s
 			}
 		}
 	}
+}
+
+// ForPeer сохраняет политику и корни TLS, меняя имя на IP из подписанного каталога.
+func (c Client) ForPeer(addr netip.Addr) Client {
+	if c.cfg == nil {
+		return c
+	}
+	cfg := c.cfg.Clone()
+	cfg.ServerName = addr.String()
+	return Client{cfg}
 }
 
 func (c Client) DialTCP(ctx context.Context, d *net.Dialer, addr string) (net.Conn, error) {

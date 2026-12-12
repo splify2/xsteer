@@ -47,6 +47,8 @@ func usage() {
     xsteer up <файл.conf|xs://…|-> [ключи]   поднять туннель (сторона, которая соединяется)
     xsteer hub <файл.conf> [ключи]   поднять хаб (сторона, которая слушает)
     xsteer ca                        ключи центра, выпуск, ротация и отзыв
+    xsteer ca nodes КЛЮЧ_CA ФАЙЛ СРОК ЗАПИСЬ...  подписать список входов сети
+    xsteer probe ПРОФИЛЬ             измерить скорость xlink в обе стороны
     xsteer lossless ПРОФИЛЬ ПОРТ     местный UDP для xlossless
     xsteer dns ПРОФИЛЬ ПОРТ          местный UDP для xdns
     xsteer enroll ПРОФИЛЬ НОВЫЙ      зарегистрировать устройство через xlink
@@ -117,7 +119,7 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
-	case "approve", "publish", "fetch", "enroll", "revocations", "dns", "lossless":
+	case "probe", "approve", "publish", "fetch", "enroll", "revocations", "dns", "lossless":
 		err = cmdService(os.Args[1:])
 	case "ca":
 		err = cmdCA(os.Args[2:])
@@ -602,6 +604,9 @@ func cmdShow(args []string) error {
 		up = fmt.Sprintf("работает, соединений %d", st.Conns)
 	}
 	fmt.Printf("устройство %s: %s\n", st.Device, up)
+	for _, p := range st.Paths {
+		fmt.Println("xlink", p.Entry, p.Summary)
+	}
 	fmt.Printf("хаб %s (ключ %s), рукопожатие %d с назад\n", st.Hub, st.HubKey, st.HandshakeAge)
 	fmt.Printf("MTU %d (подтверждено пробой пути: %d)\n", st.MTU, st.MTUConfirmed)
 	fmt.Printf("отдано %d пакетов / %d байт, принято %d / %d, потеряно %d\n",

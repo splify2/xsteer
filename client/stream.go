@@ -14,6 +14,7 @@ import (
 	"github.com/splify2/xsteer/route"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
+	"github.com/splify2/xsteer/xlink"
 )
 
 // Режим потока: записи по НАСТОЯЩЕМУ соединению TCP вместо поддельного.
@@ -57,6 +58,7 @@ const streamWatchMS = 200
 type streamLive struct {
 	tx, rx  atomic.Int64
 	packets *noise.TunPackets
+	monitor *monitor
 }
 
 // streamJudge — решение «путь мёртв» для потока: мы отправили ПОСЛЕ последнего приёма, и тишина
@@ -153,9 +155,6 @@ func (c *Client) streamPath(ctx context.Context, id int, dev tun.Device) error {
 	if err != nil {
 		return err
 	}
-	defer nc.Close()
-	stopDial := context.AfterFunc(ctx, func() { nc.Close() })
-	defer stopDial()
 	if quicPath && cfg.Transport != "quic" {
 		c.retryUDP[id] = time.Now().Add(30 * time.Second)
 	}
@@ -168,8 +167,31 @@ func (c *Client) streamPath(ctx context.Context, id int, dev tun.Device) error {
 	}
 	c.logf("соединение %d: поток к %s открыт", id, addr)
 
+	home := c.homePath(nc)
+	p, err := c.prepare(ctx, id, nc, home)
+	if err != nil {
+		nc.Close()
+		return err
+	}
+	if quicPath {
+		c.retryUDP[id] = time.Time{}
+	}
+	defer c.pathStatus[id].Store(nil)
+	for {
+		next, err := c.runPrepared(ctx, id, dev, p, home)
+		p.close()
+		if next == nil {
+			return err
+		}
+		p = next
+	}
+}
+
+func (c *Client) prepare(ctx context.Context, id int, nc net.Conn, path xlink.Path) (*prepared, error) {
+	stop := context.AfterFunc(ctx, func() { nc.Close() })
+	defer stop()
 	st := wire.NewStream(nc)
-	hs := &noise.HS{Provider: cfg.Provider, TunDatagrams: noise.CanDatagram(nc)}
+	hs := &noise.HS{Provider: c.opt.Conf.Provider, TunDatagrams: path.Key == c.hub.pub && noise.CanDatagram(nc)}
 	defer hs.Wipe()
 
 	mtuSay := wire.MTUDefault
@@ -183,39 +205,36 @@ func (c *Client) streamPath(ctx context.Context, id int, dev tun.Device) error {
 	_ = nc.SetDeadline(time.Now().Add(15 * time.Second))
 	hres, err := c.doClientHandshake(hs, &streamHello{st: st}, mtuSay, id, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tx, rx := hres.tx, hres.rx
-	defer func() { tx.Close(); rx.Close() }()
-	live := &streamLive{}
+	p := &prepared{nc: nc, st: st, path: path}
 	if hs.Provider {
 		ch := noise.Channel{Mask: 1}
 		trust, generation := c.trust.Snapshot()
-		stopRevoked := context.AfterFunc(generation, func() { nc.Close() })
-		defer stopRevoked()
+		p.stopRevoked = context.AfterFunc(generation, func() { nc.Close() })
+		if hres.peer.Flags&noise.FlagPath != 0 && noise.SupportsPath(trust) {
+			ch.Mode = noise.PathMode
+			p.enabled = true
+		}
 		tx, rx, err = hs.Upgrade(st, tx, rx, trust, false, &ch)
 		if err != nil {
-			return err
+			p.stopRevoked()
+			return nil, err
 		}
 		st.Until = ch.Until
-		live.packets, err = hs.NewTunPackets(nc, tx, rx, ch, func() { c.stats.dropped.Add(1) })
+		p.packets, err = hs.NewTunPackets(nc, tx, rx, ch, func() { c.stats.dropped.Add(1) })
 		if err != nil {
-			return err
+			p.stopRevoked()
+			tx.Close()
+			rx.Close()
+			return nil, err
 		}
-		if live.packets != nil {
-			defer live.packets.Close()
+		if p.packets != nil {
 			c.logf("соединение %d: xtun QUIC DATAGRAM до %d байт", id, noise.DatagramMax)
 		}
 	}
-	hs.Wipe()
-	if quicPath {
-		c.retryUDP[id] = time.Time{}
-	}
 	_ = nc.SetDeadline(time.Time{})
-	// Отсчёт тишины — от рукопожатия: ответ хаба на него и есть последний приём. Так же в C
-	// (stream_rx = handshake_at).
-	live.rx.Store(nowMS())
-
 	// Согласование MTU: первая ступень та же — минимум пределов сторон. Второй (проб пути) в
 	// потоке нет: сегментацией распоряжается ядро.
 	mtu := mtuSay
@@ -227,6 +246,17 @@ func (c *Client) streamPath(ctx context.Context, id int, dev tun.Device) error {
 	// noise/epoch.go). На проводе от этого не меняется ни один байт.
 	tx.EnableEpochs()
 	rx.EnableEpochs()
+
+	p.tx, p.rx, p.mtu = tx, rx, mtu
+	return p, nil
+}
+
+func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *prepared, home xlink.Path) (*prepared, error) {
+	nc, st, tx, rx, mtu := p.nc, p.st, p.tx, p.rx, p.mtu
+	stopConn := context.AfterFunc(ctx, func() { nc.Close() })
+	defer stopConn()
+	live := &streamLive{packets: p.packets, monitor: c.startMonitor(p, home, id)}
+	live.rx.Store(nowMS())
 	c.logf("соединение %d: рукопожатие прошло, шифр %s, MTU %d (поток), ключи меняются каждые %d МиБ",
 		id, tx.Kind(), mtu, noise.EpochBytes>>20)
 	if id == 0 {
@@ -254,12 +284,28 @@ func (c *Client) streamPath(ctx context.Context, id int, dev tun.Device) error {
 	go func() { done <- c.streamIn(sctx, id, st, rx, dev, live) }()
 	go func() { done <- c.streamOut(sctx, id, st, tx, dev, mtu, live) }()
 	go func() { done <- c.streamWatch(sctx, live) }()
-	err = <-done
+	ready := make(chan *prepared)
+	joined := make(chan struct{})
+	if live.monitor != nil && c.opt.Conf.Transport == "auto" {
+		go func() { defer close(joined); c.change(sctx, live.monitor, ready) }()
+	} else {
+		close(joined)
+	}
+	var next *prepared
+	var err error
+	count := 3
+	select {
+	case err = <-done:
+		count--
+	case next = <-ready:
+	}
 	stop()
 	nc.Close() // разбудить чтение и запись до ожидания остальных горутин
-	<-done
-	<-done
-	return err
+	for i := 0; i < count; i++ {
+		<-done
+	}
+	<-joined
+	return next, err
 }
 
 // streamWatch — сторож сессии потока: возвращает причину, по которой её надо оборвать, или
@@ -308,6 +354,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 	keep := int64(c.opt.Conf.Peers[0].Keepalive) * 1000
 	last := nowMS()
 	lastProbe := int64(0)
+	lastReport := nowMS()
 	for ctx.Err() == nil {
 		// Проба живости. В потоке согласовывать MTU нечем — сегментацией распоряжается ядро, — но
 		// проба нужна не ради размера: хаб отвечает на неё эхом, и это ЕДИНСТВЕННЫЙ признак того,
@@ -323,6 +370,13 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 		// всегда — проб не было вовсе: хаб не присылал эха, сторож маршрута слеп, а правило
 		// «тишина при активной отправке» (streamWatch) оборвало бы живую сессию. В C она уходит
 		// из тела цикла безусловно — теперь и здесь.
+		if now := nowMS(); live.monitor != nil && now-lastReport >= streamProbeMS {
+			if err := live.monitor.send(); err != nil {
+				return err
+			}
+			lastReport = now
+			live.tx.Store(now)
+		}
 		if now := nowMS(); now-lastProbe >= streamProbeMS {
 			if n, ok := wire.ProbeBuild(row[wire.HdrRoom:wire.HdrRoom+wire.ProbeMin], wire.ProbeMin); ok {
 				if err := c.streamSend(st, tx, row, n); err != nil {
@@ -451,6 +505,13 @@ func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *nois
 			return fmt.Errorf("запись не расшифровалась: %w", err)
 		}
 		// Любая расшифрованная запись — ответ хаба, включая keepalive и эхо на пробу.
+		if live.monitor != nil && len(pt) > 0 && pt[0] == 2 {
+			if err := c.observe(live.monitor, pt, rel); err != nil {
+				return err
+			}
+			live.rx.Store(nowMS())
+			continue
+		}
 		pt, err = st.TunPayload(pt)
 		if err != nil {
 			return err

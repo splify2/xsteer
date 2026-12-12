@@ -18,10 +18,51 @@ import (
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
 	"github.com/splify2/xsteer/transport"
+	"github.com/splify2/xsteer/xlink"
 )
 
 func cmdService(a []string) error {
 	usage := errors.New("approve КАТАЛОГ КЛЮЧ ЦЕПОЧКА_HEX АДРЕС/ПРЕФИКС | enroll ПРОФИЛЬ НОВЫЙ_ФАЙЛ | revocations ПРОФИЛЬ НОВЫЙ_ФАЙЛ | publish КАТАЛОГ ФАЙЛ | fetch ПРОФИЛЬ SHA256 НОВЫЙ_ФАЙЛ")
+	if a[0] == "probe" && len(a) == 2 {
+		cfg, sec, _, e := conf.LoadAny(a[1], conf.RoleSpoke)
+		if e != nil {
+			return e
+		}
+		defer sec.Wipe()
+		if !cfg.Provider || !noise.SupportsPath(cfg.Trust) {
+			return provider.ErrCert
+		}
+		p := cfg.Peers[0]
+		addr, e := netip.ParseAddrPort(net.JoinHostPort(p.Endpoint, strconv.Itoa(p.EndpointPort)))
+		if e != nil {
+			return e
+		}
+		store, e := cfg.OpenTrust()
+		if e != nil {
+			return e
+		}
+		trust, _ := store.Snapshot()
+		carrier, e := transport.NewClient(cfg.TLSName, cfg.TLSCAFile)
+		if e != nil {
+			return e
+		}
+		dial := xlink.Dialer{Carrier: carrier, Priv: sec.Priv, Exit: p.Pub, Trust: trust, SNI: cfg.SNI, Brutal: cfg.BrutalBPS}
+		ok := false
+		for i, name := range []string{"tcp", "quic"} {
+			if cfg.Transport != "" && cfg.Transport != "auto" && cfg.Transport != name {
+				continue
+			}
+			q, _, err := dial.Probe(context.Background(), xlink.Path{Key: p.Pub, Addr: addr, Transport: byte(i + 1)}, false, xlink.Report{Capacity: xlink.Capacity{Limit: cfg.LinkKbps}})
+			if err == nil {
+				fmt.Printf("%s %.2f Мбит/с, RTT %.2f мс\n", name, float64(q.Rate)/1000, float64(q.RTT)/1000)
+				ok = true
+			}
+		}
+		if !ok {
+			return errors.New("нет ответа на пробу xlink, проверьте доступность и право xlink")
+		}
+		return nil
+	}
 	if a[0] == "approve" && len(a) == 5 {
 		key, e := conf.KeyDecode(a[2])
 		if e != nil {

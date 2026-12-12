@@ -153,3 +153,9 @@ func (c *conn) SupportsDatagrams() bool {
 	d := c.q.ConnectionState().SupportsDatagrams
 	return d.Local && d.Remote
 }
+
+// Метрики снимаются через атомарный снимок quic-go, без доступа к внутреннему состоянию BBR.
+func (c *conn) PathStats() (uint32, uint64, uint64) {
+	s := c.q.ConnectionStats()
+	return uint32(s.SmoothedRTT.Microseconds()), s.PacketsSent, s.PacketsLost
+}

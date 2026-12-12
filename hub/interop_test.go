@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
+	"github.com/splify2/xsteer/xlink"
 )
 
 // Второй адрес в пачке не принадлежит пиру. Только первый пакет
@@ -95,11 +97,11 @@ func TestInterop(t *testing.T) {
 	}
 	for _, proto := range []string{"tcp", "quic"} {
 		for _, side := range []string{"hub", "client"} {
-			for _, fault := range []string{"ok", "dns", "loss", "link", "list", "pending", "down", "foreign", "revoke", "intermediate", "expired"} {
+			for _, fault := range []string{"ok", "meter", "probe", "dns", "loss", "link", "list", "pending", "down", "foreign", "revoke", "intermediate", "expired"} {
 				if fault == "loss" && proto == "tcp" {
 					continue
 				}
-				if proto == "quic" && fault != "loss" && fault != "ok" && fault != "down" && fault != "link" && fault != "list" && fault != "dns" {
+				if proto == "quic" && fault != "meter" && fault != "probe" && fault != "loss" && fault != "ok" && fault != "down" && fault != "link" && fault != "list" && fault != "dns" {
 					continue
 				}
 				t.Run(proto+"/"+side+"/"+fault, func(t *testing.T) {
@@ -123,6 +125,10 @@ func TestInterop(t *testing.T) {
 					var args []string
 					var data []byte
 					output := t.TempDir() + "/output"
+					if fault == "meter" || fault == "probe" {
+						args = []string{fault, output}
+						ch.Mode = noise.PathMode
+					}
 					if fault == "link" || fault == "pending" || fault == "down" {
 						dir = t.TempDir()
 						args = []string{fault, output}
@@ -275,6 +281,17 @@ func TestInterop(t *testing.T) {
 							t.Fatal(e)
 						}
 						addr := fmt.Sprintf("127.0.0.1:%d", port)
+						if fault == "probe" {
+							dial := xlink.Dialer{Priv: d.priv, Trust: d.trust, Exit: h.pub, SNI: "localhost"}
+							q, r, err := dial.Probe(ctx, xlink.Path{Addr: netip.MustParseAddrPort(addr), Key: h.pub, Transport: map[string]byte{"tcp": 1, "quic": 2}[proto]}, false, xlink.Report{Rate: 8000})
+							if err != nil || r.CPU == 0 || q.Rate == 0 || q.RTT == 0 {
+								t.Fatal(q, r, err)
+							}
+							if e := cmd.Wait(); e != nil {
+								t.Fatal(e)
+							}
+							return
+						}
 						var nc net.Conn
 						var e error
 						if proto == "tcp" {
@@ -289,7 +306,18 @@ func TestInterop(t *testing.T) {
 						if e == nil {
 							defer s.Close()
 							nc.SetDeadline(time.Now().Add(4 * time.Second))
-							if fault == "loss" {
+							if fault == "meter" {
+								report := xlink.Report{Capacity: xlink.Capacity{CPU: 90000}, Rate: 8000, Class: xlink.Plateau, Confidence: 95}
+								if e = s.Tx.WriteLink(s.S, xlink.ReportOp, 1, report.Encode()); e != nil {
+									t.Fatal(e)
+								}
+								s.Service = 2
+								f, b, err := s.Read()
+								r, ok := xlink.Decode(b)
+								if err != nil || !ok || f.Op != xlink.ReplyOp || r.CPU == 0 || r.Received == 0 {
+									t.Fatal(r, f, err)
+								}
+							} else if fault == "loss" {
 								dg := nc.(noise.DatagramConn)
 								keys, err := s.Datagrams()
 								if err != nil {
@@ -375,6 +403,12 @@ func TestInterop(t *testing.T) {
 						}
 						go func() { <-ctx.Done(); nc.Close() }()
 						hub.streamConn(ctx, nc)
+						if fault == "meter" {
+							r := hub.paths.book.Snapshot()[xlink.ID{Key: local.pub}]
+							if r.Class != xlink.Plateau || r.Rate != 8000 || r.CPU != 90000 {
+								t.Fatal("не принят отчёт", r)
+							}
+						}
 						if fault == "ok" && (len(dev.packets) != 1 || !bytes.Equal(dev.packets[0], interopPacket()) || hub.stats.dropped.Load() != 1) {
 							t.Fatalf("xtun, получено %x, отброшено %d", dev.packets, hub.stats.dropped.Load())
 						}
@@ -404,7 +438,7 @@ func TestInterop(t *testing.T) {
 							t.Fatal("заявка не дошла", err)
 						}
 					}
-					ok := fault == "ok" || dir != "" || fault == "dns" || fault == "loss"
+					ok := fault == "ok" || fault == "meter" || fault == "probe" || dir != "" || fault == "dns" || fault == "loss"
 					if ctx.Err() != nil || ok && (e != nil || runErr != nil) || !ok && e == nil {
 						t.Fatalf("C %v Go %v срок %v", e, runErr, ctx.Err())
 					}

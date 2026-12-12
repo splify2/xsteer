@@ -43,6 +43,11 @@ func (packetDevice) Close() error     { return nil }
 func (packetDevice) SetMTU(int) error { return nil }
 
 func TestXTunDatagram(t *testing.T) {
+	t.Run("xtun", func(t *testing.T) { testXTunDatagram(t, provider.Tun) })
+	t.Run("xtun+xlink", func(t *testing.T) { testXTunDatagram(t, provider.Tun|provider.Link) })
+}
+
+func testXTunDatagram(t *testing.T, rights uint16) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
 	root, issuer, err := ed25519.GenerateKey(rand.Reader)
@@ -55,7 +60,7 @@ func TestXTunDatagram(t *testing.T) {
 			t.Fatal(err)
 		}
 		pub := [32]byte(k.PublicKey().Bytes())
-		chain, err := (provider.Cert{Role: role, Key: pub, Rights: provider.Tun, End: uint64(time.Now().Unix()) + 600}).Sign(issuer)
+		chain, err := (provider.Cert{Role: role, Key: pub, Rights: rights, End: uint64(time.Now().Unix()) + 600}).Sign(issuer)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -115,6 +120,15 @@ func TestXTunDatagram(t *testing.T) {
 			t.Fatal(err)
 		case <-ctx.Done():
 			t.Fatal("не доставлен пакет", n)
+		}
+	}
+	if rights&provider.Link != 0 {
+		for len(c.Snapshot(d.Name()).Paths) == 0 {
+			select {
+			case <-ctx.Done():
+				t.Fatal("нет отчёта xlink после переподключения с DATAGRAM")
+			case <-time.After(20 * time.Millisecond):
+			}
 		}
 	}
 	cancel()

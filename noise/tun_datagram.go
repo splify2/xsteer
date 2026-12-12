@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/splify2/xsteer/provider"
@@ -35,18 +36,19 @@ type queuedPacket struct {
 // Одна очередь на направление передачи. Запись в QUIC может блокироваться:
 // она выполняется вне замков сессии и не удерживает отправителя другого пира.
 type TunPackets struct {
-	nc   net.Conn
-	keys *Datagrams
-	out  chan queuedPacket
-	drop func()
-	wg   sync.WaitGroup
+	nc             net.Conn
+	keys           *Datagrams
+	out            chan queuedPacket
+	drop           func()
+	wg             sync.WaitGroup
+	sent, received atomic.Uint64
 }
 
 func (hs *HS) NewTunPackets(nc net.Conn, tx, rx *Keys, ch Channel, drop func()) (*TunPackets, error) {
 	if hs.Peer.Flags&hs.datagramFlag() == 0 {
 		return nil, nil
 	}
-	if ch.Mask != provider.Tun || ch.Mode != 0 || !ch.Valid() || !CanDatagram(nc) {
+	if ch.Mask != provider.Tun || (ch.Mode != 0 && ch.Mode != PathMode) || !ch.Valid() || !CanDatagram(nc) {
 		return nil, ErrChannel
 	}
 	keys, err := deriveDatagrams(tx, rx, ch, 1, "xsteer/2 xtun datagram")
@@ -66,6 +68,7 @@ func (p *TunPackets) Send(b []byte) bool {
 	if err == nil {
 		select {
 		case p.out <- queuedPacket{sealed, time.Now()}:
+			p.sent.Add(uint64(len(b)))
 			return true
 		default:
 		}
@@ -102,9 +105,19 @@ func (p *TunPackets) Start(ctx context.Context, deliver func([]byte)) {
 				p.drop()
 				continue
 			}
+			p.received.Add(uint64(len(packet)))
 			deliver(packet)
 		}
 	})
+}
+
+// Bytes дополняет позиции надёжного потока для отчётов xlink.
+// Скорость считается по принятым байтам, отправленные задают верхнюю границу.
+func (p *TunPackets) Bytes() (sent, received uint64) {
+	if p == nil {
+		return 0, 0
+	}
+	return p.sent.Load(), p.received.Load()
 }
 
 // Вызывается после отмены контекста и остановки отправителей.

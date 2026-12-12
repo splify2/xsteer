@@ -1,0 +1,199 @@
+package xlink
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/splify2/xsteer/provider"
+)
+
+func TestModel(t *testing.T) {
+	for i, name := range []string{"полка", "перегрузка", "процессор", "занятый_хаб", "поток_приложения", "ёмкость_неизвестна", "лимит"} {
+		t.Run(name, func(t *testing.T) {
+			a := Capacity{CPU: 92000, Limit: 90000}
+			b := a
+			switch i {
+			case 2:
+				a.CPU = 8200
+			case 3:
+				b.Busy = 82000
+			case 5:
+				b.Limit = 0
+			case 6:
+				a.Limit = 8100
+			}
+			m := Meter{}
+			var ack uint64
+			now := time.Now()
+			stats := Counters{}
+			var r Report
+			for j := 0; j < 10; j++ {
+				stats.Sent += 1400
+				if i != 4 && j%2 == 1 {
+					stats.Lost++
+				}
+				stats.RTT = 20000 + uint32(j)*30
+				if i == 1 {
+					stats.RTT = 20000 + uint32(j)*4000
+				}
+				if i == 1 && j%2 == 1 {
+					ack += 1100000
+				} else {
+					ack += 2000000
+				}
+				r = m.Measure(now, ack, 0, stats)
+				now = now.Add(2 * time.Second)
+				r.Class, r.Confidence, r.Shelf = m.Push(Sample{r.Rate, r.RTT, r.Loss}, a, b)
+				if j < 7 && (m.Candidate || r.Class == Plateau) {
+					t.Fatal("ранняя реакция", j, r)
+				}
+			}
+			if want := []uint32{Plateau, Congestion, Endpoint, Endpoint, Unknown, Unknown, Endpoint}[i]; r.Class != want {
+				t.Fatal(r)
+			}
+			if i != 0 {
+				return
+			}
+			if r.Shelf != 8000 || r.Confidence != 80 {
+				t.Fatal(r)
+			}
+			for i := 0; i < 3; i++ {
+				k, _, _ := m.Push(Sample{}, a, b)
+				if (k == Plateau) != (i < 2) {
+					t.Fatal("гистерезис", i, k)
+				}
+			}
+		})
+	}
+}
+func TestChoose(t *testing.T) {
+	tcp := Path{Transport: 1}
+	quic := Path{Transport: 2}
+	via := Path{Transport: 1, Key: [32]byte{7}}
+	base := Quality{8000, 20000}
+	n := 0
+	measure := func(p Path) (Quality, error) {
+		n++
+		switch p {
+		case quic:
+			return Quality{60000, 30000}, nil
+		case via:
+			return Quality{70000, 180000}, nil
+		case tcp:
+			return Quality{59000, 20000}, nil
+		}
+		return Quality{}, errors.New("нет ответа")
+	}
+	paths := []Path{via, quic, {}, {}}
+	if p, _, ok := Choose(tcp, paths, base, true, false, 0, measure); !ok || p != quic || n != 3 {
+		t.Fatal(p, n)
+	}
+	if _, _, ok := Choose(tcp, paths, base, false, false, 0, measure); ok {
+		t.Fatal("свободный канал принят за полку")
+	}
+	if p, _, ok := Choose(quic, []Path{tcp}, Quality{60000, 30000}, false, true, 8000, measure); !ok || p != tcp {
+		t.Fatal("нет возврата")
+	}
+	if Better(Quality{8400, 20000}, base, false, 0) || Better(base, base, true, 8000) {
+		t.Fatal("нет гистерезиса")
+	}
+}
+func TestDirectory(t *testing.T) {
+	root, sk, _ := ed25519.GenerateKey(rand.Reader)
+	trust := provider.Trust{Root: [32]byte(root)}
+	key := [32]byte{9}
+	node := Node{Key: key, Modes: 3, Addr: netip.MustParseAddrPort("192.0.2.1:443")}
+	d := Directory{1, 100, []Node{node}}
+	b, e := d.Sign(sk)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = Verify(b, trust, 100); e == nil {
+		t.Fatal("просроченный список")
+	}
+	if _, e = Verify(b, trust, 0); e == nil {
+		t.Fatal("ранний список")
+	}
+	for i := range b {
+		b[i] ^= 1
+		if _, e = Verify(b, trust, 9); e == nil {
+			t.Fatal("подмена", i)
+		}
+		b[i] ^= 1
+	}
+	trust.Revoked = [][32]byte{key}
+	list, e := Verify(b, trust, 9)
+	if e != nil || len(list.Nodes) != 0 {
+		t.Fatal("отзыв", e, list)
+	}
+	d.Nodes = append(d.Nodes, node)
+	if _, e = d.Sign(sk); e == nil {
+		t.Fatal("дубль")
+	}
+}
+func TestBook(t *testing.T) {
+	var b Book
+	now := time.Now()
+	a, c := ID{Conn: 1}, ID{Conn: 2}
+	b.Update(now, a, 85000, Report{})
+	peak, busy := b.Update(now, c, 8000, Report{})
+	if peak != 93000 || busy != 85000 {
+		t.Fatal(peak, busy)
+	}
+	peak, busy = b.Update(now.Add(10*time.Second), c, 8000, Report{})
+	if peak != 93000 || busy != 0 {
+		t.Fatal(peak, busy)
+	}
+	peak, _ = b.Update(now.Add(6*time.Minute), c, 8000, Report{})
+	if peak != 8000 {
+		t.Fatal("устаревшая оценка", peak)
+	}
+}
+func TestFrame(t *testing.T) {
+	want := Report{Received: 1 << 50, Rate: 1000, Action: 1, Confidence: 80}
+	b := want.Encode()
+	if got, ok := Decode(b); !ok || got != want {
+		t.Fatal(got)
+	}
+	for i := 0; i < len(b); i++ {
+		if _, ok := Decode(b[:i]); ok {
+			t.Fatal(i)
+		}
+	}
+	b[40] = 1
+	if _, ok := Decode(b); ok {
+		t.Fatal("неизвестный класс")
+	}
+}
+
+func TestLiveQuality(t *testing.T) {
+	root, sk, _ := ed25519.GenerateKey(rand.Reader)
+	a, b := [32]byte{1}, [32]byte{2}
+	d := Directory{1, 100, []Node{
+		{Key: a, Addr: netip.MustParseAddrPort("192.0.2.1:443"), Modes: 1},
+		{Key: b, Addr: netip.MustParseAddrPort("192.0.2.2:443"), Modes: 2, Rate: 90000, RTT: 12000},
+	}}
+	trust := provider.Trust{Root: [32]byte(root), Revoked: [][32]byte{a}}
+	raw, e := d.Sign(sk)
+	if e != nil {
+		t.Fatal(e)
+	}
+	w := UpdateDirectory(raw, map[ID]Report{{Key: a}: {Rate: 1, RTT: 1}, {Key: b, Conn: 1}: {Rate: 51000, RTT: 23000}})
+	got, e := ReadDirectory(w, trust, 9)
+	if e != nil || len(got.Nodes) != 1 || got.Nodes[0].Key != b || got.Nodes[0].Rate != 51000 || got.Nodes[0].RTT != 23000 {
+		t.Fatal(got, e)
+	}
+	for i := 0; i < len(w); i++ {
+		if _, e = ReadDirectory(w[:i], trust, 9); e == nil {
+			t.Fatal("неполный ответ", i)
+		}
+	}
+	w[6+20+48+32] ^= 1
+	if _, e = ReadDirectory(w, trust, 9); e == nil {
+		t.Fatal("изменённый адрес")
+	}
+}

@@ -83,6 +83,7 @@ type Conf struct {
 	TLSCertFile  string // цепочка X.509 хаба (PEM)
 	TLSKeyFile   string // путь к ключу TLS хаба
 	BrutalBPS    uint64
+	LinkKbps     uint32
 	Trust        provider.Trust
 	Provider     bool
 	Addr         uint32 // адрес внутри туннеля, хостовый порядок
@@ -360,6 +361,12 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 					return nil, nil, fmt.Errorf("TLSKeyFile допускается один раз у хаба")
 				}
 				c.TLSKeyFile = val
+			case ieq(key, "LinkKbps"):
+				rate, e := strconv.ParseUint(val, 10, 32)
+				if e != nil || rate == 0 || c.LinkKbps != 0 {
+					return nil, nil, fmt.Errorf("LinkKbps требует положительную скорость в кбит/с")
+				}
+				c.LinkKbps = uint32(rate)
 			case ieq(key, "BrutalBPS"):
 				rate, e := strconv.ParseUint(val, 10, 32)
 				if e != nil || rate < 1024 {
@@ -513,7 +520,7 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 	if err := c.ValidateTLS(role); err != nil {
 		return nil, nil, err
 	}
-	if !c.Provider && (c.LosslessPort != 0 || c.ResolverPort != 0 || c.ServiceDir != "" || c.Transport != "" || c.BrutalBPS != 0 || len(c.Trust.Chain) > 0 || len(c.Trust.Revoked) > 0) || c.Provider && role == RoleHub && len(c.Trust.Chain) == 0 {
+	if !c.Provider && (c.LosslessPort != 0 || c.ResolverPort != 0 || c.ServiceDir != "" || c.Transport != "" || c.BrutalBPS != 0 || c.LinkKbps != 0 || len(c.Trust.Chain) > 0 || len(c.Trust.Revoked) > 0) || c.Provider && role == RoleHub && len(c.Trust.Chain) == 0 {
 		return nil, nil, provider.ErrCert
 	}
 	if !s.HasPriv {

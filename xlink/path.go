@@ -1,0 +1,249 @@
+// Package xlink измеряет доставку по подтверждениям соседнего конца xtun.
+// Размер окна не зависит от числа пакетов. Скорости в кбит/с, задержки в мкс.
+package xlink
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math"
+	"sync"
+	"time"
+)
+
+const (
+	Unknown = iota
+	Plateau
+	Congestion
+	Endpoint
+)
+const (
+	ReportSize = 72
+	ReportOp   = 7
+	ReplyOp    = 8
+	ProbeOp    = 9
+	BurstOp    = 10
+	DoneOp     = 11
+	RelayOp    = 12
+	ReadyOp    = 13
+)
+
+type Capacity struct{ CPU, Uplink, Limit, Busy uint32 }
+type Report struct {
+	Received uint64
+	Capacity
+	Rate, RTT, Loss, Bottleneck, Class, Confidence, Shelf, Action, Result, EntryIP, Port, Transport uint32
+}
+
+var be = binary.BigEndian
+
+func (r Report) Encode() []byte {
+	b := be.AppendUint64(make([]byte, 0, ReportSize), r.Received)
+	for _, v := range [...]uint32{r.CPU, r.Uplink, r.Limit, r.Busy, r.Rate, r.RTT, r.Loss, r.Bottleneck, r.Class, r.Confidence, r.Shelf, r.Action, r.Result, r.EntryIP, r.Port, r.Transport} {
+		b = be.AppendUint32(b, v)
+	}
+	return b
+}
+func Decode(b []byte) (r Report, ok bool) {
+	if len(b) != ReportSize {
+		return
+	}
+	r.Received = be.Uint64(b)
+	for i, v := range [...]*uint32{&r.CPU, &r.Uplink, &r.Limit, &r.Busy, &r.Rate, &r.RTT, &r.Loss, &r.Bottleneck, &r.Class, &r.Confidence, &r.Shelf, &r.Action, &r.Result, &r.EntryIP, &r.Port, &r.Transport} {
+		*v = be.Uint32(b[8+i*4:])
+	}
+	return r, r.Class <= Endpoint && r.Confidence <= 100 && r.Loss <= 1000 && r.Port <= 65535 && r.Transport <= 2 && r.Action <= 3
+}
+func (c Capacity) Available() uint32 {
+	up := c.Uplink
+	if c.Limit > 0 {
+		up = c.Limit
+	}
+	if up <= c.Busy {
+		return 0
+	}
+	return min(c.CPU, up-c.Busy)
+}
+
+type Sample struct{ Rate, RTT, Loss uint32 }
+type Detector struct {
+	window                                                      [6]Sample
+	n                                                           int
+	base, streak, flatWindows, misses, class, confidence, shelf uint32
+	Candidate                                                   bool
+}
+
+func (d *Detector) Push(s Sample, a, b Capacity) (uint32, uint32, uint32) {
+	if s.RTT > 0 && (d.base == 0 || d.base > s.RTT) {
+		d.base = s.RTT
+	}
+	d.window[d.n%len(d.window)] = s
+	d.n++
+	lo, hi, delay, lost := uint32(math.MaxUint32), uint32(0), uint32(0), 0
+	for _, p := range d.window {
+		lo = min(lo, p.Rate)
+		hi = max(hi, p.Rate)
+		delay = max(delay, p.RTT)
+		if p.Loss > 0 {
+			lost++
+		}
+	}
+	d.Candidate = false
+	next, confidence := uint32(Unknown), uint32(0)
+	if lo >= 256 && d.base != 0 {
+		flat := uint64(hi)*100 <= uint64(lo)*112
+		calm := uint64(delay) <= uint64(d.base)+uint64(max(5000, d.base/5))
+		limited := func(c Capacity) bool {
+			return c.CPU > 0 && uint64(c.CPU)*9 <= uint64(hi)*10 ||
+				c.Limit != 0 && uint64(c.Available())*9 <= uint64(hi)*10
+		}
+		switch {
+		case limited(a) || limited(b):
+			next, confidence = Endpoint, 90
+		case !calm || !flat && lost >= 2:
+			next, confidence = Congestion, 80
+		case flat && calm:
+			d.Candidate = true
+			if uint64(min(a.Available(), b.Available())) >= uint64(hi)*2 && lost >= 2 {
+				next, confidence = Plateau, 80
+				if lost >= 4 {
+					confidence = 95
+				}
+			}
+		}
+	}
+	if d.Candidate {
+		d.flatWindows++
+	} else {
+		d.flatWindows = 0
+	}
+	d.Candidate = d.flatWindows >= 2
+	if next == Plateau {
+		d.streak++
+	} else {
+		d.streak = 0
+	}
+	if next == Plateau && d.streak < 2 {
+		next = Unknown
+	}
+	if next != Unknown {
+		d.class, d.confidence, d.misses = next, confidence, 0
+		d.shelf = 0
+		if next == Plateau {
+			d.shelf = lo + (hi-lo)/2
+		}
+	} else if d.misses++; d.misses >= 3 {
+		d.class, d.confidence, d.shelf = 0, 0, 0
+	}
+	return d.class, d.confidence, d.shelf
+}
+
+type Counters struct {
+	RTT        uint32
+	Sent, Lost uint64
+	Estimate   uint32
+}
+type Meter struct {
+	Detector
+	at            time.Time
+	last          Counters
+	ack, received uint64
+	peak, age     uint32
+	Outgoing      uint32
+}
+
+func (m *Meter) Measure(now time.Time, ack, received uint64, c Counters) Report {
+	r := Report{Received: received}
+	m.Outgoing = 0
+	ms := now.Sub(m.at).Milliseconds()
+	if !m.at.IsZero() && ms > 0 && ms <= 6000 && ack >= m.ack && received >= m.received {
+		m.Outgoing = uint32(min(uint64(math.MaxUint32), (ack-m.ack)*8/uint64(ms)))
+		r.Rate = uint32(min(uint64(math.MaxUint32), max(ack-m.ack, received-m.received)*8/uint64(ms)))
+		if c.Sent > m.last.Sent && c.Lost > m.last.Lost {
+			r.Loss = uint32(min(uint64(1000), max(uint64(1), (c.Lost-m.last.Lost)*1000/(c.Sent-m.last.Sent))))
+		}
+	}
+	m.at, m.ack, m.received, m.last = now, ack, received, c
+	r.RTT = c.RTT
+	m.age++
+	if m.age > 150 || r.Rate > m.peak {
+		m.peak, m.age = r.Rate, 0
+	}
+	r.Bottleneck = m.peak
+	if c.Estimate > 0 {
+		r.Bottleneck = c.Estimate
+	}
+	return r
+}
+
+// Book учитывает только локальные наблюдения и хранит последнюю сводку по ключу.
+type Book struct {
+	mu      sync.Mutex
+	entries map[ID]entry
+	peak    uint32
+	at      time.Time
+}
+type ID struct {
+	Key  [32]byte
+	Conn int
+}
+type entry struct {
+	rate   uint32
+	at     time.Time
+	report Report
+}
+
+func (b *Book) Update(now time.Time, id ID, rate uint32, peer Report) (peak, busy uint32) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.entries == nil {
+		b.entries = make(map[ID]entry)
+	}
+	b.entries[id] = entry{rate, now, peer}
+	var sum uint64
+	for key, e := range b.entries {
+		if now.Sub(e.at) > 5*time.Minute {
+			delete(b.entries, key)
+			continue
+		}
+		if now.Sub(e.at) < 6*time.Second {
+			sum += uint64(e.rate)
+		}
+	}
+	total := uint32(min(sum, uint64(math.MaxUint32)))
+	if total > b.peak || now.Sub(b.at) > 5*time.Minute {
+		b.peak, b.at = total, now
+	}
+	return b.peak, total - rate
+}
+func (b *Book) Snapshot() map[ID]Report {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make(map[ID]Report)
+	for k, e := range b.entries {
+		if time.Since(e.at) < 5*time.Minute {
+			out[k] = e.report
+		}
+	}
+	return out
+}
+func Describe(r Report, peer Capacity) string {
+	var text string
+	switch r.Class {
+	case Plateau:
+		text = fmt.Sprintf("Скорость упирается в ~%.1f Мбит/с, обе стороны могут ~%.1f. Похоже на ограничение пути (%d%%).", float64(r.Shelf)/1000, float64(min(r.Available(), peer.Available()))/1000, r.Confidence)
+	case Endpoint:
+		text = "Предел конечной точки. Проверьте процессор, лимит и занятость аплинка."
+	case Congestion:
+		text = "Признаки перегрузки пути."
+	default:
+		text = "Недостаточно данных об ограничении пути."
+	}
+	if r.Action != 0 {
+		if r.Class == Unknown && r.Shelf != 0 {
+			text = fmt.Sprintf("Прежняя полка ~%.1f Мбит/с.", float64(r.Shelf)/1000)
+		}
+		text += fmt.Sprintf(" %s, %s, проба %.1f Мбит/с, сейчас %.1f Мбит/с.", [...]string{"", "Смена прямого пути", "Через входную ноду", "Возврат на основной путь"}[r.Action], [...]string{"", "TCP", "QUIC"}[r.Transport], float64(r.Result)/1000, float64(r.Rate)/1000)
+	}
+	return text
+}
+func (m *Meter) Last() time.Time { return m.at }

@@ -13,6 +13,7 @@ import (
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
 	"github.com/splify2/xsteer/wire"
+	"github.com/splify2/xsteer/xlink"
 )
 
 // Режим потока на хабе: слушающий сокет ядра вместо поддельного TCP.
@@ -261,15 +262,19 @@ const decoyIdle = 30 * time.Second
 
 // streamConn обслуживает одно соединение: рукопожатие, потом данные.
 func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
+	h.streamInner(ctx, nc, 0)
+}
+
+func (h *Hub) streamInner(ctx context.Context, nc net.Conn, outerUntil uint64) {
 	release, ok := h.reserveHandshake()
 	if !ok {
 		nc.Close()
 		return
 	}
-	h.serveStream(ctx, nc, release)
+	h.serveStream(ctx, nc, release, outerUntil)
 }
 
-func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func()) {
+func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), outerUntil uint64) {
 	defer release()
 	defer nc.Close()
 	stopConn := context.AfterFunc(ctx, func() { nc.Close() })
@@ -298,7 +303,9 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func()) {
 		// Присланного целиком у нас здесь нет — только заголовок записи, — и отдавать прикрытию
 		// заголовок без тела было бы хуже, чем не отдавать ничего: настоящий сервер ответил бы
 		// на такое ошибкой. Поэтому у этой развилки прикрытия нет, и она отвечает как alert.
-		h.streamStranger(nc, nil)
+		if outerUntil == 0 {
+			h.streamStranger(nc, nil)
+		}
 		return
 	}
 	rec := make([]byte, wire.RecHdr+n)
@@ -307,10 +314,12 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func()) {
 		return
 	}
 
-	hs := &noise.HS{Provider: h.opt.Conf.Provider, TunDatagrams: noise.CanDatagram(nc)}
+	hs := &noise.HS{Provider: h.opt.Conf.Provider, TunDatagrams: outerUntil == 0 && noise.CanDatagram(nc)}
 	defer hs.Wipe()
 	if err := hs.ServerRead(h.opt.Sec.Priv, rec, nil); err != nil {
-		h.streamStranger(nc, rec)
+		if outerUntil == 0 {
+			h.streamStranger(nc, rec)
+		}
 		return
 	}
 	found := h.findPeer(hs.PeerStatic)
@@ -318,7 +327,9 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func()) {
 	if found < 0 && !services {
 		h.logf("поток с %s: пир %s не описан в конфигурации — отказ", peerAddr,
 			conf.KeyFP(hs.PeerStatic))
-		h.streamStranger(nc, rec)
+		if outerUntil == 0 {
+			h.streamStranger(nc, rec)
+		}
 		return
 	}
 	// Защита от воспроизведения — та же и та же общая: пир приходит с разных портов, а метка
@@ -331,13 +342,19 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func()) {
 		// молчанием там, где три соседние развилки отвечают оповещением. Та же правка и по той же
 		// причине сделана на половине поддельного TCP (worker.go, handshake) и в реализации на C
 		// (xshub.c, hs_step).
-		h.streamStranger(nc, rec)
+		if outerUntil == 0 {
+			h.streamStranger(nc, rec)
+		}
 		return
 	}
 
 	own := wire.MTUDefault
 	if c := h.opt.Conf.MTU; c > 0 && c < own {
 		own = c
+	}
+	var meter *xlink.Meter
+	if hs.Provider && found >= 0 && noise.SupportsPath(h.pathTrust()) {
+		hs.PathFlag = noise.FlagPath
 	}
 	out, tx, rx, err := hs.ServerWrite(own)
 	if err != nil {
@@ -375,7 +392,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func()) {
 			ch.Mask |= provider.DNS
 		}
 		if found >= 0 {
-			ch.Mask |= provider.Tun
+			ch.Mask |= provider.Tun | provider.Link
 		}
 		if services {
 			ch.Mask |= provider.Link | provider.Down
@@ -393,11 +410,24 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func()) {
 			return
 		}
 		release()
+		if outerUntil > 0 {
+			if ch.Mask != provider.Tun && ch.Mode != noise.ProbeMode {
+				return
+			}
+			ch.Until = min(ch.Until, outerUntil)
+		}
+		if ch.Mode == noise.PathMode {
+			meter = &xlink.Meter{}
+		}
 		if ch.Mask != provider.Tun {
 			key := hs.PeerStatic
 			hs.Wipe()
 			_ = nc.SetDeadline(time.Now().Add(2 * time.Minute))
 			sess := noise.NewSession(st, tx, rx, ch)
+			if ch.Mode == noise.ProbeMode || ch.Mode == noise.MeshMode {
+				h.servePath(ctx, nc, sess, key, outerUntil != 0, trust)
+				return
+			}
 			if ch.Mask == provider.Lossless {
 				service.Lossless(ctx, sess, nc, h.opt.Conf.LosslessPort, true)
 				return
@@ -450,11 +480,17 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func()) {
 	rx.EnableEpochs()
 	defer func() { s.mu.Lock(); s.phase = phFree; s.mu.Unlock() }()
 	h.commitStamp(found, stamp)
-	previous := h.peerSess[found][connID].Swap(s)
-	if previous != nil && previous.nc != nil {
-		previous.nc.Close()
+	// Подготовка запасного пути ещё не переводит на него обратный трафик.
+	slot := &h.peerSess[found][connID]
+	activate := sync.OnceFunc(func() {
+		if previous := slot.Swap(s); previous != nil && previous.nc != nil {
+			previous.nc.Close()
+		}
+	})
+	if meter == nil {
+		activate()
 	}
-	defer h.peerSess[found][connID].CompareAndSwap(s, nil)
+	defer slot.CompareAndSwap(s, nil)
 
 	kind := "ChaCha20-Poly1305"
 	if tx.Kind() == noise.AEADAES128 {
@@ -484,6 +520,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func()) {
 	var receive sync.Mutex
 	if packets != nil {
 		packets.Start(cctx, func(pt []byte) {
+			activate()
 			receive.Lock()
 			defer receive.Unlock()
 			w.onFrame(s, pt)
@@ -519,6 +556,14 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func()) {
 			s.phase = phFree
 			s.mu.Unlock()
 			return
+		}
+		activate()
+		if meter != nil && len(pt) > 0 && pt[0] == 2 {
+			req, id, e := readReport(pt)
+			if e != nil || h.replyPath(s, meter, req, rel, id) != nil {
+				return
+			}
+			continue
 		}
 		pt, err = st.TunPayload(pt)
 		if err != nil {
@@ -580,7 +625,7 @@ func (h *Hub) quicListen(ctx context.Context, port int) error {
 			defer h.streamLive.Add(-1)
 			nc, e := accept(ctx)
 			if e == nil {
-				h.serveStream(ctx, nc, release)
+				h.serveStream(ctx, nc, release, 0)
 			} else {
 				release()
 			}
