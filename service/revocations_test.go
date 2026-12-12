@@ -22,3 +22,16 @@ func TestMergeRevoked(t *testing.T) {
 		t.Fatal("потерян прежний запрет")
 	}
 }
+
+func FuzzRevocations(f *testing.F) {
+	f.Add([]byte{})
+	f.Add(make([]byte, 32))
+	f.Add(make([]byte, 64*32))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		key := [32]byte{42}
+		keys, err := mergeRevoked([][32]byte{key}, data)
+		if err == nil && (len(keys) == 0 || len(keys) > 64 || keys[0] != key || len(data)%32 != 0 || len(data) > 2048) {
+			t.Fatal("нарушены пределы или снят местный запрет")
+		}
+	})
+}

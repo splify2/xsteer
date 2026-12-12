@@ -48,3 +48,17 @@ func FuzzChain(f *testing.F) {
 	f.Add(make([]byte, 128))
 	f.Fuzz(func(t *testing.T, b []byte) { (Trust{Root: [32]byte{1}}).Verify(b, [32]byte{2}, false, Tun, 10) })
 }
+
+func FuzzIssue(f *testing.F) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	prefix, _ := (Cert{Role: Intermediate, Rights: Tun, Start: 1, End: 8, Key: [32]byte(pub)}).Sign(priv)
+	f.Add(prefix)
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, b []byte) {
+		x := Cert{Role: Device, Rights: Tun, Start: 2, End: 7, Key: [32]byte{3}}
+		chain, e := x.Issue(priv, b)
+		if e == nil && (len(chain) != len(b)+Size || len(chain)%Size != 0 || len(chain) > Size*3 || !ed25519.Verify(pub, chain[len(b):len(b)+64], chain[len(b)+64:])) {
+			t.Fatal("неверный результат выпуска")
+		}
+	})
+}
