@@ -2,19 +2,18 @@ package main
 
 import (
 	"errors"
-	"github.com/splify2/xsteer/provider"
 	"net/netip"
-
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/xlink"
 )
 
 func signNodes(args []string) error {
-	usage := errors.New("ca nodes КЛЮЧ_CA ФАЙЛ СРОК КЛЮЧ,IPv4:ПОРТ,tcp|quic|auto,ЗАГРУЗКА,КБИТ,МКС ...")
+	usage := errors.New("ca nodes КЛЮЧ_CA ФАЙЛ СРОК [ИМЯ.xst,]КЛЮЧ,IPv4:ПОРТ,tcp|quic|auto,ЗАГРУЗКА,КБИТ,МКС[,IPv4,IPv6,ТУННЕЛЬ] ...")
 	if len(args) < 4 || len(args) > 3+xlink.MaxNodes {
 		return usage
 	}
