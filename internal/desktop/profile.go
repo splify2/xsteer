@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -164,6 +165,9 @@ func (p Profile) AddNodes(invite Profile) (Profile, error) {
 			}
 		}
 		c.SignedNodes, c.Trust.Names = other.SignedNodes, names
+		if len(d.SNI) > 0 && !slices.Contains(d.SNI, c.SNI) {
+			c.SNI, c.TLSName = other.SNI, other.SNI
+		}
 		if err := p.Nodes[p.Selected].apply(c); err != nil {
 			return p, err
 		}
@@ -422,4 +426,18 @@ func ReadImport(r io.Reader) (string, error) {
 		return "", errors.New("не удалось прочитать QR-код")
 	}
 	return code.GetText(), nil
+}
+
+func (p Profile) SetSNI(name string) (Profile, error) {
+	c, s, err := p.Open()
+	if err != nil {
+		return p, err
+	}
+	defer s.Wipe()
+	d, err := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+	if err != nil || !slices.Contains(d.SNI, name) {
+		return p, errProfile
+	}
+	c.TLSName, c.SNI = name, name
+	return p.save(c, s)
 }

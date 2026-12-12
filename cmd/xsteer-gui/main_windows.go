@@ -35,7 +35,7 @@ type app struct {
 	tabs                                                  *walk.TabWidget
 	title, summary, detail, routeState, activity          *walk.Label
 	connect, stopJob                                      *walk.PushButton
-	profiles, nodes, transport                            *walk.ComboBox
+	profiles, nodes, transport, sni                       *walk.ComboBox
 	link, root, label, key, routes, host, hash, invitePIN *walk.LineEdit
 	children, kill, auto, login                           *walk.CheckBox
 	scope, running                                        *walk.ComboBox
@@ -116,7 +116,7 @@ func (a *app) window(icon *walk.Icon) error {
 					head("Сеть и нода"),
 					row(label("Профиль"), d.ComboBox{AssignTo: &a.profiles, StretchFactor: 5}, button("Добавить", func() { a.tabs.SetCurrentIndex(1) }), button("Удалить", a.remove)),
 					row(label("Нода"), d.ComboBox{AssignTo: &a.nodes, StretchFactor: 5}, button("Сравнить", func() { a.tabs.SetCurrentIndex(3) })),
-					row(label("Транспорт"), d.ComboBox{AssignTo: &a.transport, Model: []string{"Авто · QUIC, затем TCP", "TCP", "QUIC"}}, d.HSpacer{}),
+					row(label("Транспорт"), d.ComboBox{AssignTo: &a.transport, Model: []string{"Авто · QUIC, затем TCP", "TCP", "QUIC"}}, label("SNI"), d.ComboBox{AssignTo: &a.sni, StretchFactor: 2}),
 					d.Label{AssignTo: &a.detail, Text: "Добавьте профиль в разделе «Доступ»."},
 					d.Label{AssignTo: &a.routeState, Text: "Замедление и перестроение маршрута — нет данных"},
 					d.VSpacer{},
@@ -183,6 +183,7 @@ func main() {
 	a.profiles.CurrentIndexChanged().Attach(a.selectProfile)
 	a.nodes.CurrentIndexChanged().Attach(a.selectNode)
 	a.transport.CurrentIndexChanged().Attach(a.selectNode)
+	a.sni.CurrentIndexChanged().Attach(a.selectNode)
 	a.refresh()
 	if len(a.vault.Profiles) == 0 {
 		a.tabs.SetCurrentIndex(1)
@@ -325,5 +326,6 @@ func (a *app) buttons() {
 	a.tunnelControls()
 	a.nodes.SetEnabled(ok && !active)
 	a.transport.SetEnabled(ok && !active && a.modern)
+	a.sni.SetEnabled(ok && !active && a.sni.CurrentIndex() >= 0)
 	a.stopJob.SetEnabled(a.cancel != nil)
 }

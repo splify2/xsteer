@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/splify2/xsteer/xlink"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -166,6 +168,9 @@ func (a *app) refresh() {
 		mode = 1
 	}
 	a.transport.SetCurrentIndex(mode)
+	dir, _ := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+	a.sni.SetModel(dir.SNI)
+	a.sni.SetCurrentIndex(slices.Index(dir.SNI, c.SNI))
 	a.key.SetText(conf.KeyEncode(desktop.Public(s)))
 	r, _ := p.Diagnostics()
 	text := r.Text()
@@ -225,6 +230,9 @@ func (a *app) selectNode() {
 	}
 	p.Selected = idx
 	p, e := p.SetTransport([]string{"auto", "tcp", "quic"}[mode])
+	if e == nil && a.sni.CurrentIndex() >= 0 {
+		p, e = p.SetSNI(a.sni.Text())
+	}
 	if e != nil {
 		a.warn(e)
 	} else {
