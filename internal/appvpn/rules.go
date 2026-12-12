@@ -3,6 +3,7 @@ package appvpn
 
 import (
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -46,14 +47,35 @@ type Rules struct {
 	Mode     Mode
 	Apps     []string
 	Children bool
+	selected *sync.Map // PID → время создания. Общая для WFP и читателей WinDivert.
+}
+
+func NewRules(mode Mode, apps []string, children bool) Rules {
+	r := Rules{Mode: mode, Apps: apps, Children: children}
+	if children {
+		r.selected = new(sync.Map)
+	}
+	return r
 }
 
 // Selected проверяет время создания на каждом шаге. Повторно выданный
 // системе PID уже не принадлежит родителю этого процесса.
 func (r Rules) Selected(p Process, lookup Lookup) bool {
+	original := p
 	for range 64 {
+		if r.selected != nil {
+			if born, ok := r.selected.Load(p.PID); ok && born == p.Born {
+				if original.PID != p.PID {
+					r.selected.Store(original.PID, original.Born)
+				}
+				return true
+			}
+		}
 		for _, s := range r.Apps {
 			if strings.EqualFold(s, p.Path) || strings.EqualFold(s, Name(p.Path)) {
+				if r.selected != nil {
+					r.selected.Store(original.PID, original.Born)
+				}
 				return true
 			}
 		}
@@ -110,6 +132,14 @@ func (r Rules) Paths(processes []Process) []string {
 	index := make(map[uint32]Process, len(processes))
 	for _, p := range processes {
 		index[p.PID] = p
+	}
+	if r.selected != nil {
+		r.selected.Range(func(pid, born any) bool {
+			if p, ok := index[pid.(uint32)]; !ok || p.Born != born {
+				r.selected.CompareAndDelete(pid, born)
+			}
+			return true
+		})
 	}
 	lookup := func(pid uint32) (Process, bool) { p, ok := index[pid]; return p, ok }
 	for _, p := range processes {

@@ -93,7 +93,7 @@ func runApps(ctx context.Context, c *Controller, p Profile, cfg *conf.Conf, sec 
 		return err
 	}
 	policy := p.Policy
-	g := appGuard{rules: appvpn.Rules{Mode: policy.Mode, Apps: policy.Apps, Children: policy.Children}, exe: exe, systemHost: filepath.Join(system, "svchost.exe"), ep: ep, luid: luid, dynamic: policy.Children}
+	g := appGuard{rules: appvpn.NewRules(policy.Mode, policy.Apps, policy.Children), exe: exe, systemHost: filepath.Join(system, "svchost.exe"), ep: ep, luid: luid, dynamic: policy.Children}
 	for _, s := range policy.Apps {
 		if appvpn.Name(s) == s {
 			g.dynamic = true
