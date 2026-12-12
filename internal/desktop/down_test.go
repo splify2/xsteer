@@ -6,8 +6,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"github.com/splify2/xsteer/service"
-	"golang.org/x/time/rate"
 	"io"
 	"net"
 	"net/http"
@@ -17,6 +15,9 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/splify2/xsteer/service"
+	"golang.org/x/time/rate"
 )
 
 func TestDownResume(t *testing.T) {
@@ -30,6 +31,19 @@ func TestDownResume(t *testing.T) {
 	id, e := service.Publish(st.dir, path)
 	if e != nil {
 		t.Fatal(e)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	e = st.p.Down(ctx, fmt.Sprintf("%x", id), path+".cancel", service.Options{Jobs: 16, Progress: func(n, total int64) {
+		if n > 0 {
+			cancel()
+		}
+	}})
+	if !errors.Is(e, context.Canceled) {
+		t.Fatal("отмена", e)
+	}
+	if _, e := os.Stat(path + ".cancel"); !errors.Is(e, os.ErrNotExist) {
+		t.Fatal("выдан неполный файл")
 	}
 	for _, mode := range []string{"tcp", "quic", "auto"} {
 		p, e := st.p.SetTransport(mode)
@@ -143,7 +157,7 @@ func TestDownSpeed(t *testing.T) {
 	}
 	for i, set := range sources {
 		for _, paths := range []int{1, 2} {
-			for _, j := range []int{1, 4, 16} {
+			for _, j := range []int{1, 4, 16, 0} {
 				ctx, stop := context.WithTimeout(t.Context(), time.Minute)
 				start := time.Now()
 				if e := service.Fetch(ctx, set[:paths], target, path+".out", service.Options{Jobs: j}); e != nil {

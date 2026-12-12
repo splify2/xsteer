@@ -433,7 +433,8 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		}
 		release()
 		if outerUntil > 0 {
-			if ch.Mask != provider.Tun && ch.Mode != noise.ProbeMode {
+			privateDown := found >= 0 && ch.Mode == 0 && ch.Mask == provider.Down
+			if ch.Mask != provider.Tun && ch.Mode != noise.ProbeMode && !privateDown {
 				return
 			}
 			ch.Until = min(ch.Until, outerUntil)

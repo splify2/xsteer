@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/splify2/xsteer/conf"
-	"github.com/splify2/xsteer/service"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"time"
+
+	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/service"
 )
 
 var UpdateKey string

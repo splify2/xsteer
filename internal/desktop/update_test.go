@@ -94,6 +94,20 @@ func TestSignManifestScript(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v %s", err, raw)
 	}
+	generic := exec.Command("sh", "../../packaging/sign-xdown.sh", "s2p-example", "42", "update_test.go")
+	generic.Env = cmd.Env
+	signed, err := generic.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v %s", err, signed)
+	}
+	rel, err := service.VerifyRelease(signed, pin)
+	if err != nil || rel.Target != "s2p-example" || rel.Build != 42 {
+		t.Fatal(rel, err)
+	}
+	signed[12] ^= 1
+	if _, err = service.VerifyRelease(signed, pin); err == nil {
+		t.Fatal("подмена цели")
+	}
 	m, err := ParsePackage(raw, pin, 41)
 	if err != nil {
 		t.Fatal(err)

@@ -59,7 +59,7 @@ func Direct(d xlink.Dialer, p xlink.Path, private bool) Source {
 		} else {
 			rand.Read(key[:])
 		}
-		session, e := noise.Connect(nc, key, p.Key, d.SNI, d.Trust, ch)
+		session, e := noise.Connect(nc, key, d.Exit, d.SNI, d.Trust, ch)
 		clear(key[:])
 		if e != nil {
 			stop()
@@ -106,7 +106,7 @@ func Sources(cfg *conf.Conf, sec *conf.Secrets, private bool) ([]Source, error) 
 		}
 		nodes[0] = current
 		for _, n := range list.Nodes {
-			if !private && n.Key != home.Pub {
+			if n.Key != home.Pub {
 				nodes = append(nodes, n)
 			}
 		}
@@ -123,6 +123,14 @@ func Sources(cfg *conf.Conf, sec *conf.Secrets, private bool) ([]Source, error) 
 		}
 		d := xlink.Dialer{Carrier: carrier, Exit: n.Key, Trust: trust, SNI: cfg.SNI, Brutal: cfg.BrutalBPS}
 		if private {
+			if n.Key != home.Pub {
+				// Кэш внешнего URL остаётся на выходе. До входа нужен
+				// допуск к пересылке, внутри заново проверяется xdown.
+				if _, err := trust.Local(sec.Priv, false, provider.Tun|provider.Link|provider.Down, now); err != nil {
+					continue
+				}
+				d.Exit = home.Pub
+			}
 			d.Priv = sec.Priv
 		}
 		var paths []Source
@@ -147,15 +155,16 @@ func Sources(cfg *conf.Conf, sec *conf.Secrets, private bool) ([]Source, error) 
 }
 
 type Options struct {
-	Jobs     int // 0 — адаптивно
-	Progress func(done, total int64)
+	Jobs          int  // 0 — адаптивно
+	Authenticated bool // использовать удостоверение устройства и составные пути
+	Progress      func(done, total int64)
 }
 
 func External(s string) bool {
 	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
 }
 func Down(ctx context.Context, c *conf.Conf, k *conf.Secrets, target, out string, opt Options) error {
-	sources, e := Sources(c, k, External(target))
+	sources, e := Sources(c, k, External(target) || opt.Authenticated)
 	if e != nil {
 		return e
 	}
@@ -395,6 +404,12 @@ func fetchPieces(ctx context.Context, sources []Source, selected int, initial *T
 	results := make(chan pieceResult, 16)
 	var wg sync.WaitGroup
 	defer func() { close(jobs); wg.Wait(); cancel() }()
+	report := func(result pieceResult) {
+		select {
+		case results <- result:
+		case <-ctx.Done():
+		}
+	}
 	active, attempts := 0, 0
 	start := func() {
 		serial := attempts
@@ -414,7 +429,7 @@ func fetchPieces(ctx context.Context, sources []Source, selected int, initial *T
 					}
 				}
 				if e != nil {
-					results <- pieceResult{index: -1, err: e}
+					report(pieceResult{index: -1, err: e})
 					return
 				}
 			}
@@ -422,7 +437,7 @@ func fetchPieces(ctx context.Context, sources []Source, selected int, initial *T
 			defer release()
 			for i := range jobs {
 				e := t.receive(m, i, buf, file)
-				results <- pieceResult{i, e, xlink.Stats(t.Conn)}
+				report(pieceResult{i, e, xlink.Stats(t.Conn)})
 				if e != nil {
 					return
 				}
@@ -442,6 +457,7 @@ func fetchPieces(ctx context.Context, sources []Source, selected int, initial *T
 	var detector xlink.Detector
 	last, base := time.Now(), done
 	var prev uint32
+	epoch, origin := last, base
 	growing := opt.Jobs == 0
 	var lastError error
 	for remaining > 0 {
@@ -481,14 +497,22 @@ func fetchPieces(ctx context.Context, sources []Source, selected int, initial *T
 			if opt.Progress != nil {
 				opt.Progress(done, m.Size)
 			}
-			if dt := time.Since(last); growing && dt >= 200*time.Millisecond {
+			if dt := time.Since(last); growing && dt >= 100*time.Millisecond {
 				rate := uint32((done - base) * 8 / dt.Milliseconds())
 				sm := xlink.Sample{Rate: rate, RTT: r.stats.RTT}
 				if r.stats.Sent > 0 {
 					sm.Loss = uint32(1000 * r.stats.Lost / r.stats.Sent)
 				}
 				kind, _, _ := detector.Push(sm, xlink.Capacity{}, xlink.Capacity{})
-				if kind == xlink.Congestion || kind == xlink.Endpoint || detector.Candidate || prev != 0 && uint64(rate)*100 <= uint64(prev)*103 {
+				last, base = time.Now(), done
+				if kind == xlink.Congestion || kind == xlink.Endpoint || detector.Candidate {
+					growing = false
+				}
+				if last.Sub(epoch) < 300*time.Millisecond {
+					continue
+				}
+				avg := uint32((done - origin) * 8 / last.Sub(epoch).Milliseconds())
+				if prev != 0 && uint64(avg)*100 <= uint64(prev)*103 {
 					growing = false
 				}
 				if growing && goal < 16 && active == goal && remaining > goal {
@@ -497,7 +521,7 @@ func fetchPieces(ctx context.Context, sources []Source, selected int, initial *T
 						start()
 					}
 				}
-				last, base, prev = time.Now(), done, rate
+				epoch, origin, prev = last, done, avg
 			}
 		}
 	}
