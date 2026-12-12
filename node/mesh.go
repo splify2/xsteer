@@ -131,18 +131,23 @@ func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 }
 
 func (n *Node) trust(s *Network) provider.Trust {
-	m := s.member(n.id)
-	leaf, e := (provider.Cert{Role: provider.Hub, Name: m.Name, Rights: 31, Key: m.Key, Start: be.Uint64(m.Parent[8:]), End: be.Uint64(m.Parent[16:])}).Issue(signing(n.data.Issuer), m.Parent)
-	if e != nil {
-		return provider.Trust{}
+	idx := s.indices()
+	if idx.localChain == nil {
+		m := s.member(n.id)
+		if m == nil || len(m.Parent) < provider.Size {
+			return provider.Trust{}
+		}
+		leaf, err := (provider.Cert{Role: provider.Hub, Name: m.Name, Rights: 31, Key: m.Key,
+			Start: be.Uint64(m.Parent[8:]), End: be.Uint64(m.Parent[16:])}).Issue(signing(n.data.Issuer), m.Parent)
+		if err != nil {
+			return provider.Trust{}
+		}
+		idx.localChain = leaf
 	}
-	t := provider.Trust{Root: s.Root, Chain: leaf}
+	t := provider.Trust{Root: s.Root, Chain: idx.localChain, Names: idx.names, Revoked: idx.revoked, RevocationIndex: idx.denied}
 	if s.Domain != "" {
-		t.Names = s.indices().names
 		t.NamesUntil = be.Uint64(s.Signed[12:])
 	}
-	t.Revoked = s.indices().revoked
-	t.RevocationIndex = s.indices().denied
 	return t
 }
 func (n *Node) Lookup(key Key) (int, provider.Trust, uint16) {

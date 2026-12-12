@@ -56,6 +56,15 @@ func TestNamesJournal(t *testing.T) {
 	if err != nil || d.Nodes[0].IPv6.String() != c.IPv6 || d.Nodes[0].Tunnel.String() != c.Tunnel {
 		t.Fatal("адреса каталога", err)
 	}
+	if e := os.Rename(a.journalPath(2), a.path("missing")); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := Open(c, "", ""); e == nil {
+		t.Fatal("пропуск ревизии в журнале")
+	}
+	if e := os.Rename(a.path("missing"), a.journalPath(2)); e != nil {
+		t.Fatal(e)
+	}
 	c.Domain = "other"
 	if _, e = Open(c, "", ""); e == nil {
 		t.Fatal("смена домена")

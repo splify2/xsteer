@@ -2,12 +2,13 @@ package node
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 
@@ -118,29 +119,41 @@ func (s *Network) apply(changes []delta) error {
 func (n *Node) journalPath(revision uint64) string {
 	return n.path(fmt.Sprintf("change-%03d.json", revision%checkpointEvery))
 }
+
+// При пропуске файла нельзя открыть состояние до отзыва доступа.
+// Собираем все пакеты текущего поколения и перестраиваем индексы один раз.
 func (n *Node) replay() error {
 	if n.data.Generation == (Key{}) {
 		return nil
 	}
-	s := &n.data.Network
-	for len(n.history) < checkpointEvery {
-		b, e := os.ReadFile(n.journalPath(s.Revision + 1))
-		if errors.Is(e, os.ErrNotExist) {
-			break
+	entries, err := os.ReadDir(n.cfg.Dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if ok, _ := filepath.Match("change-[0-9][0-9][0-9].json", entry.Name()); !ok {
+			continue
 		}
+		path := n.path(entry.Name())
+		b, err := os.ReadFile(path)
 		var j journal
-		if e != nil || json.Unmarshal(b, &j) != nil {
+		if err != nil || json.Unmarshal(b, &j) != nil {
 			return denied
 		}
 		if j.Generation != n.data.Generation {
-			break
+			continue
 		}
-		if e = s.apply(j.Changes); e != nil {
-			return e
+		if len(j.Changes) == 0 || len(n.history)+len(j.Changes) >= checkpointEvery ||
+			path != n.journalPath(j.Changes[0].Revision) {
+			return denied
 		}
 		n.history = append(n.history, j.Changes...)
 	}
-	return nil
+	if len(n.history) == 0 {
+		return nil
+	}
+	slices.SortFunc(n.history, func(a, b delta) int { return cmp.Compare(a.Revision, b.Revision) })
+	return n.data.Network.apply(n.history)
 }
 func (n *Node) persist(s Network, changes []delta) error {
 	if n.data.Generation == (Key{}) || len(changes) == 0 || len(n.history)+len(changes) >= checkpointEvery {

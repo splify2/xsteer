@@ -9,6 +9,7 @@ const (
 )
 
 type indices struct {
+	localChain                 []byte // Под блокировкой ноды, только для текущего неизменяемого снимка.
 	members, tokens, deviceIDs map[string]int
 	devices                    map[Key]int
 	revoked                    []Key
