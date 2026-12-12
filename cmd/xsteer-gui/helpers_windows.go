@@ -276,10 +276,20 @@ func (a *app) selectNode() {
 	}
 	if e != nil {
 		a.warn(e)
-	} else {
-		a.replace(p)
+		a.refresh()
+		return
 	}
-	a.refresh()
+	if !a.replace(p) {
+		a.refresh()
+		return
+	}
+	// Смена ноды не сбрасывает ещё не сохранённые галочки программ.
+	if a.trayNodes != nil {
+		list := a.trayNodes.Menu().Actions()
+		for i := 0; i < list.Len(); i++ {
+			list.At(i).SetChecked(i == idx)
+		}
+	}
 }
 func (a *app) transportMode() string {
 	switch a.transport.CurrentIndex() {
@@ -292,6 +302,8 @@ func (a *app) transportMode() string {
 }
 func (a *app) savePolicy() {
 	if a.offline() && a.saveSettings() {
+		a.problem = nil
+		a.showProblem()
 		a.activity.SetText("Настройки туннеля сохранены")
 	}
 }

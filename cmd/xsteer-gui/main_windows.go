@@ -31,29 +31,34 @@ var UpdateKey string
 var Build = "0"
 
 type app struct {
-	mw                                                                                 *walk.MainWindow
-	tray                                                                               *walk.NotifyIcon
-	trayNodes, trayConnect                                                             *walk.Action
-	tabs, advanced                                                                     *walk.TabWidget
-	welcome, pinRow, notice                                                            *walk.Composite
-	expand, connect, stopJob, more, dismiss                                            *walk.PushButton
-	title, speeds, activity, summary                                                   *walk.Label
-	message, detail, routeState, hint                                                  *walk.TextLabel
+	mw                     *walk.MainWindow
+	tray                   *walk.NotifyIcon
+	trayNodes, trayConnect *walk.Action
+
+	tabs, advanced                          *walk.TabWidget
+	welcome, pinRow, notice                 *walk.Composite
+	expand, connect, stopJob, more, dismiss *walk.PushButton
+	title, speeds, activity, summary        *walk.Label
+	message, detail, routeState, hint       *walk.TextLabel
+
 	profiles, nodes, transport, sni, scope, extra                                      *walk.ComboBox
 	link, manual, root, label, key, routes, host, hash, downloadID, invitePIN, exeName *walk.LineEdit
 	children, kill, auto, login, doh                                                   *walk.CheckBox
-	apps                                                                               *walk.TableView
-	programs                                                                           programList
-	fromFile, refreshExe, saveApps                                                     *walk.PushButton
-	info, results, log                                                                 lines
-	store                                                                              desktop.Store
-	vault                                                                              desktop.Vault
-	report                                                                             desktop.Report
-	state                                                                              desktop.Status
-	lastSample                                                                         time.Time
-	expanded, changing, online, first, autostart, modern, guest                        bool
-	problem, serviceError                                                              error
-	cancel                                                                             context.CancelFunc
+
+	apps                           *walk.TableView
+	programs                       programList
+	fromFile, refreshExe, saveApps *walk.PushButton
+	info, results, log             lines
+
+	store      desktop.Store
+	vault      desktop.Vault
+	report     desktop.Report
+	state      desktop.Status
+	lastSample time.Time
+
+	expanded, changing, online, first, autostart, modern, guest bool
+	problem, serviceError                                       error
+	cancel                                                      context.CancelFunc
 }
 
 func accessible(name string) d.Accessibility { return d.Accessibility{Name: name} }
@@ -315,6 +320,9 @@ func (a *app) setupTray(icon *walk.Icon) {
 		if _, ok := a.selected(); !ok && !a.state.Active {
 			show()
 			return
+		}
+		if a.guest {
+			show()
 		}
 		a.toggle()
 	})

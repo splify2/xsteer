@@ -200,7 +200,10 @@ func (p Profile) TunnelConfig() (*conf.Conf, *conf.Secrets, error) {
 	}
 	if c.Provider {
 		if _, e = c.Trust.Local(s.Priv, false, provider.Tun|provider.DNS, uint64(time.Now().Unix())); e != nil {
-			s.Wipe()
+			defer s.Wipe()
+			if _, tunErr := c.Trust.Local(s.Priv, false, provider.Tun, uint64(time.Now().Unix())); tunErr == nil {
+				return nil, nil, ErrNoDNS
+			}
 			if chain := c.Trust.Chain; len(chain) >= provider.Size && binary.BigEndian.Uint64(chain[8:]) > uint64(time.Now().Unix()) {
 				return nil, nil, ErrClock
 			}

@@ -11,6 +11,7 @@ import (
 	"github.com/splify2/xsteer/invite"
 )
 
+var ErrNoDNS = errors.New("для подключения Windows нужны права xtun и xdns")
 var ErrClock = errors.New("срок действия сертификата устройства ещё не начался")
 
 // Выбор по уже подтверждённым пробам xtun не открывает дополнительных
@@ -69,7 +70,9 @@ func FriendlyError(err error) string {
 	}
 	var ne net.Error
 	switch {
-	case errors.Is(err, ErrClock), has("ещё не начался", "not yet valid", "current time is before"):
+	case errors.Is(err, ErrNoDNS), has("нужны права xtun и xdns"):
+		return "Для этой сети отключён DNS — попросите приглашение с доступом к xdns"
+	case errors.Is(err, ErrClock), has("ещё не начался", "current time is before"):
 		return "Часы компьютера отстают — синхронизируйте время"
 	case errors.Is(err, xbootstrap.ErrToken), has("израсходовано", "уже использовано"):
 		return "Приглашение уже использовано или недействительно — попросите новое"
@@ -89,10 +92,20 @@ func FriendlyError(err error) string {
 		return "Нода недоступна из вашей сети — выберите другую ноду"
 	case has("отключите туннель"):
 		return "VPN работает — сначала отключите его"
-	case has("добавьте", "приложени", "exe", "подсети ipv4", "16 программ", "ключ издателя", "сначала запустите проверку", "sha-256 объекта"):
-		if len(s) < 240 && !strings.ContainsAny(s, "\\/:\n") {
-			return err.Error()
-		}
+	case has("sha-256 объекта"):
+		return "Проверьте код файла — в нём должно быть 64 знака"
+	case has("16 программ", "16 приложений"):
+		return "Выбрано слишком много программ — оставьте до 16"
+	case has("подсети ipv4"):
+		return "Проверьте список подсетей в разделе «Дополнительно»"
+	case has("ключ издателя"):
+		return "Обновление недоступно — запросите подписанную сборку"
+	case has("запустите проверку"):
+		return "Нет результатов — запустите проверку нод"
+	case has("для этого устройства"):
+		return "Режим недоступен — выберите весь трафик"
+	case has("добавьте", ".exe", "путь к exe"):
+		return "Отметьте хотя бы одну программу в разделе «Приложения»"
 	}
 	return "Не удалось выполнить действие — повторите попытку"
 }
