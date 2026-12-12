@@ -339,6 +339,12 @@ func render(c *Conf, s *Secrets) (string, error) {
 	fmt.Fprintf(&b, "Address = %d.%d.%d.%d/%d\n",
 		byte(c.Addr>>24), byte(c.Addr>>16), byte(c.Addr>>8), byte(c.Addr), c.AddrPlen)
 	if c.Provider {
+		if c.Transport != "" {
+			fmt.Fprintf(&b, "Transport = %s\n", c.Transport)
+		}
+		if c.BrutalBPS > 0 {
+			fmt.Fprintf(&b, "BrutalBPS = %d\n", c.BrutalBPS)
+		}
 		fmt.Fprintf(&b, "ProviderRoot = %s\n", KeyEncode(c.Trust.Root))
 		if len(c.Trust.Chain) != 0 {
 			fmt.Fprintf(&b, "Certificate = %x\n", c.Trust.Chain)

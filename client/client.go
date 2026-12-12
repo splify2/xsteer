@@ -126,10 +126,11 @@ type Options struct {
 
 // Client — поднятый туннель.
 type Client struct {
-	opt   Options
-	hub   hubInfo
-	devs  []tun.Device
-	guard *link.Guard
+	retryUDP [wire.ConnsMax]time.Time
+	opt      Options
+	hub      hubInfo
+	devs     []tun.Device
+	guard    *link.Guard
 
 	// dialControl — хук, привязывающий НАШ сокет к физическому интерфейсу, чтобы соединение к
 	// хабу не уходило в туннель. nil означает «привязки нет»: либо система её не требует

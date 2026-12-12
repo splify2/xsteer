@@ -10,6 +10,7 @@ import (
 
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/noise"
+	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/wire"
 )
 
@@ -449,5 +450,38 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 				h.stats.dropped.Add(1)
 			}
 		}
+	}
+}
+
+func (h *Hub) quicListen(ctx context.Context, port int) error {
+	l, e := transport.Listen(fmt.Sprintf(":%d", port), h.opt.Conf.BrutalBPS)
+	if e != nil {
+		return e
+	}
+	defer l.Close()
+	h.logf("слушаю QUIC на UDP %d", port)
+	for {
+		accept, e := l.Accept(ctx)
+		if e != nil {
+			return e
+		}
+		if h.streamLive.Add(1) > streamMax {
+			h.streamLive.Add(-1)
+			dead, stop := context.WithCancel(ctx)
+			stop()
+			if nc, _ := accept(dead); nc != nil {
+				nc.Close()
+			}
+			continue
+		}
+		h.wg.Add(1)
+		go func() {
+			defer h.wg.Done()
+			defer h.streamLive.Add(-1)
+			nc, e := accept(ctx)
+			if e == nil {
+				h.streamConn(ctx, nc)
+			}
+		}()
 	}
 }

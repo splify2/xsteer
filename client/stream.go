@@ -11,6 +11,7 @@ import (
 	"github.com/splify2/xsteer/link"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/route"
+	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
 )
@@ -92,7 +93,23 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 	// туннель (см. tun/pin_windows.go). Там же объяснено, почему это лучше маршрута-обхода: чужой
 	// трафик к адресу хаба — ssh на тот же сервер, например — остаётся в туннеле.
 	d := net.Dialer{Timeout: 10 * time.Second, Control: c.dialControl}
-	nc, err := d.DialContext(ctx, "tcp", addr)
+	var nc net.Conn
+	var err error
+	cfg := c.opt.Conf
+	if cfg.Provider && cfg.Transport != "tcp" && (cfg.Transport == "quic" || time.Now().After(c.retryUDP[id])) {
+		probe, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		nc, err = transport.Dial(probe, addr, c.dialControl, cfg.BrutalBPS)
+		cancel()
+		if cfg.Transport != "quic" {
+			c.retryUDP[id] = time.Now().Add(time.Minute)
+			if err != nil {
+				c.logf("QUIC недоступен, пробую TCP — %v", err)
+			}
+		}
+	}
+	if nc == nil && cfg.Transport != "quic" {
+		nc, err = d.DialContext(ctx, "tcp", addr)
+	}
 	if err != nil {
 		return err
 	}

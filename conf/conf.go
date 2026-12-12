@@ -70,6 +70,8 @@ type Peer struct {
 
 // Conf — всё, что можно печатать. Секретов здесь нет ни одного.
 type Conf struct {
+	Transport  string
+	BrutalBPS  uint64
 	Trust      provider.Trust
 	Provider   bool
 	Addr       uint32 // адрес внутри туннеля, хостовый порядок
@@ -303,6 +305,17 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 
 		if inPeer == sectIface {
 			switch {
+			case ieq(key, "Transport"):
+				if c.Transport != "" || val != "tcp" && val != "auto" && val != "quic" {
+					return nil, nil, fmt.Errorf("Transport требует tcp, quic или auto")
+				}
+				c.Transport = val
+			case ieq(key, "BrutalBPS"):
+				rate, e := strconv.ParseUint(val, 10, 32)
+				if e != nil || rate < 1024 {
+					return nil, nil, fmt.Errorf("BrutalBPS требует не менее 1024 байт/с")
+				}
+				c.BrutalBPS = rate
 			case ieq(key, "ProviderRoot"):
 				k, e := KeyDecode(val)
 				if e != nil || c.Provider || k == [32]byte{} {
@@ -447,7 +460,7 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 	}
 
 	// ---- проверки целого файла ----
-	if !c.Provider && (len(c.Trust.Chain) > 0 || len(c.Trust.Revoked) > 0) || c.Provider && role == RoleHub && len(c.Trust.Chain) == 0 {
+	if !c.Provider && (c.Transport != "" || c.BrutalBPS != 0 || len(c.Trust.Chain) > 0 || len(c.Trust.Revoked) > 0) || c.Provider && role == RoleHub && len(c.Trust.Chain) == 0 {
 		return nil, nil, provider.ErrCert
 	}
 	if !s.HasPriv {

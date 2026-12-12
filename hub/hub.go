@@ -660,7 +660,16 @@ func Run(ctx context.Context, opt Options) error {
 	if opt.StreamOnly && len(h.dev) == 0 && !opt.NoTUN {
 		return errors.New("устройство не поднялось, а потокам оно нужно для выхода наружу")
 	}
-	if opt.StreamPort > 0 {
+	if opt.Conf.Provider && opt.Conf.Transport != "tcp" {
+		h.wg.Add(1)
+		go func() {
+			defer h.wg.Done()
+			if err := h.quicListen(ctx, opt.StreamPort); err != nil && ctx.Err() == nil {
+				h.logf("слушатель QUIC остановился — %v", err)
+			}
+		}()
+	}
+	if opt.StreamPort > 0 && opt.Conf.Transport != "quic" {
 		h.wg.Add(1)
 		go func() {
 			defer h.wg.Done()
