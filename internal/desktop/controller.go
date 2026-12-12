@@ -202,8 +202,13 @@ func readMessage(r io.Reader, v any) error {
 }
 
 func (c *Controller) runClient(ctx context.Context, cfg *conf.Conf, sec *conf.Secrets, dev tun.Device, full, kill bool, control Control) error {
+	var streamState func(int)
+	if d, ok := dev.(interface{ StreamState(int) }); ok {
+		streamState = d.StreamState
+	}
 	return client.Run(ctx, client.Options{
-		Conf: cfg, Sec: sec, Stream: true, Managed: true, GuardDefault: full, KillSwitch: kill,
+		StreamState: streamState,
+		Conf:        cfg, Sec: sec, Stream: true, Managed: true, GuardDefault: full, KillSwitch: kill,
 		Conns: 1, Devs: []tun.Device{dev}, ExternalDeviceOwner: true, AESPreferred: true,
 		DialControl: control, Ready: c.Ready, Logf: c.Logf, Negotiated: c.Negotiated,
 	})

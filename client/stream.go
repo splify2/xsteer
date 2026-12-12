@@ -207,6 +207,10 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 	if id == 0 {
 		c.applyMTU(dev, dev.Name(), mtu, "согласовано в рукопожатии (поток)")
 	}
+	if id == 0 && c.opt.StreamState != nil {
+		c.opt.StreamState(mtu)
+		defer c.opt.StreamState(0)
+	}
 	c.mtuPub.Store(int64(mtu))
 	c.stats.up.Add(1)
 	c.stats.lastHandshake.Store(time.Now().Unix())

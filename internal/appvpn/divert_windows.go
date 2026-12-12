@@ -80,13 +80,6 @@ func (d *driver) release() {
 	d.lib.Release()
 }
 
-// Все выходные параметры живут в пачке до завершения синхронного вызова.
-type batch struct {
-	addrs                   [batchSize]address
-	data                    []byte
-	length, addrBytes, sent uint32
-}
-
 func (d *driver) receive(h uintptr, b *batch) (int, error) {
 	b.addrBytes = uint32(unsafe.Sizeof(b.addrs))
 	var data *byte

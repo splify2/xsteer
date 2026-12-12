@@ -124,6 +124,9 @@ type Options struct {
 	DialControl  func(string, string, syscall.RawConn) error
 	GuardDefault bool
 	Negotiated   func(StreamInfo)
+	// Служба меняет защиту приложений синхронно с сессией номер ноль.
+	// На входе передаётся согласованный MTU, на выходе — ноль.
+	StreamState func(int)
 	// NoBatch — не собирать кадры в одну запись и не разрезать записи между сегментами.
 	//
 	// Нужно ровно для одного: разговора с хабом на C, который ни пачек, ни сборки пока не умеет.

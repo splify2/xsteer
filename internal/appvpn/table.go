@@ -16,13 +16,13 @@ type Event struct {
 	Closed   bool
 }
 type flow struct {
-	pid      uint32
-	endpoint uint64
-	stamp    int64
-	action   Action
-	last     time.Time
-	iface    Interface
-	port     uint16
+	pid          uint32
+	endpoint     uint64
+	stamp, since int64
+	action       Action
+	last         time.Time
+	iface        Interface
+	port         uint16
 }
 
 type Table struct {
@@ -54,6 +54,10 @@ func (t *Table) Observe(e Event, action Action, now time.Time) {
 	k := e.Key
 	f, ok := t.flows[k]
 	if ok && f.stamp > e.Stamp {
+		if !e.Closed && f.pid == e.PID && f.action == action && (f.endpoint == e.Endpoint || e.Endpoint == 0) && e.Stamp < f.since {
+			f.since = e.Stamp
+			t.flows[k] = f
+		}
 		return
 	}
 	if e.Closed {
@@ -68,7 +72,7 @@ func (t *Table) Observe(e Event, action Action, now time.Time) {
 	}
 	if f.pid != e.PID || f.action != action || f.endpoint != e.Endpoint && f.endpoint != 0 {
 		t.forget(k, f)
-		f = flow{}
+		f = flow{since: e.Stamp}
 	}
 	f.pid, f.endpoint, f.stamp, f.action, f.last = e.PID, e.Endpoint, e.Stamp, action, now
 	t.flows[k] = f
@@ -98,7 +102,7 @@ func (t *Table) Lookup(k Key, stamp int64) (Action, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	f, ok := t.flows[k]
-	if !ok || (stamp != 0 && f.stamp > stamp) {
+	if !ok || (stamp != 0 && f.since > stamp) {
 		return Drop, false
 	}
 	return f.action, true
@@ -110,7 +114,7 @@ func (t *Table) Outbound(b []byte, k Key, iface Interface, stamp int64, mtu int,
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	f, ok := t.flows[k]
-	if !ok || stamp != 0 && f.stamp > stamp {
+	if !ok || stamp != 0 && f.since > stamp {
 		return Drop
 	}
 	f.last = now
