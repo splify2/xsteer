@@ -514,12 +514,22 @@ func TestСессиюОсвободилиПокаШёлЗвонок(t *testing.T
 // накопления Hello есть helloMax.
 func TestНакопленноеЗаЗвонокОграничено(t *testing.T) {
 	st := newStand(t)
-	dest, _ := decoySite(t)
+	dest, got := decoySite(t)
 	started, release := heldDialer(st)
 	st.h.opt.Decoy = DecoyMode{Mode: "proxy", Dest: dest, Timeout: 2 * time.Second}
-	defer close(release)
 
 	p := newProbe(t, st, 74)
+	defer func() {
+		// Сначала убираем сессию и даём завершиться набору. Иначе очистка
+		// теста закрывает слушатель, пока горутина ещё может писать в t.Logf.
+		st.w.free(p.k, p.s)
+		close(release)
+		select {
+		case <-got:
+		case <-time.After(3 * time.Second):
+			t.Error("соединение после освобождения сессии не закрылось")
+		}
+	}()
 	p.feed(link.PSH|link.ACK, tlsRecord(200))
 	<-started
 	chunk := make([]byte, 1400)
