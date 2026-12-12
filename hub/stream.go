@@ -478,7 +478,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 			return
 		}
 		if h.opt.Policy != nil {
-			defer h.opt.Policy.Track()()
+			defer h.opt.Policy.Track(found)()
 		}
 		st.Until = ch.Until
 		packets, err = hs.NewTunPackets(nc, tx, rx, ch, func() { h.stats.dropped.Add(1) })

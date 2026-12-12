@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/splify2/xsteer/bootstrap"
 	"github.com/splify2/xsteer/client"
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/tun"
@@ -85,4 +86,67 @@ func checkPackets(t *testing.T, n *Node, profile []byte, file string) {
 	if e = <-result; e != nil {
 		t.Fatal("ответ xtun не доставлен", e)
 	}
+}
+
+func TestMeshTwoClients(t *testing.T) {
+	a, err := Open(config(t), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(t, a)
+	g := grant()
+	g.Role = "join"
+	join, err := a.issue(g, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Open(config(t), join, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(t, b)
+	wait(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.stats[b.id].Seen != 0 })
+	pair := func(n *Node, transport string) *testDevice {
+		g := grant()
+		g.Nodes = []string{n.id}
+		link, err := a.issue(g, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := bootstrap.Import(t.Context(), link, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, k, err := conf.Parse(raw, conf.RoleSpoke)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Transport = transport
+		d := &testDevice{make(chan []byte, 1), make(chan []byte, 1)}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- client.Run(ctx, client.Options{Managed: true, NoNetWatch: true, Conns: 1, Devs: []tun.Device{d}, Conf: c, Sec: k, Logf: func(string, ...any) {}})
+		}()
+		t.Cleanup(func() { cancel(); <-done; k.Wipe() })
+		wait(t, func() bool { n.mu.Lock(); defer n.mu.Unlock(); return n.active > 0 })
+		return d
+	}
+	first := pair(a, "tcp")
+	second := pair(b, "quic")
+	wait(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.routes.remote[1] != nil })
+	send := func(src, dst *testDevice, from, to byte) {
+		pkt := []byte{0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0x66, 0x33, 10, 77, 0, from, 10, 77, 0, to, 4, 0, 4, 1, 0, 8, 0, 0}
+		src.input <- pkt
+		select {
+		case p := <-dst.output:
+			if len(p) != len(pkt) || p[8] != 63 || p[15] != from || p[19] != to {
+				t.Fatal(p)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("нет доставки", from, to)
+		}
+	}
+	send(first, second, 2, 3)
+	send(second, first, 3, 2)
 }

@@ -192,7 +192,7 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 	// Синхронизация панели использует тот же проверенный канал хабов.
 	// У неё свой диапазон операций и свой период опроса.
 	if mesh && h.opt.Policy != nil && f.Op >= 32 {
-		h.opt.Policy.Mesh(s, key, f.Op, p)
+		h.opt.Policy.Mesh(ctx, nc, s, key, f.Op, p)
 		return
 	}
 	if !h.paths.admit(key) {

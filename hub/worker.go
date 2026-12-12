@@ -660,6 +660,9 @@ func (w *worker) route(from *session, pt []byte) {
 		}
 	}
 	if policy != nil && to >= 0 {
+		if to != from.peer && route.TTLDec(pt) {
+			policy.Relay(to, pt)
+		}
 		return
 	}
 	// Свой адрес или выход наружу — отдаём ядру, в СВОЮ очередь устройства.
@@ -1082,3 +1085,16 @@ func ip4str(v uint32) string {
 }
 
 func ip4b(a [4]byte) string { return fmt.Sprintf("%d.%d.%d.%d", a[0], a[1], a[2], a[3]) }
+
+// deliver принимает только проверенные пакеты межнодового xlink. Повторный
+// выход в TUN и рекурсивная пересылка отсюда невозможны.
+func (h *Hub) deliver(to int, p []byte) {
+	d := h.pick(to, p)
+	if d == nil || len(p) > wire.MTUDefault || !h.opt.Policy.Allow(to, p, true, false) {
+		return
+	}
+	row := make([]byte, wire.HdrRoom+wire.MaxRecord+wire.Tag)
+	route.MSSClamp(p, int(d.mtu.Load()))
+	copy(row[wire.HdrRoom:], p)
+	(&worker{h: h}).sendTo(d, row, len(p))
+}

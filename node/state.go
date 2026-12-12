@@ -124,6 +124,7 @@ type local struct {
 	Network                         Network
 }
 type Node struct {
+	routes   routing
 	traffic  map[string]usage
 	leaves   atomic.Pointer[serverLeaves]
 	packed   *snapshot
@@ -384,7 +385,7 @@ func Open(c Config, join, pin string) (*Node, error) {
 	if e = os.MkdirAll(filepath.Join(c.Dir, "objects"), 0700); e != nil {
 		return nil, e
 	}
-	n := &Node{traffic: map[string]usage{}, cfg: c, stats: map[string]Metrics{}, lastSync: time.Now()}
+	n := &Node{routes: newRouting(), traffic: map[string]usage{}, cfg: c, stats: map[string]Metrics{}, lastSync: time.Now()}
 	b, e := os.ReadFile(n.path("state.json"))
 	if errors.Is(e, os.ErrNotExist) {
 		secret := random()

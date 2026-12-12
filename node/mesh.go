@@ -218,8 +218,12 @@ func (n *Node) Directory() (provider.Trust, []byte) {
 	return n.trust(&n.data.Network), n.data.Network.Signed
 }
 
-func (n *Node) Mesh(x *noise.Session, key Key, op byte, p []byte) {
+func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key, op byte, p []byte) {
 	if x.Channel.Mode != noise.MeshMode || x.Channel.Peer.Role != provider.Hub {
+		return
+	}
+	if op == routeOpen && len(p) == 0 {
+		n.routeSession(ctx, nc, x, key, true)
 		return
 	}
 	if op == forward {
@@ -423,6 +427,7 @@ func (n *Node) Run(ctx context.Context) error {
 		go n.tls.renew(ctx)
 	}
 	go n.renewTLS(ctx)
+	go n.connectRouter(ctx)
 	opt := n.hubOptions()
 	opt.ListenerFailed = func(e error) {
 		select {
@@ -572,14 +577,22 @@ func (n *Node) delegate(s *Network, m Member) error {
 	return s.validate()
 }
 
-func (n *Node) Track() func() {
-	n.load(1)
-	return func() { n.load(-1) }
+func (n *Node) Track(slot int) func() {
+	n.load(slot, 1)
+	return func() { n.load(slot, -1) }
 }
-func (n *Node) load(delta int) {
+func (n *Node) load(slot, delta int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.active += delta
+	n.routes.local[slot] += delta
+	if n.routes.local[slot] == 0 {
+		delete(n.routes.local, slot)
+	}
+	select {
+	case n.routes.update <- struct{}{}:
+	default:
+	}
 	m := n.stats[n.id]
 	m.Load = min(100, 100*n.active/hub.DeviceSlots)
 	n.stats[n.id] = m

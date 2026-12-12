@@ -189,10 +189,12 @@ const (
 type Policy interface {
 	Lookup([32]byte) (int, provider.Trust, uint16)
 	Link(*noise.Session, [32]byte)
-	Mesh(*noise.Session, [32]byte, byte, []byte)
+	Mesh(context.Context, net.Conn, *noise.Session, [32]byte, byte, []byte)
 	Directory() (provider.Trust, []byte)
 	Observe([32]byte, xlink.Report)
-	Track() func()
+	Track(int) func()
+	Relay(int, []byte)
+	Receiver(func(int, []byte))
 	Allow(slot int, p []byte, download, internet bool) bool
 }
 
@@ -601,6 +603,10 @@ func Run(ctx context.Context, opt Options) error {
 		h.extra = make([]sessionRow, n-conf.PeersMax)
 	}
 
+	if opt.Policy != nil {
+		opt.Policy.Receiver(h.deliver)
+		defer opt.Policy.Receiver(nil)
+	}
 	n := workerCount(opt)
 	if opt.StreamOnly {
 		if opt.StreamPort == 0 {
