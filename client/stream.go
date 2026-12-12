@@ -282,6 +282,10 @@ func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *pre
 		defer c.opt.StreamState(0)
 	}
 	c.mtuPub.Store(int64(mtu))
+	if q, ok := dev.(*packetQueue); ok {
+		q.ready.Store(true)
+		defer q.ready.Store(false)
+	}
 	c.stats.up.Add(1)
 	c.stats.lastHandshake.Store(time.Now().Unix())
 	defer c.stats.up.Add(-1)
@@ -433,7 +437,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 		if c.opt.NoBatch || live.packets != nil {
 			maxFrames = 1
 		}
-		for len(frames) < maxFrames {
+		for reads := 0; len(frames) < maxFrames && reads < wire.BatchFramesMax; reads++ {
 			if len(frames) > 0 && total+2+mtu > wire.MaxPlain-wire.ChannelHeader {
 				break
 			}
@@ -451,6 +455,9 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 			// Тот же отброс, что в outbound: IPv6 и мусор к хабу не едут и за активную отправку
 			// не сходят (см. tunnelable).
 			if !c.tunnelable(f) {
+				continue
+			}
+			if id == 0 && c.distribute(f) {
 				continue
 			}
 			route.MSSClamp(f, mtu)
@@ -502,7 +509,10 @@ func (c *Client) streamSend(st *wire.Stream, tx *noise.Keys, row []byte, n int) 
 func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *noise.Keys,
 	dev tun.Device, live *streamLive) error {
 	s := &sess{} // нужен onFrame: в потоке из него используется только запись в устройство
-	var mu sync.Mutex
+	mu := &sync.Mutex{}
+	if c.opt.Conf.Provider {
+		mu = &c.receiveMu
+	}
 	if live.packets != nil {
 		live.packets.Start(ctx, func(pt []byte) {
 			mu.Lock()

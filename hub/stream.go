@@ -341,6 +341,12 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 			return
 		}
 	}
+	if hs.Provider && found >= 0 {
+		if hs.Peer.ConnID() >= wire.ConnsMax || !h.reserve(found) {
+			return
+		}
+		defer h.connections[found].Add(-1)
+	}
 	services := hs.Provider && h.opt.Conf.ServiceDir != ""
 	if found < 0 && !services {
 		h.logf("поток с %s: пир %s не описан в конфигурации — отказ", peerAddr,

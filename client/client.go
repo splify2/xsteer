@@ -146,6 +146,9 @@ type Options struct {
 
 // Client — поднятый туннель.
 type Client struct {
+	parallel             atomic.Bool
+	queues               [wire.ConnsMax]atomic.Pointer[packetQueue]
+	receiveMu            sync.Mutex
 	updating             atomic.Bool
 	updatedPort          atomic.Uint32
 	trust                *conf.TrustStore
@@ -432,6 +435,9 @@ func Run(ctx context.Context, opt Options) error {
 		dev = "xs0"
 	}
 	conns := opt.Conns
+	if opt.Conf.Provider {
+		conns = 1
+	}
 	if conns <= 0 {
 		conns = defaultConns()
 	}
@@ -652,6 +658,9 @@ func Run(ctx context.Context, opt Options) error {
 	}
 	if c.opt.Conf.Provider && len(c.opt.Conf.SignedNodes) >= 4 && string(c.opt.Conf.SignedNodes[:4]) == "XSN4" {
 		c.wg.Go(func() { c.updates(ctx) })
+	}
+	if opt.Conf.Provider {
+		c.wg.Go(func() { c.scale(ctx, devs[0], name) })
 	}
 	if opt.Ready != nil {
 		opt.Ready(c)
