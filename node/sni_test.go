@@ -12,6 +12,8 @@ import (
 
 	"github.com/splify2/xsteer/bootstrap"
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/internal/desktop"
+	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/transport"
@@ -87,6 +89,29 @@ func TestPanelSNI(t *testing.T) {
 		}
 		if name == "test.example" {
 			checkHello(t, c)
+			portable, err := invite.Seal(invite.Device, raw, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			win, err := desktop.Import(t.Context(), portable, "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = win.SetSNI("absent.example"); err == nil {
+				t.Fatal("непроверенный выбор SNI")
+			}
+			win, err = win.SetSNI("192.0.2.10")
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, secret, err := win.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			secret.Wipe()
+			if p.TLSName != "192.0.2.10" || p.SNI != p.TLSName || p.Peers[0].Name != c.Peers[0].Name {
+				t.Fatal("свойства профиля Windows")
+			}
 		}
 	}
 	if err = set("next.example"); err != nil {
