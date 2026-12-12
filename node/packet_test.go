@@ -150,3 +150,69 @@ func TestMeshTwoClients(t *testing.T) {
 	send(first, second, 2, 3)
 	send(second, first, 3, 2)
 }
+
+// Этот стенд использует реальные часы и отдельную сессию IK на каждый
+// поток xtun. Для проверки границ без ожидания есть TestScalePlateau.
+func TestParallelSessions(t *testing.T) {
+	if os.Getenv("XSTEER_TEST_PLATEAU") != "1" {
+		t.Skip("длинная проверка, XSTEER_TEST_PLATEAU=1")
+	}
+	n, err := Open(config(t), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(t, n)
+	g := grant()
+	g.Rights = 1
+	link, err := n.issue(g, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := bootstrap.Import(t.Context(), link, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, k, err := conf.Parse(raw, conf.RoleSpoke)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Wipe()
+	c.Transport = "tcp"
+	d := &testDevice{make(chan []byte, 16), make(chan []byte, 1)}
+	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
+	done := make(chan error, 1)
+	go func() {
+		done <- client.Run(ctx, client.Options{Managed: true, NoNetWatch: true, Devs: []tun.Device{d}, Conf: c, Sec: k, Logf: t.Logf})
+	}()
+	defer func() { cancel(); <-done }()
+	count := func() int { n.mu.Lock(); defer n.mu.Unlock(); return n.stats[n.id].Connections }
+	wait(t, func() bool { return count() == 1 })
+	started := time.Now()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for i := 0; count() != 4; i++ {
+		select {
+		case <-ctx.Done():
+			t.Fatal("нет расширения", count())
+		case <-tick.C:
+			p := make([]byte, 1000)
+			copy(p, []byte{0x45, 0, 3, 232, 0, 0, 0, 0, 64, 17, 0x62, 0x67, 10, 77, 0, 2, 10, 77, 0, 3, 4, byte(i), 4, 1, 3, 212})
+			select {
+			case d.input <- p:
+			default:
+			}
+		}
+		if time.Since(started) < 30*time.Second && count() > 1 {
+			t.Fatal("слишком рано")
+		}
+	}
+	t.Log("четыре сеанса через", time.Since(started))
+	stopped := time.Now()
+	for count() != 1 {
+		if time.Since(stopped) > 15*time.Second {
+			t.Fatal("лишние сеансы", count())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Log("один сеанс через", time.Since(stopped))
+}
