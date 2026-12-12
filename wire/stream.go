@@ -109,6 +109,9 @@ func NewStream(rw io.ReadWriter) *Stream {
 func (s *Stream) WriteRaw(b []byte) error {
 	n, err := s.rw.Write(b)
 	s.txOff += uint64(n)
+	if n != len(b) && err == nil {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
@@ -169,7 +172,5 @@ func (s *Stream) WriteRecord(row []byte, plen int, seal func(rel uint64) error) 
 		}
 	}
 	rec := row[HdrRoom-RecHdr : HdrRoom-RecHdr+plen]
-	n, err := s.rw.Write(rec)
-	s.txOff += uint64(n)
-	return err
+	return s.WriteRaw(rec)
 }
