@@ -476,7 +476,11 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 				service.ServeZoneAt(sess, upstream, func() xlink.Directory { d, _ := h.directory(h.pathTrust()); return d })
 				return
 			}
-			if err = service.Serve(sess, h.opt.Conf.ServiceDir, key, trust.Revoked); err != nil {
+			var remote *service.Proxy
+			if found >= 0 && ch.Mode == 0 && ch.Mask == provider.Down {
+				remote = &h.proxy
+			}
+			if err = remote.Serve(ctx, sess, h.opt.Conf.ServiceDir, key, trust.Revoked); err != nil {
 				h.logf("отказ службы %d — %v", sess.Service, err)
 			}
 			return

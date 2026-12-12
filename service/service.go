@@ -2,6 +2,7 @@
 package service
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -95,6 +96,9 @@ func request(dir string, key [32]byte) error {
 	return atomicFile(dir, path, []byte(base64.StdEncoding.EncodeToString(key[:])+"\n"))
 }
 func Serve(s *noise.Session, dir string, key [32]byte, revoked [][32]byte) error {
+	return (*Proxy)(nil).Serve(context.Background(), s, dir, key, revoked)
+}
+func (proxy *Proxy) Serve(ctx context.Context, s *noise.Session, dir string, key [32]byte, revoked [][32]byte) error {
 	if dir == "" {
 		return noise.ErrChannel
 	}
@@ -152,7 +156,15 @@ func Serve(s *noise.Session, dir string, key [32]byte, revoked [][32]byte) error
 			}
 		}
 	case provider.Down:
+		if proxy != nil && f.Op == ProxyOp && f.ID == 0 && s.Channel.Mode == 0 {
+			return proxy.serve(ctx, s, key, string(p), dir)
+		}
 		if f.Op == ManifestOp && f.ID == 0 && len(p) == 32 {
+			if proxy != nil && s.Channel.Mode == 0 {
+				if file, m, ok := proxy.lookup(key, [32]byte(p)); ok {
+					return servePieces(s, file, m)
+				}
+			}
 			file, m, e := published(dir, [32]byte(p))
 			if e != nil {
 				return e

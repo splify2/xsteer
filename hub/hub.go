@@ -46,6 +46,7 @@ import (
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/route"
+	"github.com/splify2/xsteer/service"
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
@@ -258,6 +259,7 @@ func (h *Hub) slots(i int) *sessionRow {
 }
 
 type Hub struct {
+	proxy   service.Proxy
 	extra   []sessionRow
 	trust   *conf.TrustStore
 	carrier transport.Server
