@@ -57,16 +57,16 @@ func TestTargets(t *testing.T) {
 }
 
 func TestDeviceSize(t *testing.T) {
-	for _, size := range []int{1, large - 3, large - 2} {
+	for _, size := range []int{1, large - 3, large - 2, extended - 3, extended - 2} {
 		body := bytes.Repeat([]byte{0xfe}, size)
 		s, e := Seal(Device, body, "")
-		if size > large-3 {
+		if size > extended-3 {
 			if e == nil {
 				t.Fatal("слишком большой профиль принят")
 			}
 			continue
 		}
-		if e != nil || len(s) != MaxLength {
+		if e != nil || len(s) != map[bool]int{true: MaxLength, false: 2824}[size > large-3] {
 			t.Fatal("длина ссылки", e)
 		}
 		kind, b, e := Open(s, "")

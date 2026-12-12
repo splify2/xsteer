@@ -104,7 +104,7 @@ func RunTunnel(ctx context.Context, p Profile, c *Controller) error {
 	if e != nil {
 		return e
 	}
-	ep, e := netip.ParseAddrPort(p.Nodes[p.Selected].Endpoint)
+	ep, e := netip.ParseAddrPort(fmt.Sprintf("%s:%d", cfg.Peers[0].Endpoint, cfg.Peers[0].EndpointPort))
 	if e != nil {
 		return e
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/lxn/walk"
 	d "github.com/lxn/walk/declarative"
 	"github.com/splify2/xsteer/internal/desktop"
+	"github.com/splify2/xsteer/invite"
 )
 
 //go:generate go run github.com/akavel/rsrc@v0.10.2 -arch amd64 -manifest xsteer-gui.exe.manifest -ico xsteer.ico -o rsrc_windows_amd64.syso
@@ -124,7 +125,7 @@ func (a *app) window(icon *walk.Icon) error {
 				page("Доступ",
 					head("Добавить сеть"),
 					row(label("Имя"), d.LineEdit{AssignTo: &a.label, MaxLength: 48, CueBanner: "Можно оставить пустым"}),
-					row(label("Ссылка"), d.LineEdit{AssignTo: &a.link, MaxLength: 16384, PasswordMode: true, CueBanner: "xs2://2/… или старая ссылка"}, button("Добавить", a.importLink), button("Файл или QR", a.importFile)),
+					row(label("Ссылка"), d.LineEdit{AssignTo: &a.link, MaxLength: invite.MaxLength, PasswordMode: true, CueBanner: "xs2://2/… или старая ссылка"}, button("Добавить", a.importLink), button("Файл или QR", a.importFile)),
 					row(label("PIN ссылки"), d.LineEdit{AssignTo: &a.invitePIN, MaxLength: 128, PasswordMode: true, CueBanner: "Если передан отдельно"}),
 					row(label("Корень CA"), d.LineEdit{AssignTo: &a.root, MaxLength: 90, CueBanner: "Публичный ключ в base64 для сверки или импорта"}, button("Из файла", a.importRoot)),
 					head("Устройство выбранного профиля"),

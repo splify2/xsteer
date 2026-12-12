@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -60,7 +61,7 @@ func (p Profile) connect(ctx context.Context, ch noise.Channel, ctl Control) (*c
 	if ch.Mode == 2 {
 		rand.Read(s.Priv[:])
 	}
-	ep := p.Nodes[p.Selected].Endpoint
+	ep := net.JoinHostPort(c.Peers[0].Endpoint, strconv.Itoa(c.Peers[0].EndpointPort))
 	var nc net.Conn
 	mode := "quic"
 	if c.Transport != "tcp" || ch.Mask == provider.Lossless {

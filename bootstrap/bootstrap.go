@@ -5,13 +5,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
+	"github.com/splify2/xsteer/xlink"
 	"io"
 	"net"
 	"net/http"
@@ -32,27 +32,25 @@ var ErrAccess = errors.New("нет доступа к ноде, проверьт�
 var be = binary.BigEndian
 
 type Entry struct {
+	Name    string
 	Key     [32]byte
 	Address netip.AddrPort
 	Modes   byte
 }
 
 func Verify(root [32]byte, b []byte, now uint64) ([]Entry, error) {
-	if len(b) < 132 || len(b) > 468 || (len(b)-84)%48 != 0 || string(b[:4]) != "XSN2" || now < be.Uint64(b[4:]) || now >= be.Uint64(b[12:]) || !ed25519.Verify(root[:], b[:len(b)-64], b[len(b)-64:]) {
+	d, e := xlink.Verify(b, provider.Trust{Root: root}, now)
+	if e != nil {
 		return nil, ErrAccess
 	}
 	var out []Entry
-	for p := b[20 : len(b)-64]; len(p) > 0; p = p[48:] {
-		addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte(p[32:])), be.Uint16(p[36:]))
-		if addr.Port() == 0 || addr.Addr().IsUnspecified() || addr.Addr().IsMulticast() || p[38] == 0 || p[38] > 3 || p[39] > 100 || [32]byte(p) == [32]byte{} {
+	keys := map[[32]byte]bool{}
+	for _, v := range d.Nodes {
+		if keys[v.Key] {
 			return nil, ErrAccess
 		}
-		for _, v := range out {
-			if v.Address == addr || v.Key == [32]byte(p) {
-				return nil, ErrAccess
-			}
-		}
-		out = append(out, Entry{[32]byte(p), addr, p[38]})
+		keys[v.Key] = true
+		out = append(out, Entry{v.Name, v.Key, v.Addr, v.Modes})
 	}
 	return out, nil
 }
@@ -84,8 +82,8 @@ func Post(ctx context.Context, t invite.Target, path string, body []byte, roots 
 	if resp.StatusCode != 200 {
 		return nil, ErrAccess
 	}
-	b, e := io.ReadAll(io.LimitReader(resp.Body, 65537))
-	if e != nil || len(b) > 65536 {
+	b, e := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
+	if e != nil || len(b) > 2<<20 {
 		return nil, ErrAccess
 	}
 	return b, nil
@@ -123,7 +121,7 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 	}
 	pub := [32]byte(key.PublicKey().Bytes())
 	r, e := Post(ctx, target, "/v2/bootstrap", pub[:], roots)
-	if e != nil || len(r) < 38 || string(r[:4]) != "XSB2" || [32]byte(r[4:]) != target.Root || len(r) < 38+int(r[37]) {
+	if e != nil || len(r) < 38 || (string(r[:4]) != "XSB2" && string(r[:4]) != "XSB3") || [32]byte(r[4:]) != target.Root || len(r) < 38+int(r[37]) {
 		return nil, ErrAccess
 	}
 	label := string(r[38 : 38+int(r[37])])
@@ -131,6 +129,13 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 		return nil, ErrAccess
 	}
 	list := r[38+int(r[37]):]
+	index := r[36] & 0x3f
+	if r[3] == '3' {
+		if len(list) == 0 || r[36]&63 != 0 {
+			return nil, ErrAccess
+		}
+		index, list = list[0], list[1:]
+	}
 	var ca []byte
 	if r[36]&0x40 != 0 {
 		if len(list) < 2 {
@@ -143,7 +148,7 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 		ca, list = list[2:2+size], list[2+size:]
 	}
 	nodes, e := Verify(target.Root, list, uint64(time.Now().Unix()))
-	index := r[36] & 0x3f
+
 	if e != nil || int(index) >= len(nodes) {
 		return nil, ErrAccess
 	}
@@ -156,6 +161,24 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 	sec := &conf.Secrets{HasPriv: true, Priv: [32]byte(key.Bytes())}
 	defer sec.Wipe()
 	cfg.TokenLabel, cfg.SignedNodes = label, list
+	if target.Name != "" && hub.Name == "" {
+		return nil, ErrAccess
+	}
+	if hub.Name != "" {
+		cfg.Trust.Names = make(map[[32]byte]string)
+		found := target.Name == ""
+		for _, v := range nodes {
+			cfg.Trust.Names[v.Key] = v.Name
+			if v.Name == target.Name && v.Address.Addr() == target.Address.Addr() {
+				found = true
+			}
+		}
+		if !found {
+			return nil, ErrAccess
+		}
+		cfg.Peers[0].Name = hub.Name
+		cfg.Peers[0].Allowed = []conf.Allowed{{Net: 0x0a4c0000, Mask: 0xfffe0000, Plen: 15}}
+	}
 	if err := cfg.ValidateTLS(conf.RoleSpoke); err != nil {
 		return nil, ErrAccess
 	}
