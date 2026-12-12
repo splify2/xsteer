@@ -267,10 +267,7 @@ func (s *Network) record(actor, action, source string) {
 		g, _ := cipher.NewGCMWithRandomNonce(a)
 		e.Source = g.Seal(nil, nil, []byte(source), []byte(actor))
 	}
-	s.Audit = append(s.Audit, e)
-	if len(s.Audit) > 2048 {
-		s.Audit = s.Audit[len(s.Audit)-2048:]
-	}
+	s.push(e)
 }
 func (s *Network) source(e Event) string {
 	a, _ := aes.NewCipher(s.AuditKey[:])
@@ -293,17 +290,17 @@ func (n *Node) commit(actor, action, source string, f func(*Network) error) erro
 	if n.data.Network.Manager != n.id {
 		return denied
 	}
-	b, _ := json.Marshal(n.data.Network)
-	var s Network
-	if e := json.Unmarshal(b, &s); e != nil {
-		return e
-	}
+	s := n.data.Network.clone()
 	previous := n.data.Issuer
 	if e := f(&s); e != nil {
 		n.data.Issuer = previous
 		return e
 	}
 	s.Revision++
+	if err := n.archive(n.data.Network); err != nil {
+		n.data.Issuer = previous
+		return err
+	}
 	s.record(actor, action, source)
 	e := n.save(s)
 	if e != nil {

@@ -141,7 +141,7 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.CSRF = secret()
 			cookie(w, "login", s.CSRF, 600)
 		}
-		p.render(w, logged, s.CSRF, "", "")
+		p.render(w, logged, s.CSRF, "", "", r)
 		return
 	}
 	if origin := r.Header.Get("Origin"); origin != "" && origin != "https://"+r.Host {
@@ -259,7 +259,7 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 		default:
 			return "", denied
 		}
-		return n.issue(Grant{Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
+		return n.issue(Grant{NodeLabel: f("node_label"), Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
 	}
 	actions := map[string]string{"revoke": "Отзыв токена", "ban": "Отзыв устройства", "approve": "Одобрение заявки", "transfer": "Передача управления", "rotate": "Ротация издателя", "main": "Назначение главной ноды", "publish": "Публикация xdown", "remove": "Удаление публикации"}
 	if actions[op] == "" || len(key) > 64 || strings.Trim(key, "0123456789abcdef") != "" {
@@ -273,14 +273,12 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 				return nil
 			}
 		case "approve", "ban":
-			for i, d := range s.Devices {
-				if d.ID == key {
-					if op == "approve" {
-						return n.approve(s, &s.Devices[i])
-					}
-					s.Devices[i].Revoked = true
-					return nil
+			if i, ok := s.indices().deviceIDs[key]; ok {
+				if op == "approve" {
+					return n.approve(s, &s.Devices[i])
 				}
+				s.Devices[i].Revoked = true
+				return nil
 			}
 		case "main":
 			if f("confirm") != "yes" || key != n.id {
@@ -331,7 +329,36 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 	})
 }
 
+type paging struct {
+	Section                        string
+	Current, Previous, Next, Total int
+}
+
+func pager(name string, count int, r []*http.Request) paging {
+	p := paging{Section: name, Total: max(1, (count+49)/50), Current: 1}
+	if len(r) > 0 {
+		p.Current = min(p.Total, max(1, number(r[0].URL.Query().Get(name))))
+	}
+	if p.Current > 1 {
+		p.Previous = p.Current - 1
+	}
+	if p.Current < p.Total {
+		p.Next = p.Current + 1
+	}
+	return p
+}
+func rows[T any](items []T, p paging) []T {
+	end := len(items) - 50*(p.Current-1)
+	out := slices.Clone(items[max(0, end-50):end])
+	slices.Reverse(out)
+	return out
+}
+
 type view struct {
+	TokenPages, DevicePages, AuditPages paging
+	TokenPage                           []Token
+	DevicePage                          []Device
+	ControllerName                      string
 	Network
 	CSRF, Message, Link, ID, TLS, Controller string
 	QR                                       template.URL
@@ -374,17 +401,27 @@ var page = template.Must(template.New("panel").Funcs(template.FuncMap{
 		if len(b) < 128 {
 			return 0
 		}
+		if b[4] == 4 {
+			return int64(be.Uint64(b[16:]))
+		}
 		return int64(be.Uint64(b[len(b)-112:]))
 	},
 }).Parse(html))
 
-func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link string) {
+func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link string, r ...*http.Request) {
 	n := p.n
 	v := view{Logged: logged, CSRF: csrf, Message: msg, Link: link, OTP: n.cfg.TOTP != ""}
 	if logged {
 		n.mu.Lock()
 		v.Network = n.data.Network
 		v.ID = n.id
+		v.ControllerName = v.nodeName(v.Manager)
+		v.TokenPages = pager("tokens", len(v.Tokens), r)
+		v.DevicePages = pager("devices", len(v.Devices), r)
+		v.AuditPages = pager("audit", len(v.Audit), r)
+		v.TokenPage = rows(v.Tokens, v.TokenPages)
+		v.DevicePage = rows(v.Devices, v.DevicePages)
+		v.Audit = v.recent(50*(v.AuditPages.Current-1), 50)
 		v.Active = v.Manager == n.id
 		v.Offline = !v.Active && time.Since(n.lastSync) > time.Minute
 		v.Controller = v.member(v.Manager).Panel.String()
@@ -402,8 +439,7 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 		if pin := n.tls.pin(); pin != (Key{}) {
 			v.TLS += fmt.Sprintf(" · SHA-256 %x", pin[:])
 		}
-		v.Audit = slices.Clone(v.Audit)
-		slices.Reverse(v.Audit)
+
 		entries, _ := os.ReadDir(n.path("objects"))
 		for _, f := range entries {
 			if strings.HasSuffix(f.Name(), ".pub") {
@@ -420,7 +456,14 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 		return
 	}
 }
-func (v view) Source(e Event) string { return v.source(e) }
+func (v view) nodeName(id string) string {
+	if m := v.member(id); m != nil && m.Name != "" {
+		return m.Name
+	}
+	return id
+}
+func (v view) NodeName(id string) string { return v.nodeName(id) }
+func (v view) Source(e Event) string     { return v.source(e) }
 func (v view) Blocked(d Device) bool {
 	t := v.token(d.Token)
 	return d.Revoked || t == nil || t.Revoked || t.Until <= now()

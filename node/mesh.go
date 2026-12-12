@@ -361,7 +361,7 @@ func (n *Node) syncOnce(ctx context.Context) error {
 func (n *Node) promote(target, source string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	s := n.data.Network
+	s := n.data.Network.clone()
 	if target == s.Manager || s.member(target) == nil || s.Manager == n.id || time.Since(n.lastSync) < time.Minute || s.Revision == 0 {
 		return denied
 	}
