@@ -1,0 +1,191 @@
+//go:build !windows
+
+package hub
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"testing"
+	"time"
+
+	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/noise"
+	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/transport"
+	"github.com/splify2/xsteer/wire"
+)
+
+type identity struct {
+	priv, pub [32]byte
+	trust     provider.Trust
+}
+
+func identities(t *testing.T, expired byte) (identity, identity) {
+	t.Helper()
+	now := uint64(time.Now().Unix())
+	root, rk, _ := ed25519.GenerateKey(rand.Reader)
+	next, nk, _ := ed25519.GenerateKey(rand.Reader)
+	mid, mk, _ := ed25519.GenerateKey(rand.Reader)
+	sign := func(role byte, key [32]byte, k ed25519.PrivateKey) []byte {
+		end := now + 3600
+		if expired == role {
+			end = now - 1
+		}
+		b, e := (provider.Cert{Role: role, Key: key, Rights: 31, Start: now - 10, End: end}).Sign(k)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return b
+	}
+	makeID := func(role byte) identity {
+		key, e := ecdh.X25519().GenerateKey(rand.Reader)
+		if e != nil {
+			t.Fatal(e)
+		}
+		pub := [32]byte(key.PublicKey().Bytes())
+		chain := append(sign(provider.Cross, [32]byte(next), rk), sign(provider.Intermediate, [32]byte(mid), nk)...)
+		chain = append(chain, sign(role, pub, mk)...)
+		return identity{[32]byte(key.Bytes()), pub, provider.Trust{Root: [32]byte(root), Chain: chain}}
+	}
+	return makeID(provider.Hub), makeID(provider.Device)
+}
+func TestInterop(t *testing.T) {
+	bin := os.Getenv("XSTEER_C")
+	if bin == "" {
+		t.Skip("запускается tests/xsinterop.sh из steer")
+	}
+	for _, proto := range []string{"tcp", "quic"} {
+		for _, side := range []string{"hub", "client"} {
+			for _, fault := range []string{"ok", "foreign", "revoke", "intermediate", "expired"} {
+				if proto == "quic" && fault != "ok" {
+					continue
+				}
+				t.Run(proto+"/"+side+"/"+fault, func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+					defer cancel()
+					var expired byte
+					if fault == "expired" {
+						expired = provider.Hub
+						if side == "client" {
+							expired = provider.Device
+						}
+					}
+					h, d := identities(t, expired)
+					local, remote := h, d
+					if side == "client" {
+						local, remote = d, h
+					}
+					cfg := fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = 10.77.0.2/24\nProviderRoot = %s\nCertificate = %x\n", conf.KeyEncode(local.priv), conf.KeyEncode(local.trust.Root), local.trust.Chain)
+					switch fault {
+					case "foreign":
+						otherH, otherD := identities(t, 0)
+						remote = otherD
+						if side == "client" {
+							remote = otherH
+						}
+					case "revoke":
+						cfg += "Revoked = " + conf.KeyEncode(remote.pub) + "\n"
+					case "intermediate":
+						cfg += "Revoked = " + conf.KeyEncode([32]byte(remote.trust.Chain[160:])) + "\n"
+					}
+					if side == "hub" {
+						cfg += "ListenPort = 12345\n"
+					}
+					cfg += "[Peer]\nPublicKey = " + conf.KeyEncode(remote.pub) + "\nAllowedIPs = 10.77.0.1/32\n"
+					if side == "client" {
+						cfg += "Endpoint = 127.0.0.1:12345\n"
+					}
+					path := t.TempDir() + "/test.conf"
+					if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+						t.Fatal(err)
+					}
+					var accept func() (net.Conn, error)
+					port := 0
+					if side == "client" {
+						if proto == "tcp" {
+							l, e := net.Listen("tcp4", "127.0.0.1:0")
+							if e != nil {
+								t.Fatal(e)
+							}
+							defer l.Close()
+							port = l.Addr().(*net.TCPAddr).Port
+							accept = l.Accept
+						} else {
+							l, e := transport.Listen("127.0.0.1:0", 0)
+							if e != nil {
+								t.Fatal(e)
+							}
+							defer l.Close()
+							port = l.Addr().(*net.UDPAddr).Port
+							accept = func() (net.Conn, error) {
+								fn, e := l.Accept(ctx)
+								if e != nil {
+									return nil, e
+								}
+								return fn(ctx)
+							}
+						}
+					}
+					cmd := exec.CommandContext(ctx, bin, side, proto, fmt.Sprint(port), path)
+					out, _ := cmd.StdoutPipe()
+					cmd.Stderr = os.Stderr
+					if e := cmd.Start(); e != nil {
+						t.Fatal(e)
+					}
+					var runErr error
+					if side == "hub" {
+						if _, e := fmt.Fscan(bufio.NewReader(out), &port); e != nil {
+							t.Fatal(e)
+						}
+						addr := fmt.Sprintf("127.0.0.1:%d", port)
+						var nc net.Conn
+						var e error
+						if proto == "tcp" {
+							nc, e = net.Dial("tcp", addr)
+						} else {
+							nc, e = transport.Dial(ctx, addr, nil, 0)
+						}
+						if e != nil {
+							t.Fatal(e)
+						}
+						s, e := noise.Connect(nc, remote.priv, local.pub, "localhost", remote.trust, noise.Channel{Mask: 1})
+						if e == nil {
+							defer s.Close()
+							nc.SetDeadline(time.Now().Add(4 * time.Second))
+							b := make([]byte, 128)
+							wire.ProbeBuild(b, len(b))
+							if e = s.Write(1, 0, b); e == nil {
+								f, p, er := s.Read()
+								e = er
+								if e == nil && (f.Op != 1 || f.ID != 0 || wire.PackSize(p) != 128) {
+									t.Fatal("неверное эхо")
+								}
+							}
+						}
+						runErr = e
+						nc.Close()
+					} else {
+						nc, e := accept()
+						if e != nil {
+							t.Fatal(e)
+						}
+						hub := Hub{opt: Options{Conf: &conf.Conf{Provider: true, Trust: remote.trust, Peers: []conf.Peer{{Pub: local.pub}}}, Sec: &conf.Secrets{Priv: remote.priv, HasPriv: true}}}
+						go func() { <-ctx.Done(); nc.Close() }()
+						hub.streamConn(ctx, nc)
+					}
+					e := cmd.Wait()
+					if ctx.Err() != nil || fault == "ok" && (e != nil || runErr != nil) || fault != "ok" && e == nil {
+						t.Fatalf("C %v Go %v срок %v", e, runErr, ctx.Err())
+					}
+				})
+			}
+		}
+	}
+}
