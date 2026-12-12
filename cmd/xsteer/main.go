@@ -109,6 +109,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "ca":
+		err = cmdCA(os.Args[2:])
 	case "up":
 		err = cmdUp(os.Args[2:])
 	case "hub":
