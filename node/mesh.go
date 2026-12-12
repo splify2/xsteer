@@ -77,21 +77,31 @@ func (n *Node) join(link, pin string) (s Network, e error) {
 	}
 	req, _ := json.Marshal(n.member())
 	raw, e := bootstrap.Post(context.Background(), t, "/v2/join", req, nil)
-	if e != nil || json.Unmarshal(raw, &s) != nil || s.Root != t.Root || s.validate() != nil {
+	if e != nil || json.Unmarshal(raw, &s) != nil || s.Root != t.Root || s.validate() != nil || t.Name != "" && !s.containsTarget(t) {
 		return Network{}, denied
 	}
 	return s, nil
 }
 
+func (s *Network) containsTarget(t invite.Target) bool {
+	for _, m := range s.Members {
+		if m.Name == t.Name && m.Panel == t.Address {
+			return true
+		}
+	}
+	return false
+}
 func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 	var m Member
 	if json.Unmarshal(b, &m) != nil || !m.Address.Addr().Is4() || m.Panel.Addr() != m.Address.Addr() || m.Panel.Port() == 0 || m.Address.Port() == 0 {
 		return nil, denied
 	}
 	e := n.change("приглашение ноды", "Добавлена нода · "+m.ID, source, func(s *Network) error {
-		if _, e := s.redeem(raw, true); e != nil {
+		t, e := s.redeem(raw, true)
+		if e != nil {
 			return e
 		}
+		m.Name = t.NodeName
 		if s.Main != n.id {
 			return n.delegate(s, m)
 		}
@@ -111,6 +121,7 @@ func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 	s.Devices = nil
 	s.Tokens = nil
 	s.Audit = nil
+	s.Cursor = 0
 	s.AuditKey = Key{}
 	s.Revision = 0
 	return json.Marshal(s)
@@ -118,11 +129,11 @@ func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 
 func (n *Node) trust(s *Network) provider.Trust {
 	m := s.member(n.id)
-	leaf, e := (provider.Cert{Role: provider.Hub, Rights: 31, Key: m.Key, Start: be.Uint64(m.Parent[8:]), End: be.Uint64(m.Parent[16:])}).Issue(signing(n.data.Issuer), m.Parent)
+	leaf, e := (provider.Cert{Name: m.Name, Role: provider.Hub, Rights: 31, Key: m.Key, Start: be.Uint64(m.Parent[8:]), End: be.Uint64(m.Parent[16:])}).Issue(signing(n.data.Issuer), m.Parent)
 	if e != nil {
 		return provider.Trust{}
 	}
-	t := provider.Trust{Root: s.Root, Chain: leaf}
+	t := provider.Trust{Root: s.Root, Chain: leaf, Names: s.index.names}
 	for _, d := range s.Devices {
 		if d.Revoked || s.token(d.Token) == nil || s.token(d.Token).Revoked {
 			t.Revoked = append(t.Revoked, d.Key)
@@ -334,7 +345,7 @@ func (n *Node) syncOnce(ctx context.Context) error {
 	}
 	if len(data) > 0 {
 		var next Network
-		if json.Unmarshal(data, &next) != nil || next.validate() != nil || !bytes.Equal(next.TLSCA, s.TLSCA) || next.Root != s.Root || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
+		if json.Unmarshal(data, &next) != nil || next.Domain != s.Domain || next.validate() != nil || !bytes.Equal(next.TLSCA, s.TLSCA) || next.Root != s.Root || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
 			return denied
 		}
 		if e = n.save(next); e != nil {
@@ -353,7 +364,7 @@ func (n *Node) syncOnce(ctx context.Context) error {
 func (n *Node) promote(target, source string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	s := n.data.Network
+	s := n.data.Network.clone()
 	if target == s.Manager || s.member(target) == nil || s.Manager == n.id || time.Since(n.lastSync) < time.Minute || s.Revision == 0 {
 		return denied
 	}
@@ -370,10 +381,10 @@ func (n *Node) promote(target, source string) error {
 func (n *Node) hubOptions() hub.Options {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	c := &conf.Conf{Provider: true, TLSCertFile: n.path("hub.pem"), TLSKeyFile: n.path("hub.pem"), Trust: n.trust(&n.data.Network), ListenPort: n.cfg.Hub, ServiceDir: n.path("objects"), Transport: "auto", Addr: 0x0a4d0001, AddrPlen: 24, ResolverPort: n.cfg.Resolver, LosslessPort: n.cfg.Lossless}
+	c := &conf.Conf{Provider: true, TLSCertFile: n.path("hub.pem"), TLSKeyFile: n.path("hub.pem"), Trust: n.trust(&n.data.Network), ListenPort: n.cfg.Hub, ServiceDir: n.path("objects"), Transport: "auto", Addr: 0x0a4d0001, AddrPlen: 15, ResolverPort: n.cfg.Resolver, LosslessPort: n.cfg.Lossless}
 	// Слот не переиспользуется, пока могут жить прежние сессии.
-	for i := range conf.PeersMax {
-		c.Peers = append(c.Peers, conf.Peer{Allowed: []conf.Allowed{{Net: 0x0a4d0002 + uint32(i), Mask: 0xffffffff, Plen: 32}}})
+	for i := range hub.DeviceSlots {
+		c.Peers = append(c.Peers, conf.Peer{Allowed: []conf.Allowed{{Net: deviceIP(i), Mask: 0xffffffff, Plen: 32}}})
 	}
 	return hub.Options{Conf: c, PeerCA: n.data.Network.TLSCA, Sec: &conf.Secrets{Priv: n.data.Private, HasPriv: true}, NoTUN: !n.cfg.TUN, Policy: n, Logf: func(string, ...any) {}}
 }
@@ -444,7 +455,7 @@ func LoadConfig(dir string) (Config, error) {
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return c, e
 	}
-	for name, v := range map[string]*string{"IP": &c.IP, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
+	for name, v := range map[string]*string{"IP": &c.IP, "DOMAIN": &c.Domain, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
 		if b := os.Getenv("XNODE_" + name); b != "" {
 			*v = b
 		}
@@ -530,7 +541,7 @@ func (n *Node) signMember(x *noise.Session, s Network, b []byte) {
 	s.Members = slices.Clone(s.Members)
 	if m.ID == s.Manager {
 		current := s.member(m.ID)
-		if current.Key != m.Key || current.Panel != m.Panel || current.Address != m.Address || s.replaceIssuer(k, m.Issuer) != nil {
+		if current.Name != m.Name || current.Key != m.Key || current.Panel != m.Panel || current.Address != m.Address || s.replaceIssuer(k, m.Issuer) != nil {
 			return
 		}
 	} else if s.add(m, k) != nil {
@@ -543,7 +554,7 @@ func (n *Node) delegate(s *Network, m Member) error {
 	req, _ := json.Marshal(m)
 	b, e := meshRPC(*s.member(s.Main), s.TLSCA, n.data.Private, n.trust(s), signMember, req)
 	var d delegation
-	if e != nil || json.Unmarshal(b, &d) != nil || d.Member.Key != m.Key || d.Member.Issuer != m.Issuer || d.Member.Panel != m.Panel || d.Member.Address != m.Address {
+	if e != nil || json.Unmarshal(b, &d) != nil || d.Member.Name != m.Name || d.Member.Key != m.Key || d.Member.Issuer != m.Issuer || d.Member.Panel != m.Panel || d.Member.Address != m.Address {
 		return denied
 	}
 	if m.ID == s.Manager {
@@ -630,7 +641,7 @@ func (s *Network) replaceIssuer(k, issuer Key) error {
 	if s.reserved(issuer) {
 		return denied
 	}
-	parent, e := issueParent(k, issuer)
+	parent, e := issueParent(k, issuer, s.Domain)
 	if e != nil {
 		return e
 	}

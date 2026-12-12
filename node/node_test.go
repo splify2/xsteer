@@ -306,6 +306,7 @@ func TestJoin(t *testing.T) {
 	}
 	b.mu.Lock()
 	c.Peers[0].Pub = pub(b.data.Private)
+	c.Peers[0].Name = b.data.Network.member(b.id).Name
 	b.mu.Unlock()
 	c.Peers[0].EndpointPort = b.cfg.Hub
 	cfg, _ := conf.Render(c, k)
