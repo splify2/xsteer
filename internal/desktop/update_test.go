@@ -44,6 +44,21 @@ func TestПодписанноеОбновление(t *testing.T) {
 	if _, e := service.Publish(st.dir, path); e != nil {
 		t.Fatal(e)
 	}
+	if e := service.PublishUpdate(st.dir, path, b, pin); e != nil {
+		t.Fatal(e)
+	}
+	c, k, e := st.p.Open()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer k.Wipe()
+	src, e := service.Sources(c, k, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if r, e := service.Latest(t.Context(), src, "windows-"+runtime.GOARCH, pin, 1); e != nil || r.Build != 2 {
+		t.Fatal(e)
+	}
 	dir := t.TempDir()
 	dest, e := st.p.FetchUpdate(t.Context(), b, pin, 1, dir, true)
 	if e != nil {

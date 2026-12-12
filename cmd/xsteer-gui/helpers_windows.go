@@ -50,6 +50,7 @@ func (a *app) job(title string, work func(context.Context) (func(), error)) {
 		done, e := work(ctx)
 		a.mw.Synchronize(func() {
 			a.cancel = nil
+			a.stopJob.SetText("Отменить")
 			a.buttons()
 			switch {
 			case ctx.Err() != nil:

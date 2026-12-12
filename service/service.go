@@ -156,6 +156,9 @@ func (proxy *Proxy) Serve(ctx context.Context, s *noise.Session, dir string, key
 			}
 		}
 	case provider.Down:
+		if f.Op == UpdateOp && f.ID == 0 {
+			return serveUpdate(s, dir, string(p))
+		}
 		if proxy != nil && f.Op == ProxyOp && f.ID == 0 && s.Channel.Mode == 0 {
 			return proxy.serve(ctx, s, key, string(p), dir)
 		}

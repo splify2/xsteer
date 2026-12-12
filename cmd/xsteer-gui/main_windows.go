@@ -30,6 +30,12 @@ var UpdateKey string
 var Build = "0"
 
 type app struct {
+	source                                                *walk.LineEdit
+	speed                                                 *walk.Label
+	bar                                                   *walk.ProgressBar
+	downSrc, downFile                                     string
+	updateAuto                                            *walk.CheckBox
+	nextUpdate                                            time.Time
 	mw                                                    *walk.MainWindow
 	tray                                                  *walk.NotifyIcon
 	tabs                                                  *walk.TabWidget
@@ -140,9 +146,16 @@ func (a *app) window(icon *walk.Icon) error {
 					output(&a.results),
 					row(button("Проверить все ноды", a.check), d.HSpacer{}, button("Сохранить JSON", func() { a.export(true) }), button("Сохранить текст", func() { a.export(false) }))),
 				page("Журнал", output(&a.log), row(d.HSpacer{}, button("Сохранить журнал", func() { a.saveFile("xsteer.log", []byte(a.log.Text())) }))),
+				a.downloadsPage(),
 				page("Обновление", head("Сборка "+Build),
 					d.TextLabel{MinSize: d.Size{Width: 580}, Text: "Выберите манифест JSON от издателя xsteer. Подпись, версия и SHA-256 установщика проверяются для обоих способов загрузки."},
 					d.TextLabel{MinSize: d.Size{Width: 580}, Text: updateNotice()},
+					row(button("Проверить обновления", func() { a.checkUpdates(false) }), d.CheckBox{AssignTo: &a.updateAuto, Text: "Автоматически проверять и загружать", OnClicked: func() {
+						v := a.vault
+						v.AutoUpdate = a.updateAuto.Checked()
+						a.save(v)
+						a.updateAuto.SetChecked(a.vault.AutoUpdate)
+					}}),
 					row(button("Через xdown", func() { a.update(true) }), button("Скачать по HTTPS", func() { a.update(false) }), d.HSpacer{}), d.VSpacer{}),
 			}},
 			row(d.Label{AssignTo: &a.activity, Text: "Готово", StretchFactor: 1}, d.HSpacer{}, d.PushButton{AssignTo: &a.stopJob, Text: "Отменить", Enabled: false, OnClicked: func() {
@@ -176,6 +189,7 @@ func main() {
 		walk.MsgBox(nil, "xsteer", e.Error(), walk.MsgBoxIconError)
 		return
 	}
+	a.updateAuto.SetChecked(a.vault.AutoUpdate)
 	a.login.SetChecked(loginEnabled())
 	a.auto.SetChecked(a.vault.AutoConnect)
 	a.autostart = a.vault.AutoConnect && len(a.vault.Profiles) > 0
@@ -304,6 +318,10 @@ func (a *app) display(st desktop.Status, err error) {
 		a.log.SetText(log)
 	}
 	a.buttons()
+	if a.vault.AutoUpdate && !a.autostart && a.cancel == nil && a.modern && time.Now().After(a.nextUpdate) {
+		a.nextUpdate = time.Now().Add(24 * time.Hour)
+		a.checkUpdates(true)
+	}
 	if a.autostart && a.online && a.cancel == nil {
 		a.autostart = false
 		if !st.Active {

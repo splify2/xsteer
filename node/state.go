@@ -38,6 +38,7 @@ var be = binary.BigEndian
 
 type Key = [32]byte
 type Config struct {
+	UpdateKey                            string
 	Egress, Pool                         string
 	Internal4, Internal6                 string
 	Dir                                  string `json:"-"`

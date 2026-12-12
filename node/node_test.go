@@ -338,6 +338,20 @@ func TestJoin(t *testing.T) {
 		t.Fatal(e)
 	}
 	start(t, b)
+	source := a.path("blob")
+	if e = os.WriteFile(source, []byte("hello"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	hash, e := service.Publish(a.path("objects"), source)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = a.replicate(fmt.Sprintf("%x", hash), b.id, ""); e != nil {
+		t.Fatal("реплика", e)
+	}
+	if data, e := os.ReadFile(b.path(fmt.Sprintf("objects/%x.pub", hash))); e != nil || string(data) != "hello" {
+		t.Fatal(e)
+	}
 	link, e := a.issue(grant(), "", "")
 	if e != nil {
 		t.Fatal(e)
