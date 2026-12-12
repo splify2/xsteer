@@ -307,6 +307,8 @@ func (a *app) add(raw, path string) {
 		return
 	}
 	pin, name := a.root.Text(), strings.TrimSpace(a.label.Text())
+	password := a.invitePIN.Text()
+	a.invitePIN.SetText("")
 	a.job("Импорт профиля…", func(ctx context.Context) (func(), error) {
 		if path != "" {
 			f, e := os.Open(path)
@@ -319,7 +321,7 @@ func (a *app) add(raw, path string) {
 				return nil, e
 			}
 		}
-		p, e := desktop.Import(ctx, raw, pin, nil)
+		p, e := desktop.ImportWithPIN(ctx, raw, pin, password, nil)
 		if e != nil {
 			return nil, e
 		}
@@ -328,7 +330,7 @@ func (a *app) add(raw, path string) {
 		}
 		return func() {
 			v := a.vault
-			if current, ok := a.selected(); ok && p.AwaitingAddress {
+			if current, ok := a.selected(); ok && p.AwaitingAddress && strings.HasPrefix(strings.TrimSpace(raw), "xsboot://") {
 				merged, err := current.AddNodes(p)
 				if err == nil && len(merged.Nodes) > len(current.Nodes) && a.confirm("Добавить ноды провайдера в профиль «"+current.Name+"» и сохранить ключ устройства? Если выбрать «Нет», будет создан отдельный профиль.") {
 					if a.replace(merged) {

@@ -22,8 +22,11 @@ import (
 
 	"github.com/makiuchi-d/gozxing"
 	"github.com/makiuchi-d/gozxing/qrcode"
+	xbootstrap "github.com/splify2/xsteer/bootstrap"
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/service"
 )
 
 type Node struct {
@@ -158,6 +161,11 @@ func (p Profile) AddNodes(invite Profile) (Profile, error) {
 // Import не передаёт исходный текст разборщика в ошибки и журнал.
 // Для токена предусмотрен отдельный заменяемый обмен вне xlink.
 func Import(ctx context.Context, raw, root string, httpClient *http.Client) (Profile, error) {
+	return ImportWithPIN(ctx, raw, root, "", httpClient)
+}
+
+// ImportWithPIN читает приглашение и перенос устройства. Пароль остаётся у клиента.
+func ImportWithPIN(ctx context.Context, raw, root, password string, httpClient *http.Client) (Profile, error) {
 	var p Profile
 	raw = strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff"))
 	root = strings.TrimSpace(root)
@@ -168,6 +176,39 @@ func Import(ctx context.Context, raw, root string, httpClient *http.Client) (Pro
 	var s *conf.Secrets
 	var err error
 	switch {
+	case strings.HasPrefix(raw, invite.Prefix):
+		body, e := xbootstrap.Import(ctx, raw, password, nil)
+		if e != nil && !errors.Is(e, service.Pending) {
+			return p, e
+		}
+		defer clear(body)
+		p.AwaitingAddress = errors.Is(e, service.Pending)
+		c, s, err = conf.Parse(body, conf.RoleSpoke)
+		if err != nil {
+			return p, errProfile
+		}
+		p.Name = c.TokenLabel
+		if p.Name == "" {
+			p.Name = "Устройство xsteer"
+		}
+		if len(c.SignedNodes) > 0 {
+			entries, e := xbootstrap.Verify(c.Trust.Root, c.SignedNodes, uint64(time.Now().Unix()))
+			if e != nil {
+				s.Wipe()
+				return p, errProfile
+			}
+			p.Selected = -1
+			for i, n := range entries {
+				p.Nodes = append(p.Nodes, Node{n.Address.String(), conf.KeyEncodeURL(n.Key)})
+				if n.Key == c.Peers[0].Pub && n.Address.Addr().String() == c.Peers[0].Endpoint && int(n.Address.Port()) == c.Peers[0].EndpointPort {
+					p.Selected = i
+				}
+			}
+			if p.Selected < 0 {
+				s.Wipe()
+				return Profile{}, errProfile
+			}
+		}
 	case strings.HasPrefix(raw, "xsboot://"):
 		var network Network
 		network, err = bootstrap(ctx, raw, httpClient)
@@ -311,7 +352,12 @@ func ReadImport(r io.Reader) (string, error) {
 	if e != nil {
 		return "", errProfile
 	}
-	code, e := qrcode.NewQRCodeReader().Decode(bitmap, nil)
+	reader := qrcode.NewQRCodeReader()
+	code, e := reader.Decode(bitmap, nil)
+	if e != nil {
+		// У плотного QR из файла известны ориентация и белые поля.
+		code, e = reader.Decode(bitmap, map[gozxing.DecodeHintType]interface{}{gozxing.DecodeHintType_PURE_BARCODE: true})
+	}
 	if e != nil {
 		return "", errors.New("не удалось прочитать QR-код")
 	}
