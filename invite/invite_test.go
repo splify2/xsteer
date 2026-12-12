@@ -57,7 +57,7 @@ func TestTargets(t *testing.T) {
 }
 
 func TestDeviceSize(t *testing.T) {
-	for _, size := range []int{1, large - 3, large - 2} {
+	for _, size := range []int{1, compact - 3, compact - 2, large - 3, large - 2} {
 		body := bytes.Repeat([]byte{0xfe}, size)
 		s, e := Seal(Device, body, "")
 		if size > large-3 {
@@ -66,7 +66,7 @@ func TestDeviceSize(t *testing.T) {
 			}
 			continue
 		}
-		if e != nil || len(s) != MaxLength {
+		if e != nil || size > compact-3 && len(s) != MaxLength || size <= compact-3 && len(s) != 2824 {
 			t.Fatal("длина ссылки", e)
 		}
 		kind, b, e := Open(s, "")

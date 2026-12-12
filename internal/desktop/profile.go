@@ -61,8 +61,28 @@ func Public(s *conf.Secrets) [32]byte {
 	return [32]byte(priv.PublicKey().Bytes())
 }
 
+func entryEndpoint(n xbootstrap.Entry) string {
+	if n.Name != "" {
+		return fmt.Sprintf("%s:%d", n.Name, n.Address.Port())
+	}
+	return n.Address.String()
+}
 func (n Node) apply(c *conf.Conf) error {
-	a, e := netip.ParseAddrPort(n.Endpoint)
+	endpoint := n.Endpoint
+	if c.Trust.Names != nil {
+		entries, e := xbootstrap.Verify(c.Trust.Root, c.SignedNodes, uint64(time.Now().Unix()))
+		if e != nil {
+			return errProfile
+		}
+		endpoint = ""
+		for _, v := range entries {
+			if entryEndpoint(v) == n.Endpoint && conf.KeyEncodeURL(v.Key) == n.Key {
+				endpoint = v.Address.String()
+				break
+			}
+		}
+	}
+	a, e := netip.ParseAddrPort(endpoint)
 	k, err := conf.KeyDecodeURL(n.Key)
 	if e != nil || !a.Addr().Is4() || a.Port() == 0 || a.Addr().IsUnspecified() || a.Addr().IsMulticast() || err != nil || k == [32]byte{} {
 		return errProfile
@@ -79,7 +99,7 @@ func (n Node) apply(c *conf.Conf) error {
 
 // Open повторяет строгий разбор и на границе привилегированной службы.
 func (p Profile) Open() (*conf.Conf, *conf.Secrets, error) {
-	if p.Selected < 0 || p.Selected >= len(p.Nodes) || len(p.Nodes) > 32 || len(p.Config) > conf.ConfMax || len(p.Name) > 192 || strings.ContainsAny(p.Name, "\r\n\x00") {
+	if p.Selected < 0 || p.Selected >= len(p.Nodes) || len(p.Nodes) > 256 || len(p.Config) > conf.ConfMax || len(p.Name) > 260 || strings.ContainsAny(p.Name, "\r\n\x00") {
 		return nil, nil, errProfile
 	}
 	c, s, e := conf.Parse([]byte(p.Config), conf.RoleSpoke)
@@ -133,6 +153,29 @@ func (p Profile) AddNodes(invite Profile) (Profile, error) {
 	if !c.Provider || !other.Provider || other.Trust.Root != c.Trust.Root {
 		return p, errors.New("у профилей разные провайдеры")
 	}
+	if c.Trust.Names != nil || other.Trust.Names != nil {
+		if other.Trust.Names == nil || c.Trust.Names == nil {
+			return p, errProfile
+		}
+		selected := -1
+		for i, n := range invite.Nodes {
+			if n.Key == p.Nodes[p.Selected].Key && other.Trust.Names[c.Peers[0].Pub] == c.Trust.Names[c.Peers[0].Pub] {
+				selected = i
+			}
+		}
+		if selected < 0 {
+			return p, errProfile
+		}
+		c.SignedNodes = other.SignedNodes
+		c.Trust.Names = other.Trust.Names
+		c.Trust.NamesUntil = other.Trust.NamesUntil
+		p.Nodes = invite.Nodes
+		p.Selected = selected
+		if p.Nodes[selected].apply(c) != nil {
+			return p, errProfile
+		}
+		return p.save(c, s)
+	}
 	var nodes []Node
 	known := make(map[string][32]byte)
 	for _, list := range [][]Node{p.Nodes, invite.Nodes} {
@@ -151,8 +194,8 @@ func (p Profile) AddNodes(invite Profile) (Profile, error) {
 			nodes = append(nodes, node)
 		}
 	}
-	if len(nodes) > 32 {
-		return p, errors.New("в профиле может быть до 32 нод")
+	if len(nodes) > 256 {
+		return p, errors.New("в профиле может быть до 256 нод")
 	}
 	p.Nodes = nodes
 	return p, nil
@@ -191,24 +234,6 @@ func ImportWithPIN(ctx context.Context, raw, root, password string, httpClient *
 		if p.Name == "" {
 			p.Name = "Устройство xsteer"
 		}
-		if len(c.SignedNodes) > 0 {
-			entries, e := xbootstrap.Verify(c.Trust.Root, c.SignedNodes, uint64(time.Now().Unix()))
-			if e != nil {
-				s.Wipe()
-				return p, errProfile
-			}
-			p.Selected = -1
-			for i, n := range entries {
-				p.Nodes = append(p.Nodes, Node{n.Address.String(), conf.KeyEncodeURL(n.Key)})
-				if n.Key == c.Peers[0].Pub && n.Address.Addr().String() == c.Peers[0].Endpoint && int(n.Address.Port()) == c.Peers[0].EndpointPort {
-					p.Selected = i
-				}
-			}
-			if p.Selected < 0 {
-				s.Wipe()
-				return Profile{}, errProfile
-			}
-		}
 	case strings.HasPrefix(raw, "xsboot://"):
 		var network Network
 		network, err = bootstrap(ctx, raw, httpClient)
@@ -219,7 +244,7 @@ func ImportWithPIN(ctx context.Context, raw, root, password string, httpClient *
 			network.Root = root
 		}
 		pin, e := conf.KeyDecodeURL(network.Root)
-		if e != nil || pin == [32]byte{} || len(network.Nodes) == 0 || len(network.Nodes) > 32 {
+		if e != nil || pin == [32]byte{} || len(network.Nodes) == 0 || len(network.Nodes) > 256 {
 			return p, errProfile
 		}
 		p.Nodes = network.Nodes
@@ -262,6 +287,24 @@ func ImportWithPIN(ctx context.Context, raw, root, password string, httpClient *
 			return p, err
 		}
 	}
+	if len(c.SignedNodes) > 0 {
+		entries, e := xbootstrap.Verify(c.Trust.Root, c.SignedNodes, uint64(time.Now().Unix()))
+		if e != nil {
+
+			return p, errProfile
+		}
+		p.Selected = -1
+		for i, n := range entries {
+			p.Nodes = append(p.Nodes, Node{entryEndpoint(n), conf.KeyEncodeURL(n.Key)})
+			if n.Key == c.Peers[0].Pub && n.Address.Addr().String() == c.Peers[0].Endpoint && int(n.Address.Port()) == c.Peers[0].EndpointPort {
+				p.Selected = i
+			}
+		}
+		if p.Selected < 0 {
+
+			return Profile{}, errProfile
+		}
+	}
 	peer := c.Peers[0]
 	if c.Provider && c.TLSMode != "legacy" && c.TLSName == "" {
 		c.TLSName = peer.Endpoint
@@ -272,7 +315,7 @@ func ImportWithPIN(ctx context.Context, raw, root, password string, httpClient *
 	if p.Name == "" {
 		p.Name = p.Nodes[0].Endpoint
 	}
-	if len(p.Name) > 192 || strings.ContainsAny(p.Name, "\r\n\x00") {
+	if len(p.Name) > 260 || strings.ContainsAny(p.Name, "\r\n\x00") {
 		return Profile{}, errProfile
 	}
 	if !p.AwaitingAddress {
