@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/skip2/go-qrcode"
+	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
 )
 
@@ -388,13 +389,11 @@ var page = template.Must(template.New("panel").Funcs(template.FuncMap{
 	"online":  func(t int64) bool { return now()-t < 12 },
 	"hex":     func(k Key) string { return hex.EncodeToString(k[:]) },
 	"expiry": func(b []byte) int64 {
-		if len(b) < 128 {
+		chain, err := provider.ParseChain(b)
+		if err != nil || len(chain) == 0 {
 			return 0
 		}
-		if b[4] == 4 {
-			return int64(be.Uint64(b[16:]))
-		}
-		return int64(be.Uint64(b[len(b)-112:]))
+		return int64(chain[len(chain)-1].End)
 	},
 }).Parse(html))
 
