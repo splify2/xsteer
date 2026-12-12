@@ -74,6 +74,13 @@ loop:
 
 func main() {
 	if len(os.Args) > 1 {
+		if len(os.Args) == 2 && (os.Args[1] == "--install" || os.Args[1] == "--stop" || os.Args[1] == "--remove") {
+			if err := setup(os.Args[1]); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		}
 		fmt.Println("Служба туннеля xsteer. Запуск через диспетчер служб Windows.")
 		return
 	}
