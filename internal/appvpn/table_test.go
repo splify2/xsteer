@@ -3,6 +3,7 @@ package appvpn
 import (
 	"bytes"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 )
@@ -129,8 +130,17 @@ func TestПолитикаПакетов(t *testing.T) {
 	for _, port := range []uint16{53, 853, 5353, 5355, 137} {
 		k = Key{local, netip.AddrPortFrom(remote.Addr(), port), UDP}
 		tab.Observe(Event{Key: k}, Tunnel, now)
-		if action := tab.Outbound(packet(k, 120), k, nic, 0, 1400, now); action != Drop && !(port == 53 && action == DNS) {
-			t.Fatal(port)
+		want := Drop
+		if port == 53 {
+			want = DNS
+		}
+		if action := tab.Outbound(packet(k, 120), k, nic, 0, 1400, now); action != want {
+			t.Fatal(port, action)
+		}
+		k.Proto = TCP
+		tab.Observe(Event{Key: k}, Tunnel, now)
+		if action := tab.Outbound(packet(k, 120), k, nic, 0, 1400, now); action != Drop {
+			t.Fatal(port, action)
 		}
 	}
 }
@@ -209,5 +219,42 @@ func TestПовторПортаUDP(t *testing.T) {
 	tab.Observe(bind, Drop, now)
 	if _, ok := tab.Inbound(packet(Key{remote, tx.Local, UDP}, 80), now); ok {
 		t.Fatal("ответ после закрытия порта")
+	}
+}
+
+func TestОдновременнаяСменаПотоков(t *testing.T) {
+	tab := NewTable(vpn)
+	k := Key{local, remote, UDP}
+	var wg sync.WaitGroup
+	now := time.Now()
+	for _, delta := range []int64{0, 1} {
+		wg.Go(func() {
+			for i := int64(1); i <= 1000; i++ {
+				tab.Observe(Event{k, 7, 42, i*2 + delta, i%2 == 0}, Tunnel, now)
+			}
+		})
+	}
+	wg.Go(func() {
+		for range 500 {
+			b := packet(k, 100)
+			switch tab.Outbound(b, k, nic, 0, 1400, now) {
+			case Tunnel:
+				out, _ := Parse(b)
+				if out.Local.Addr() != vpn {
+					t.Error(out)
+					return
+				}
+				tab.Inbound(packet(Key{remote, out.Local, UDP}, 80), now)
+			case Drop:
+			default:
+				t.Error("неожиданный выход")
+				return
+			}
+			tab.Sweep(now)
+		}
+	})
+	wg.Wait()
+	if action, _ := tab.Lookup(k, 0); action != Drop || len(tab.reverse) != 0 {
+		t.Fatal("последнее закрытие")
 	}
 }
