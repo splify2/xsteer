@@ -403,7 +403,11 @@ func fetchPieces(ctx context.Context, sources []Source, selected int, initial *T
 	jobs := make(chan int)
 	results := make(chan pieceResult, 16)
 	var wg sync.WaitGroup
-	defer func() { close(jobs); wg.Wait(); cancel() }()
+	// Незанятые зеркала могут ещё ждать манифеста. Когда данных
+	// уже достаточно, прерываем только открытие, чтобы действующие
+	// сессии успели подтвердить последнюю запись перед закрытием.
+	opening, stopOpening := context.WithCancel(ctx)
+	defer func() { close(jobs); stopOpening(); wg.Wait(); cancel() }()
 	report := func(result pieceResult) {
 		select {
 		case results <- result:
@@ -421,7 +425,11 @@ func fetchPieces(ctx context.Context, sources []Source, selected int, initial *T
 				src := sources[(selected+serial)%len(sources)]
 				var other Manifest
 				var e error
-				t, other, e = openSource(ctx, src, m.ID, "")
+				worker, stop := context.WithCancel(ctx)
+				defer stop()
+				detach := context.AfterFunc(opening, stop)
+				t, other, e = openSource(worker, src, m.ID, "")
+				detach()
 				if e == nil {
 					defer t.close()
 					if other.Root != m.Root || other.Size != m.Size {

@@ -75,6 +75,44 @@ func TestDownResume(t *testing.T) {
 	}
 }
 
+func TestDownSlowMirror(t *testing.T) {
+	st := local(t, true)
+	path := filepath.Join(t.TempDir(), "source")
+	if err := os.WriteFile(path, make([]byte, 1<<20), 0600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := service.Publish(st.dir, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, k, err := st.p.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Wipe()
+	sources, err := service.Sources(c, k, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	slow := func(ctx context.Context) (*service.Transfer, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	err = service.Fetch(ctx, []service.Source{sources[0], slow}, fmt.Sprintf("%x", id), path+".result", service.Options{Jobs: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	default:
+		t.Fatal("второе зеркало не открывалось")
+	}
+}
+
 func policed(t *testing.T, port int) int {
 	l, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {
