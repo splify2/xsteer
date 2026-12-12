@@ -204,7 +204,13 @@ func (n *Node) maintenance() {
 	}
 	s.Members = slices.Clone(s.Members)
 	due := n.updateDirectory(&s, time.Now())
+	n.revocations(&s)
+	deadline := uint64(time.Now().Add(provider.DeviceRenew).Unix())
+	renew := slices.ContainsFunc(s.Devices, func(d Device) bool { return s.renewable(&d, deadline) })
 	n.mu.Unlock()
+	if renew {
+		n.change("система", "Продление устройств", "", func(s *Network) error { return n.renewDevices(s, false) })
+	}
 	if due {
 		n.change("система", "Обновление каталога и издателей", "", func(s *Network) error {
 			n.updateDirectory(s, time.Now())

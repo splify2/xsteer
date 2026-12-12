@@ -52,6 +52,7 @@ func (c Config) address(port int) netip.AddrPort {
 }
 
 type Member struct {
+	Bridge             []byte
 	Port               uint16
 	Disabled           bool
 	Load               byte
@@ -109,6 +110,8 @@ type Event struct {
 	Source        []byte
 }
 type Network struct {
+	Previous      Key
+	Cross         []byte
 	RootUntil     uint64
 	Roster        []byte
 	SNI           []string
@@ -133,6 +136,9 @@ type local struct {
 	Network                         Network
 }
 type Node struct {
+	crl      []byte
+	pruneAt  uint64
+	renewAt  int64
 	routes   routing
 	traffic  map[string]usage
 	leaves   atomic.Pointer[serverLeaves]
@@ -261,7 +267,7 @@ func (s *Network) validateSnapshot(local bool) error {
 	for i, v := range list {
 		m := s.Members[i]
 		ca, err := (provider.Trust{Root: s.Root}).VerifyIssuer(m.Parent, uint64(now()))
-		if err != nil || ca.Key != m.Issuer || ca.Name != s.Domain || !s.checkName(m) || v.Name != m.Name || v.Tunnel != m.Tunnel || v.IPv4 != m.IPv4 || v.IPv6 != m.IPv6 || m.verifyTLS(roots, s.SNI, local) != nil || v.Key != m.Key || v != m.public() || m.ID != id(v.Key) {
+		if err != nil || !s.checkBridge(m) || ca.Key != m.Issuer || ca.Name != s.Domain || !s.checkName(m) || v.Name != m.Name || v.Tunnel != m.Tunnel || v.IPv4 != m.IPv4 || v.IPv6 != m.IPv6 || m.verifyTLS(roots, s.SNI, local) != nil || v.Key != m.Key || v != m.public() || m.ID != id(v.Key) {
 			return denied
 		}
 	}
@@ -270,7 +276,10 @@ func (s *Network) validateSnapshot(local bool) error {
 func (n *Node) root() (k Key, e error) {
 	b, e := os.ReadFile(n.path("root.key"))
 	if e != nil || len(b) != 32 || verifyKey(Key(b)) != n.data.Network.Root {
-		return k, denied
+		b, e = os.ReadFile(n.path("root.next"))
+		if e != nil || len(b) != 32 || verifyKey(Key(b)) != n.data.Network.Root {
+			return k, denied
+		}
 	}
 	return Key(b), nil
 }
@@ -299,7 +308,7 @@ func (s *Network) reserved(k Key) bool {
 	_, ok := s.index.devices[id(k)]
 	return ok
 }
-func (s *Network) add(m Member, k Key) error {
+func (s *Network) add(m Member, k Key, signer ...ed25519.PrivateKey) error {
 	if !m.Address.Addr().Is4() || m.Panel.Addr() != m.Address.Addr() || m.Panel.Port() == 0 || len(s.Members) >= xlink.MaxNodes || m.ID != id(m.Key) || s.member(m.ID) != nil || s.reserved(m.Key) || s.reserved(m.Issuer) || m.Key == m.Issuer {
 		return denied
 	}
@@ -321,7 +330,7 @@ func (s *Network) add(m Member, k Key) error {
 	if e != nil {
 		return e
 	}
-	if e = s.issueTLS(k, &m); e != nil {
+	if e = s.issueTLS(k, &m, signer...); e != nil {
 		return e
 	}
 	s.Members = append(s.Members, m)
@@ -347,11 +356,13 @@ func (n *Node) save(s Network) error {
 	}
 	if e == nil {
 		n.data = d
+		n.promoteKey()
 		if leaves != nil {
 			n.leaves.Store(leaves)
 		}
 		n.packed = nil
 		n.cached = provider.Trust{}
+		n.crl = nil
 	}
 	return e
 }
@@ -636,13 +647,8 @@ func (n *Node) approve(s *Network, d *Device) error {
 	if t == nil || t.Until <= now() || t.Revoked || d.Revoked || len(d.Chain) > 0 {
 		return denied
 	}
-	role := byte(provider.Device)
-	if t.Role == "admin" {
-		role = provider.Admin
-	}
-	chain, e := (provider.Cert{Role: role, Key: d.Key, Rights: t.Rights, Start: uint64(now() - 300), End: uint64(t.Until)}).Issue(signing(n.data.Issuer), s.member(n.id).Parent)
+	e := n.renewDevice(s, d, t)
 	if e == nil {
-		d.Chain = chain
 		d.Egress = t.Full
 	}
 	return e
@@ -708,6 +714,9 @@ func (n *Node) register(raw, key Key, source string) ([]byte, error) {
 	})
 	return out, e
 }
-func issueParent(k, issuer Key, domain string) ([]byte, error) {
-	return (provider.Cert{Name: domain, Role: provider.Intermediate, Rights: 31, Key: issuer, Start: uint64(now() - 300), End: uint64(time.Now().Add(provider.IssuerTTL).Unix())}).Sign(signing(k))
+func issueParent(k, issuer Key, domain string, until uint64) ([]byte, error) {
+	if until == 0 {
+		until = ^uint64(0)
+	}
+	return (provider.Cert{Name: domain, Role: provider.Intermediate, Rights: 31, Key: issuer, Start: uint64(now() - 300), End: min(until, uint64(time.Now().Add(provider.IssuerTTL).Unix()))}).Sign(signing(k))
 }
