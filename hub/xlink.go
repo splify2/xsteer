@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -87,6 +88,14 @@ func (h *Hub) statusJSON() ([]byte, error) {
 	return json.Marshal(rows)
 }
 func (h *Hub) pathTrust() provider.Trust {
+	if h.opt.Policy != nil {
+		t, _ := h.opt.Policy.Directory()
+		if h.trust != nil && h.opt.Conf.RevokedFile != "" {
+			extra, _ := h.trust.Snapshot()
+			t.Revoked = append(slices.Clone(t.Revoked), extra.Revoked...)
+		}
+		return t
+	}
 	if h.trust != nil {
 		t, _ := h.trust.Snapshot()
 		return t
@@ -94,12 +103,24 @@ func (h *Hub) pathTrust() provider.Trust {
 	return h.opt.Conf.Trust
 }
 
+func (h *Hub) directory(trust provider.Trust) (xlink.Directory, []byte) {
+	if h.opt.Policy == nil {
+		return xlink.Load(h.opt.Conf.ServiceDir, trust)
+	}
+	_, raw := h.opt.Policy.Directory()
+	d, err := xlink.Verify(raw, trust, uint64(time.Now().Unix()))
+	if err != nil {
+		return xlink.Directory{}, nil
+	}
+	return d, raw
+}
+
 func (h *Hub) pathDialer(key [32]byte, addr netip.AddrPort, trust provider.Trust) (xlink.Dialer, error) {
 	c := h.opt.Conf
 	d := xlink.Dialer{Priv: h.opt.Sec.Priv, Exit: key, Trust: trust, SNI: c.SNI, Brutal: c.BrutalBPS}
 	if c.TLSMode != "legacy" {
 		var err error
-		d.Carrier, err = transport.NewClient(addr.Addr().String(), "")
+		d.Carrier, err = transport.NewClientWithCA(addr.Addr().String(), "", h.opt.PeerCA)
 		if err != nil {
 			return d, err
 		}
@@ -128,7 +149,7 @@ func (h *Hub) pathLoop(ctx context.Context) {
 			}
 			next = now.Add(time.Minute)
 			trust := h.pathTrust()
-			d, _ := xlink.Load(c.ServiceDir, trust)
+			d, _ := h.directory(trust)
 			if len(d.Nodes) == 0 {
 				continue
 			}
@@ -156,13 +177,22 @@ func (h *Hub) pathLoop(ctx context.Context) {
 func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key [32]byte, nested bool, trust provider.Trust) {
 	c := h.opt.Conf
 	f, p, e := s.Read()
-	if e != nil || f.ID != 0 || !h.paths.admit(key) {
+	if e != nil || f.ID != 0 {
 		return
 	}
 	mesh := s.Channel.Mode == noise.MeshMode
+	// Синхронизация панели использует тот же проверенный канал хабов.
+	// У неё свой диапазон операций и свой период опроса.
+	if mesh && h.opt.Policy != nil && f.Op >= 32 {
+		h.opt.Policy.Mesh(s, key, f.Op, p)
+		return
+	}
+	if !h.paths.admit(key) {
+		return
+	}
 	var d xlink.Directory
 	if mesh || f.Op == xlink.RelayOp {
-		d, _ = xlink.Load(c.ServiceDir, trust)
+		d, _ = h.directory(trust)
 		me, err := trust.Local(h.opt.Sec.Priv, true, provider.Link, uint64(time.Now().Unix()))
 		if err != nil {
 			return
@@ -247,10 +277,13 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 	<-done
 }
 
-func (h *Hub) replyPath(s *session, m *xlink.Meter, req xlink.Report, rel uint64, id uint32) error {
+func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Report, rel uint64, id uint32) error {
 	now := time.Now()
 	if now.Sub(m.Last()) < time.Second {
 		return nil
+	}
+	if h.opt.Policy != nil {
+		h.opt.Policy.Observe(key, req)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -267,12 +300,12 @@ func (h *Hub) replyPath(s *session, m *xlink.Meter, req xlink.Report, rel uint64
 	if _, ok := s.nc.(noise.DatagramConn); ok {
 		r.Limit = xlink.Limit(r.Limit, c.BrutalBPS)
 	}
-	r.Uplink, r.Busy = h.paths.book.Update(now, xlink.ID{Key: c.Peers[s.peer].Pub, Conn: s.connID}, m.Outgoing, req)
+	r.Uplink, r.Busy = h.paths.book.Update(now, xlink.ID{Key: key, Conn: s.connID}, m.Outgoing, req)
 	r.Class, r.Confidence, r.Shelf = m.Push(xlink.Sample{Rate: r.Rate, RTT: max(r.RTT, req.RTT), Loss: max(r.Loss, req.Loss)}, r.Capacity, req.Capacity)
-	h.paths.local.Update(now, xlink.ID{Key: c.Peers[s.peer].Pub, Conn: s.connID}, 0, r)
+	h.paths.local.Update(now, xlink.ID{Key: key, Conn: s.connID}, 0, r)
 	b := r.Encode()
 	if id%15 == 1 {
-		_, list := xlink.Load(c.ServiceDir, h.pathTrust())
+		_, list := h.directory(h.pathTrust())
 		b = append(b, xlink.UpdateDirectory(list, h.paths.links.Snapshot())...)
 	}
 	return s.tx.WriteLink(s.st, xlink.ReplyOp, id, b)

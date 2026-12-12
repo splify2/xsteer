@@ -44,10 +44,12 @@ import (
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/link"
 	"github.com/splify2/xsteer/noise"
+	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/route"
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
+	"github.com/splify2/xsteer/xlink"
 )
 
 const (
@@ -182,10 +184,25 @@ const (
 	phProxy
 )
 
+// Policy привязывает ключ к постоянному слоту маршрутизации. Отрицательный
+// номер оставляет доступ только к отдельным службам.
+type Policy interface {
+	Lookup([32]byte) (int, provider.Trust, uint16)
+	Link(*noise.Session, [32]byte)
+	Mesh(*noise.Session, [32]byte, byte, []byte)
+	Directory() (provider.Trust, []byte)
+	Observe([32]byte, xlink.Report)
+	Track() func()
+}
+
 // Options — что нужно хабу, чтобы подняться.
 type Options struct {
-	Conf *conf.Conf
-	Sec  *conf.Secrets
+	// Ошибка привязки порта должна остановить контейнер.
+	ListenerFailed func(error)
+	Policy         Policy
+	PeerCA         []byte // корень TLS для соединений с другими хабами ноды
+	Conf           *conf.Conf
+	Sec            *conf.Secrets
 	// Workers — сколько воркеров. Ноль означает «по числу ядер, но не больше числа возможных
 	// сессий и не больше WorkersMax», округляя ВНИЗ до степени двойки: раскладка делается маской
 	// по младшим битам порта, а у cBPF нет деления.
@@ -514,6 +531,9 @@ func (h *Hub) logDialFail(src, dest string, err error) {
 }
 
 func (h *Hub) logf(f string, a ...any) {
+	if h.opt.Conf != nil && h.opt.Conf.Provider {
+		f, a = "%s", []any{conf.LogText(f, a...)}
+	}
 	if h.opt.Logf != nil {
 		h.opt.Logf(f, a...)
 		return
@@ -704,6 +724,9 @@ func Run(ctx context.Context, opt Options) error {
 		go func() {
 			defer h.wg.Done()
 			if err := h.quicListen(ctx, opt.StreamPort); err != nil && ctx.Err() == nil {
+				if opt.ListenerFailed != nil {
+					opt.ListenerFailed(err)
+				}
 				h.logf("слушатель QUIC остановился — %v", err)
 			}
 		}()
@@ -713,6 +736,9 @@ func Run(ctx context.Context, opt Options) error {
 		go func() {
 			defer h.wg.Done()
 			if err := h.streamListen(ctx, opt.StreamPort); err != nil && ctx.Err() == nil {
+				if opt.ListenerFailed != nil {
+					opt.ListenerFailed(err)
+				}
 				h.logf("слушатель потока остановился: %v", err)
 			}
 		}()

@@ -24,6 +24,9 @@ func SupportsPath(t provider.Trust) bool {
 	return n >= provider.Size && t.Chain[n-provider.Size+7]&byte(provider.Link) != 0
 }
 
+// Mesh — xlink между двумя хабами с проверкой обеих ролей (XS_MESH в steer).
+const Mesh = MeshMode
+
 func (hs *HS) providerFlag() byte {
 	if hs.Provider {
 		return FlagProvider

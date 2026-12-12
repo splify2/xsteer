@@ -38,6 +38,22 @@ func strictTLS() *tls.Config {
 // NewClient проверяет имя и цепочку стандартными средствами Go. Явный
 // набор корней заменяет системный: частная сеть доверяет только своему CA.
 func NewClient(name, caFile string) (Client, error) {
+	return NewClientWithCA(name, caFile, nil)
+}
+
+// NewClientWithCA позволяет передать корень прямо из переносимого профиля.
+func NewClientWithCA(name, caFile string, der []byte) (Client, error) {
+	if len(der) > 0 {
+		ca, err := x509.ParseCertificate(der)
+		if err != nil || !ca.IsCA || name == "" || caFile != "" {
+			return Client{}, errors.New("TLSCA: неверный корень или параметры TLS")
+		}
+		cfg := strictTLS()
+		cfg.ServerName = name
+		cfg.RootCAs = x509.NewCertPool()
+		cfg.RootCAs.AddCert(ca)
+		return Client{cfg}, nil
+	}
 	if name == "" {
 		if caFile != "" {
 			return Client{}, errors.New("TLSCAFile требует TLSName")

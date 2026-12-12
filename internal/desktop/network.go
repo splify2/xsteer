@@ -48,7 +48,7 @@ func (p Profile) connect(ctx context.Context, ch noise.Channel, ctl Control) (*c
 		return nil, e
 	}
 	c.Trust, _ = store.Snapshot()
-	carrier, e := transport.NewClient(c.TLSName, c.TLSCAFile)
+	carrier, e := transport.NewClientWithCA(c.TLSName, c.TLSCAFile, c.TLSCA)
 	if e != nil {
 		return nil, e
 	}

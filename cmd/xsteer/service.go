@@ -42,7 +42,7 @@ func cmdService(a []string) error {
 			return e
 		}
 		trust, _ := store.Snapshot()
-		carrier, e := transport.NewClient(cfg.TLSName, cfg.TLSCAFile)
+		carrier, e := transport.NewClientWithCA(cfg.TLSName, cfg.TLSCAFile, cfg.TLSCA)
 		if e != nil {
 			return e
 		}
@@ -140,7 +140,7 @@ func cmdService(a []string) error {
 	}
 	pub := [32]byte(key.PublicKey().Bytes())
 	if ch.Mode == 1 {
-		fmt.Println("Ключ заявки", conf.KeyEncode(pub))
+		fmt.Printf("Отпечаток заявки %x\n", pub[:6])
 	}
 	nc, s, e := serviceConnect(cfg, sec, ch)
 	if e != nil {
@@ -191,7 +191,7 @@ func serviceConnect(cfg *conf.Conf, sec *conf.Secrets, ch noise.Channel) (net.Co
 		return nil, nil, err
 	}
 	trust, _ := store.Snapshot()
-	carrier, e := transport.NewClient(cfg.TLSName, cfg.TLSCAFile)
+	carrier, e := transport.NewClientWithCA(cfg.TLSName, cfg.TLSCAFile, cfg.TLSCA)
 	if e != nil {
 		return nil, nil, e
 	}

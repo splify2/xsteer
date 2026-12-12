@@ -14,6 +14,7 @@ import (
 	"github.com/splify2/xsteer/client"
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/tun"
+	"github.com/splify2/xsteer/xlink"
 )
 
 const ServiceName = "XsteerTunnel"
@@ -90,6 +91,23 @@ func (c *Controller) Snapshot() Status {
 		live := c.current.StateNow()
 		st.Connected = live.Up && (!c.full || c.current.DefaultRouteActive()) && !st.Stopping
 		st.MTU, st.Sent, st.Received = live.MTU, live.TXBytes, live.RXBytes
+		if len(live.Paths) > 0 {
+			r := live.Paths[0].Local
+			switch r.Class {
+			case xlink.Plateau:
+				st.Path.Slowdown = fmt.Sprintf("полка %.1f Мбит/с (%d%%)", float64(r.Shelf)/1000, r.Confidence)
+			case xlink.Congestion:
+				st.Path.Slowdown = "перегрузка пути"
+			case xlink.Endpoint:
+				st.Path.Slowdown = "предел стороны"
+			default:
+				st.Path.Slowdown = "мало данных"
+			}
+			st.Path.Reroute = st.Transport
+			if r.Action != 0 {
+				st.Path.Reroute += fmt.Sprintf(", проба %.1f Мбит/с", float64(r.Result)/1000)
+			}
+		}
 	}
 	return st
 }

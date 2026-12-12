@@ -23,9 +23,11 @@ import (
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/sys/cpu"
 
+	"github.com/skip2/go-qrcode"
 	"github.com/splify2/xsteer/client"
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/hub"
+	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/wire"
@@ -59,7 +61,9 @@ func usage() {
     xsteer genkey                    приватный ключ в base64 (на диск не пишет)
     xsteer pubkey                    публичный ключ из приватного на входе
     xsteer check <файл.conf|xs://…|->  проверить конфигурацию, ничего не поднимая
-    xsteer link <файл.conf>          напечатать ссылку xs:// для этой конфигурации
+    xsteer link <файл.conf> [--qr НОВЫЙ.png]  выпустить ссылку устройства xsteer 2
+    xsteer link <файл.conf> [--name ИМЯ | --no-name]  ссылка xs:// для v1
+    xsteer bootstrap <новый.conf>     принять ссылку xsteer 2 со стандартного ввода
     xsteer conf <xs://…|->            напечатать файл конфигурации из ссылки
     xsteer show [файл состояния]     что происходит с туннелем
     xsteer crypto                    замер: чем быстрее считать шифр на этой машине
@@ -135,6 +139,8 @@ func main() {
 		err = cmdShow(os.Args[2:])
 	case "check":
 		err = cmdCheck(os.Args[2:])
+	case "bootstrap":
+		err = cmdBootstrap(os.Args[2:])
 	case "link":
 		err = cmdLink(os.Args[2:])
 	case "crypto":
@@ -153,7 +159,7 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "xsteer: %v\n", err)
+		fmt.Fprintln(os.Stderr, conf.LogText("xsteer: %v", err))
 		os.Exit(1)
 	}
 }
@@ -614,23 +620,49 @@ func cmdShow(args []string) error {
 	return nil
 }
 
-// cmdCheck — разобрать конфигурацию и ничего не поднимать.
-//
-// ЗАЧЕМ ОТДЕЛЬНАЯ КОМАНДА. Обвязка (xs-quick, xs-install) правит файл, который читает РАБОТАЮЩИЙ
-// хаб или туннель, и обязана убедиться в годности файла ДО перезапуска: иначе одна опечатка в
-// добавленном пире роняет хаб вместе со всеми остальными пирами, и узнаётся это по тишине.
-// cmdLink печатает ссылку xs:// для конфигурации пира.
-//
-// ССЫЛКА СОДЕРЖИТ ПРИВАТНЫЙ КЛЮЧ, и это её суть, а не оплошность: ссылка и есть выданный доступ
-// целиком. Поэтому она уходит в стандартный ВЫВОД (её перенаправляют в файл или в QR-код), а
-// предупреждение — в стандартную ОШИБКУ: иначе оно попало бы в сам файл со ссылкой и сломало бы её.
-//
-// Имя после решётки берётся ключом --name или, если его нет, из имени файла: в конфигурации поля
-// «имя» нет, а человеку, у которого пять ссылок, различать их нужно.
+// cmdLink выбирает формат по профилю. xs:// не переносит цепочку провайдера.
 func cmdLink(args []string) error {
 	if len(args) == 0 {
-		return errors.New("нужен путь к файлу конфигурации пира (или xs://… чтобы пересобрать ссылку)")
+		return errors.New("нужен путь к конфигурации пира")
 	}
+	c, sec, got, err := conf.LoadAny(args[0], conf.RoleSpoke)
+	if err != nil {
+		return err
+	}
+	defer sec.Wipe()
+	if !c.Provider {
+		return legacyLink(args, c, sec, got)
+	}
+	if len(args) != 1 && (len(args) != 3 || args[1] != "--qr" || args[2] == "") {
+		return errors.New("link ПРОФИЛЬ [--qr НОВЫЙ.png]")
+	}
+	if len(c.Trust.Chain) == 0 {
+		return errors.New("для новой ссылки нужен сертификат xsteer 2")
+	}
+	profile, err := conf.Render(c, sec)
+	if err != nil {
+		return err
+	}
+	link, err := invite.Seal(invite.Device, []byte(profile), os.Getenv("XSTEER_PIN"))
+	if err != nil {
+		return err
+	}
+	if len(args) == 3 {
+		// Целые шесть пикселей на модуль сохраняют сетку для чтения PNG в приложении.
+		png, e := qrcode.Encode(link, qrcode.Low, -6)
+		if e != nil {
+			return errors.New("не удалось создать QR устройства")
+		}
+		if e = exclusive(args[2], png); e != nil {
+			return e
+		}
+	}
+	fmt.Fprintln(os.Stderr, "Ссылка содержит ключ устройства. Передавайте её по защищённому каналу.")
+	fmt.Println(link)
+	return nil
+}
+
+func legacyLink(args []string, c *conf.Conf, sec *conf.Secrets, got string) error {
 	path := args[0]
 	name := ""
 	for i := 1; i < len(args); i++ {
@@ -647,11 +679,6 @@ func cmdLink(args []string) error {
 			return fmt.Errorf("неизвестный ключ %s (есть --name <имя> и --no-name)", args[i])
 		}
 	}
-	c, sec, got, err := conf.LoadAny(path, conf.RoleSpoke)
-	if err != nil {
-		return err
-	}
-	defer sec.Wipe()
 	switch {
 	case name == "-":
 		name = ""
@@ -744,7 +771,7 @@ func cmdCheck(args []string) error {
 			fmt.Println("внешний TLS 1.3: сертификат и ключ хаба загружены")
 		}
 		if c.TLSName != "" {
-			if _, err := transport.NewClient(c.TLSName, c.TLSCAFile); err != nil {
+			if _, err := transport.NewClientWithCA(c.TLSName, c.TLSCAFile, c.TLSCA); err != nil {
 				return err
 			}
 			fmt.Printf("внешний TLS 1.3: проверка %s при подключении\n", c.TLSName)

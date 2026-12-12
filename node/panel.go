@@ -1,0 +1,468 @@
+package node
+
+import (
+	"crypto/hmac"
+	"crypto/sha1"
+	"crypto/subtle"
+	_ "embed"
+	"encoding/base32"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"html/template"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/skip2/go-qrcode"
+	"github.com/splify2/xsteer/service"
+)
+
+//go:embed panel.html
+var html string
+
+type session struct {
+	CSRF  string
+	Until int64
+}
+type panel struct {
+	n           *Node
+	mu          sync.Mutex
+	sessions    map[string]session
+	counts      map[string]int
+	minute, otp int64
+	slots       chan struct{}
+}
+
+func newPanel(n *Node) *panel {
+	return &panel{n: n, sessions: map[string]session{}, slots: make(chan struct{}, 2)}
+}
+func secret() string { v := random(); return base64.RawURLEncoding.EncodeToString(v[:]) }
+func (p *panel) limit(key string, max int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if minute := now() / 60; minute != p.minute {
+		p.counts = map[string]int{}
+		p.minute = minute
+	}
+	if len(p.counts) >= 4096 {
+		return false
+	}
+	p.counts[key]++
+	return p.counts[key] <= max
+}
+func (p *panel) totp(code string) bool { return p.checkTOTP(code, now()/30) }
+func (p *panel) checkTOTP(code string, step int64) bool {
+	if p.n.cfg.TOTP == "" {
+		return true
+	}
+	key, e := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.TrimRight(strings.ToUpper(p.n.cfg.TOTP), "="))
+	if e != nil || len(key) < 16 {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for t := step - 1; t <= step+1; t++ {
+		h := hmac.New(sha1.New, key)
+		h.Write(be.AppendUint64(nil, uint64(t)))
+		b := h.Sum(nil)
+		value := (be.Uint32(b[b[19]&15:]) & 0x7fffffff) % 1000000
+		if t > p.otp && hmac.Equal([]byte(fmt.Sprintf("%06d", value)), []byte(code)) {
+			p.otp = t
+			return true
+		}
+	}
+	return false
+}
+func (p *panel) login(r *http.Request) bool {
+	p.n.mu.Lock()
+	hash, salt := p.n.data.Password, p.n.data.Salt
+	p.n.mu.Unlock()
+	v := passwordHash(r.PostFormValue("password"), salt)
+	return subtle.ConstantTimeCompare(v[:], hash[:]) == 1 && p.totp(r.PostFormValue("otp"))
+}
+func cookie(w http.ResponseWriter, key, v string, age int) {
+	http.SetCookie(w, &http.Cookie{Name: "__Host-" + key, Value: v, Secure: true, Path: "/", SameSite: http.SameSiteStrictMode, HttpOnly: true, MaxAge: age})
+}
+func value(r *http.Request, name string) string {
+	c, e := r.Cookie("__Host-" + name)
+	if e != nil {
+		return ""
+	}
+	return c.Value
+}
+func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "same-origin")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	src, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if !p.limit(src, 120) {
+		w.WriteHeader(429)
+		return
+	}
+	if r.Method == "POST" && (r.URL.Path == "/v2/bootstrap" || r.URL.Path == "/v2/join") {
+		if r.Header.Get("Content-Type") != "application/octet-stream" || !p.limit("b"+src, 24) {
+			w.WriteHeader(403)
+			return
+		}
+		b, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 2048))
+		if e != nil || len(b) < 33 {
+			w.WriteHeader(400)
+			return
+		}
+		out, e := p.n.bootstrapRequest(r.URL.Path == "/v2/join", b, src)
+		if e != nil {
+			w.WriteHeader(403)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Write(out)
+		return
+	}
+	if r.URL.Path != "/" || r.Method != "POST" && r.Method != "GET" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	sid := value(r, "session")
+	p.mu.Lock()
+	s := p.sessions[sid]
+	p.mu.Unlock()
+	logged := s.Until > now()
+	if r.Method == "GET" {
+		if !logged {
+			s.CSRF = secret()
+			cookie(w, "login", s.CSRF, 600)
+		}
+		p.render(w, logged, s.CSRF, "", "")
+		return
+	}
+	if origin := r.Header.Get("Origin"); origin != "" && origin != "https://"+r.Host {
+		w.WriteHeader(403)
+		return
+	}
+	upload := strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data")
+	if upload && logged {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
+		if r.ParseMultipartForm(1<<20) != nil {
+			w.WriteHeader(400)
+			return
+		}
+		defer r.MultipartForm.RemoveAll()
+	} else {
+		r.Body = http.MaxBytesReader(w, r.Body, 8192)
+		if r.ParseForm() != nil {
+			w.WriteHeader(400)
+			return
+		}
+	}
+	csrf := s.CSRF
+	if !logged {
+		csrf = value(r, "login")
+	}
+	if csrf == "" || !hmac.Equal([]byte(csrf), []byte(r.PostForm.Get("csrf"))) {
+		w.WriteHeader(403)
+		return
+	}
+	op := r.PostForm.Get("op")
+	if !logged {
+		if op != "login" || !p.limit("l"+src, 6) {
+			w.WriteHeader(429)
+			return
+		}
+		select {
+		case p.slots <- struct{}{}:
+			defer func() { <-p.slots }()
+		default:
+			w.WriteHeader(429)
+			return
+		}
+		ok := p.login(r)
+		action := "Вход"
+		if !ok {
+			action = "Отказ во входе"
+		}
+		p.n.change("администратор", action, src, func(*Network) error { return nil })
+		if !ok {
+			w.WriteHeader(403)
+			p.render(w, false, csrf, "Вход отклонён", "")
+			return
+		}
+		sid = secret()
+		p.mu.Lock()
+		for k, v := range p.sessions {
+			if v.Until <= now() {
+				delete(p.sessions, k)
+			}
+		}
+		if len(p.sessions) >= 128 {
+			p.mu.Unlock()
+			w.WriteHeader(429)
+			return
+		}
+		p.sessions[sid] = session{secret(), now() + 3600}
+		p.mu.Unlock()
+		cookie(w, "session", sid, 3600)
+		cookie(w, "login", "", -1)
+	} else if op == "password" {
+		if !p.limit("l"+src, 6) || !p.changePassword(r, src) {
+			w.WriteHeader(403)
+			return
+		}
+		cookie(w, "session", "", -1)
+	} else if op == "logout" {
+		p.mu.Lock()
+		delete(p.sessions, sid)
+		p.mu.Unlock()
+		cookie(w, "session", "", -1)
+	} else {
+		link, e := p.action(op, src, r)
+		if e != nil {
+			w.WriteHeader(400)
+			p.render(w, true, csrf, "Операция отклонена. Проверьте права, параметры и доступность корня.", "")
+			return
+		}
+		if link != "" {
+			p.render(w, true, csrf, "Сохраните ссылку сейчас. Повторный показ невозможен.", link)
+			return
+		}
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+func number(s string) int { n, _ := strconv.Atoi(s); return n }
+func (p *panel) action(op, src string, r *http.Request) (string, error) {
+	n := p.n
+	f := r.PostForm.Get
+	key := f("id")
+	if op == "promote" && f("confirm") == "yes" {
+		return "", n.promote(key, src)
+	}
+	if op == "issue" {
+		var rights uint16
+		for _, v := range r.PostForm["rights"] {
+			rights |= uint16(number(v))
+		}
+		days := number(f("days"))
+		if days < 1 || days > 365 {
+			return "", denied
+		}
+		select {
+		case p.slots <- struct{}{}:
+			defer func() { <-p.slots }()
+		default:
+			return "", denied
+		}
+		return n.issue(Grant{Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
+	}
+	actions := map[string]string{"revoke": "Отзыв токена", "ban": "Отзыв устройства", "approve": "Одобрение заявки", "transfer": "Передача управления", "rotate": "Ротация издателя", "main": "Назначение главной ноды", "publish": "Публикация xdown", "remove": "Удаление публикации"}
+	if actions[op] == "" || len(key) > 64 || strings.Trim(key, "0123456789abcdef") != "" {
+		return "", denied
+	}
+	return "", n.change("администратор", actions[op]+" · "+key, src, func(s *Network) error {
+		switch op {
+		case "revoke":
+			if t := s.token(key); t != nil {
+				t.Revoked = true
+				return nil
+			}
+		case "approve", "ban":
+			for i, d := range s.Devices {
+				if d.ID == key {
+					if op == "approve" {
+						return n.approve(s, &s.Devices[i])
+					}
+					s.Devices[i].Revoked = true
+					return nil
+				}
+			}
+		case "main":
+			if f("confirm") != "yes" || key != n.id {
+				return denied
+			}
+			if _, e := n.root(); e != nil {
+				return e
+			}
+			s.Main = n.id
+			return nil
+		case "rotate":
+			if f("confirm") != "yes" {
+				return denied
+			}
+			return n.rotate(s)
+		case "transfer":
+			if f("confirm") != "yes" || s.member(key) == nil || key == n.id || now()-n.stats[key].Seen > 12 {
+				return denied
+			}
+			s.Manager = key
+			return nil
+		case "remove":
+			if len(key) == 64 {
+				return os.Remove(n.path("objects/" + key + ".pub"))
+			}
+		case "publish":
+			file, _, e := r.FormFile("object")
+			if e != nil {
+				return e
+			}
+			defer file.Close()
+			tmp, e := os.CreateTemp(n.cfg.Dir, ".upload-")
+			if e != nil {
+				return e
+			}
+			defer os.Remove(tmp.Name())
+			_, e = io.Copy(tmp, file)
+			if err := tmp.Close(); err != nil {
+				return err
+			}
+			if e != nil {
+				return e
+			}
+			_, e = service.Publish(n.path("objects"), tmp.Name())
+			return e
+		}
+		return denied
+	})
+}
+
+type view struct {
+	Network
+	CSRF, Message, Link, ID, TLS, Controller string
+	QR                                       template.URL
+	Logged, Active, Offline, OTP, HasRoot    bool
+	Stats                                    map[string]Metrics
+	Objects                                  []string
+}
+
+var page = template.Must(template.New("panel").Funcs(template.FuncMap{
+	"role": func(role string) string {
+		return map[string]string{"device": "Устройство", "config": "Гость", "request": "С одобрением", "join": "Новая нода", "admin": "Администратор XSC2"}[role]
+	},
+	"rights": func(rights uint16) string {
+		var names []string
+		for bit, name := range []string{"xtun", "xlink", "xdown", "xdns", "xlossless"} {
+			if rights&(1<<bit) != 0 {
+				names = append(names, name)
+			}
+		}
+		return strings.Join(names, ", ")
+	},
+	"slow": func(k int) string {
+		switch k {
+		case 1:
+			return "Ограничение скорости"
+		case 2:
+			return "Перегрузка пути"
+		case 3:
+			return "Предел устройства"
+		default:
+			return "Нет оценки"
+		}
+	},
+	"expires": func(b []byte) int64 { return int64(be.Uint64(b[12:])) },
+	"expired": func(until int64) bool { return until <= now() },
+	"date":    func(t int64) string { return time.Unix(t, 0).UTC().Format("02.01.2006 15:04") },
+	"online":  func(t int64) bool { return now()-t < 12 },
+	"hex":     func(k Key) string { return hex.EncodeToString(k[:]) },
+	"expiry": func(b []byte) int64 {
+		if len(b) < 128 {
+			return 0
+		}
+		return int64(be.Uint64(b[len(b)-112:]))
+	},
+}).Parse(html))
+
+func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link string) {
+	n := p.n
+	v := view{Logged: logged, CSRF: csrf, Message: msg, Link: link, OTP: n.cfg.TOTP != ""}
+	if logged {
+		n.mu.Lock()
+		v.Network = n.data.Network
+		v.ID = n.id
+		v.Active = v.Manager == n.id
+		v.Offline = !v.Active && time.Since(n.lastSync) > time.Minute
+		v.Controller = v.member(v.Manager).Panel.String()
+		v.Stats = map[string]Metrics{}
+		for k, m := range n.stats {
+			v.Stats[k] = m
+		}
+		local := v.Stats[n.id]
+		local.Seen = now()
+		v.Stats[n.id] = local
+		_, err := n.root()
+		v.HasRoot = err == nil
+		n.mu.Unlock()
+		v.TLS = n.tls.describe()
+		if pin := n.tls.pin(); pin != (Key{}) {
+			v.TLS += fmt.Sprintf(" · SHA-256 %x", pin[:])
+		}
+		v.Audit = slices.Clone(v.Audit)
+		slices.Reverse(v.Audit)
+		entries, _ := os.ReadDir(n.path("objects"))
+		for _, f := range entries {
+			if strings.HasSuffix(f.Name(), ".pub") {
+				v.Objects = append(v.Objects, strings.TrimSuffix(f.Name(), ".pub"))
+			}
+		}
+		if link != "" {
+			// Целые шесть пикселей на модуль сохраняют сетку для чтения PNG в приложении.
+			b, _ := qrcode.Encode(link, qrcode.Medium, -6)
+			v.QR = template.URL("data:image/png;base64," + base64.StdEncoding.EncodeToString(b))
+		}
+	}
+	if e := page.Execute(w, v); e != nil {
+		return
+	}
+}
+func (v view) Source(e Event) string { return v.source(e) }
+func (v view) Blocked(d Device) bool {
+	t := v.token(d.Token)
+	return d.Revoked || t == nil || t.Revoked || t.Until <= now()
+}
+func (v view) Label(tok string) string {
+	if t := v.token(tok); t != nil {
+		return t.Label
+	}
+	return ""
+}
+
+// У каждой панели отдельный пароль. При смене завершаются все её сеансы.
+func (p *panel) changePassword(r *http.Request, src string) bool {
+	select {
+	case p.slots <- struct{}{}:
+		defer func() { <-p.slots }()
+	default:
+		return false
+	}
+	password := r.PostForm.Get("new")
+	if len([]rune(password)) < 14 || !p.login(r) {
+		return false
+	}
+	n := p.n
+	salt := random()
+	hash := passwordHash(password, salt)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	old := n.data
+	n.data.Password, n.data.Salt = hash, salt
+	s := n.data.Network
+	if s.Manager == n.id {
+		s.Audit = slices.Clone(s.Audit)
+		s.record("администратор", "Смена пароля", src)
+		s.Revision++
+	}
+	if n.save(s) != nil {
+		n.data = old
+		return false
+	}
+	p.mu.Lock()
+	clear(p.sessions)
+	p.mu.Unlock()
+	return true
+}

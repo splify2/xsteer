@@ -1,6 +1,7 @@
 package conf
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/netip"
@@ -342,6 +343,15 @@ func render(c *Conf, s *Secrets) (string, error) {
 	fmt.Fprintf(&b, "Address = %d.%d.%d.%d/%d\n",
 		byte(c.Addr>>24), byte(c.Addr>>16), byte(c.Addr>>8), byte(c.Addr), c.AddrPlen)
 	if c.Provider {
+		if c.TokenLabel != "" && !strings.ContainsAny(c.TokenLabel, "\r\n") {
+			fmt.Fprintf(&b, "# XToken %s\n", c.TokenLabel)
+		}
+		// В ссылке устройства всего 2045 байт на профиль вместе с двумя цепочками.
+		if len(c.TLSCA) != 0 && len(c.SignedNodes) > 84+4*48 {
+			fmt.Fprintf(&b, "# XNodes64 %s\n", base64.StdEncoding.EncodeToString(c.SignedNodes))
+		} else if len(c.SignedNodes) > 0 {
+			fmt.Fprintf(&b, "# XNodesHex %x\n", c.SignedNodes)
+		}
 		if c.Transport != "" {
 			fmt.Fprintf(&b, "Transport = %s\n", c.Transport)
 		}
@@ -353,6 +363,9 @@ func render(c *Conf, s *Secrets) (string, error) {
 		}
 		if c.TLSName != "" {
 			fmt.Fprintf(&b, "TLSName = %s\n", c.TLSName)
+		}
+		if len(c.TLSCA) > 0 {
+			fmt.Fprintf(&b, "TLSCA = %s\n", base64.StdEncoding.EncodeToString(c.TLSCA))
 		}
 		if c.TLSCAFile != "" {
 			fmt.Fprintf(&b, "TLSCAFile = %s\n", c.TLSCAFile)

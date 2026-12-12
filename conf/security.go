@@ -2,6 +2,7 @@ package conf
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"io"
 	"os"
@@ -15,7 +16,13 @@ import (
 
 // ValidateTLS применяется и к профилям, созданным встраивающим кодом без Parse.
 func (c *Conf) ValidateTLS(role Role) error {
-	client := c.TLSName != "" || c.TLSCAFile != ""
+	client := c.TLSName != "" || c.TLSCAFile != "" || len(c.TLSCA) > 0
+	if len(c.TLSCA) > 0 {
+		ca, err := x509.ParseCertificate(c.TLSCA)
+		if c.TLSCAFile != "" || err != nil || !ca.IsCA {
+			return errors.New("TLSCA требует корневой сертификат и несовместим с TLSCAFile")
+		}
+	}
 	hub := c.TLSCertFile != "" || c.TLSKeyFile != ""
 	if !c.Provider {
 		if client || hub || c.TLSMode != "" || c.RevokedFile != "" {

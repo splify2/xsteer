@@ -360,6 +360,9 @@ func (c *Client) warnDrop(cnt *atomic.Uint64, at *atomic.Int64, msg string) {
 }
 
 func (c *Client) logf(f string, a ...any) {
+	if c.opt.Conf != nil && c.opt.Conf.Provider {
+		f, a = "%s", []any{conf.LogText(f, a...)}
+	}
 	if c.opt.Logf != nil {
 		c.opt.Logf(f, a...)
 		return
@@ -389,7 +392,7 @@ func newClient(opt Options) (*Client, error) {
 	if len(opt.Conf.Peers) != 1 {
 		return nil, errors.New("у пира ровно один хаб")
 	}
-	carrier, err := transport.NewClient(opt.Conf.TLSName, opt.Conf.TLSCAFile)
+	carrier, err := transport.NewClientWithCA(opt.Conf.TLSName, opt.Conf.TLSCAFile, opt.Conf.TLSCA)
 	if err != nil {
 		return nil, err
 	}

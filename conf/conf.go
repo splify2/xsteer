@@ -2,6 +2,7 @@ package conf
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"github.com/splify2/xsteer/provider"
@@ -72,6 +73,8 @@ type Peer struct {
 
 // Conf — всё, что можно печатать. Секретов здесь нет ни одного.
 type Conf struct {
+	TokenLabel   string
+	SignedNodes  []byte
 	LosslessPort int
 	ResolverPort int
 	ServiceDir   string
@@ -79,6 +82,7 @@ type Conf struct {
 	TLSMode      string // пусто и required требуют TLS; legacy — только явная совместимость
 	RevokedFile  string
 	TLSName      string // имя хаба в сертификате внешнего TLS; не SNI внутреннего Hello
+	TLSCA        []byte // корень X.509 в переносимом профиле ноды
 	TLSCAFile    string // отдельные корни X.509 клиента (PEM)
 	TLSCertFile  string // цепочка X.509 хаба (PEM)
 	TLSKeyFile   string // путь к ключу TLS хаба
@@ -131,7 +135,7 @@ var refused = []struct{ key, why string }{
 // чтения документации.
 var known = []string{
 	"PrivateKey", "Address", "MTU", "ListenPort", "SNI", "DNS",
-	"Transport", "TLSMode", "TLSName", "TLSCAFile", "TLSCertFile", "TLSKeyFile", "RevokedFile",
+	"Transport", "TLSMode", "TLSName", "TLSCA", "TLSCAFile", "LinkKbps", "TLSCertFile", "TLSKeyFile", "RevokedFile",
 	"PublicKey", "AllowedIPs", "Endpoint", "PersistentKeepalive",
 }
 
@@ -244,6 +248,19 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 
 	for i, rawLine := range raw {
 		lineNo := i + 1
+		if label, ok := strings.CutPrefix(rawLine, "# XToken "); ok && len(label) <= 64 {
+			c.TokenLabel = label
+		}
+		if v, ok := strings.CutPrefix(rawLine, "# XNodes64 "); ok && len(v) <= 624 {
+			if b, e := base64.StdEncoding.Strict().DecodeString(v); e == nil {
+				c.SignedNodes = b
+			}
+		}
+		if v, ok := strings.CutPrefix(rawLine, "# XNodesHex "); ok && len(v) <= 936 {
+			if b, e := hex.DecodeString(v); e == nil {
+				c.SignedNodes = b
+			}
+		}
 		line := strings.Trim(rawLine, " \t")
 		if line == "" || line[0] == '#' || line[0] == ';' {
 			continue
@@ -346,6 +363,12 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 					return nil, nil, fmt.Errorf("строка %d: TLSName требует одно имя хаба у клиента", lineNo)
 				}
 				c.TLSName = val
+			case ieq(key, "TLSCA"):
+				der, err := base64.StdEncoding.Strict().DecodeString(val)
+				if err != nil || len(der) == 0 || role != RoleSpoke || len(c.TLSCA) != 0 {
+					return nil, nil, fmt.Errorf("TLSCA требует один сертификат DER в base64 у клиента")
+				}
+				c.TLSCA = der
 			case ieq(key, "TLSCAFile"):
 				if role != RoleSpoke || c.TLSCAFile != "" {
 					return nil, nil, fmt.Errorf("TLSCAFile допускается один раз у клиента")

@@ -200,10 +200,11 @@ func local(t *testing.T, modern bool, options ...func(*conf.Conf)) stand {
 	release()
 	go func() {
 		done <- hub.Run(ctx, hub.Options{Conf: cfg, Sec: secret, NoTUN: true, StreamOnly: true, StreamPort: port, Logf: func(f string, a ...any) {
+			f = fmt.Sprintf(f, a...)
 			if strings.HasPrefix(f, "слушаю ") {
 				ready <- struct{}{}
 			} else if strings.HasPrefix(f, "слушатель ") {
-				failed <- fmt.Sprintf(f, a...)
+				failed <- f
 			}
 		}})
 	}()

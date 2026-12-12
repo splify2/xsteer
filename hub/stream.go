@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -323,6 +324,13 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		return
 	}
 	found := h.findPeer(hs.PeerStatic)
+	trust, rights := h.opt.Conf.Trust, uint16(0xffff)
+	if h.opt.Policy != nil && hs.Provider {
+		found, trust, rights = h.opt.Policy.Lookup(hs.PeerStatic)
+		if found >= len(h.opt.Conf.Peers) || rights == 0 {
+			return
+		}
+	}
 	services := hs.Provider && h.opt.Conf.ServiceDir != ""
 	if found < 0 && !services {
 		h.logf("поток с %s: пир %s не описан в конфигурации — отказ", peerAddr,
@@ -353,7 +361,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		own = c
 	}
 	var meter *xlink.Meter
-	if hs.Provider && found >= 0 && noise.SupportsPath(h.pathTrust()) {
+	if hs.Provider && found >= 0 && rights&provider.Link != 0 && noise.SupportsPath(trust) {
 		hs.PathFlag = noise.FlagPath
 	}
 	out, tx, rx, err := hs.ServerWrite(own)
@@ -397,10 +405,14 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		if services {
 			ch.Mask |= provider.Link | provider.Down
 		}
-		trust := h.opt.Conf.Trust
+		ch.Mask &= rights
 		if h.trust != nil {
-			var generation context.Context
-			trust, generation = h.trust.Snapshot()
+			current, generation := h.trust.Snapshot()
+			if h.opt.Policy == nil {
+				trust = current
+			} else if h.opt.Conf.RevokedFile != "" {
+				trust.Revoked = append(slices.Clone(trust.Revoked), current.Revoked...)
+			}
 			stopRevoked := context.AfterFunc(generation, func() { nc.Close() })
 			defer stopRevoked()
 		}
@@ -419,6 +431,16 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		if ch.Mode == noise.PathMode {
 			meter = &xlink.Meter{}
 		}
+		if h.opt.Policy != nil {
+			slot, _, allow := h.opt.Policy.Lookup(hs.PeerStatic)
+			need := ch.Mask
+			if ch.Mode == noise.PathMode {
+				need |= provider.Link
+			}
+			if slot != found || allow&need != need {
+				return
+			}
+		}
 		if ch.Mask != provider.Tun {
 			key := hs.PeerStatic
 			hs.Wipe()
@@ -426,6 +448,10 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 			sess := noise.NewSession(st, tx, rx, ch)
 			if ch.Mode == noise.ProbeMode || ch.Mode == noise.MeshMode {
 				h.servePath(ctx, nc, sess, key, outerUntil != 0, trust)
+				return
+			}
+			if ch.Mask == provider.Link && h.opt.Policy != nil {
+				h.opt.Policy.Link(sess, key)
 				return
 			}
 			if ch.Mask == provider.Lossless {
@@ -441,6 +467,9 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 			}
 			return
 		}
+		if h.opt.Policy != nil {
+			defer h.opt.Policy.Track()()
+		}
 		st.Until = ch.Until
 		packets, err = hs.NewTunPackets(nc, tx, rx, ch, func() { h.stats.dropped.Add(1) })
 		if err != nil {
@@ -455,6 +484,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 	if connID >= wire.ConnsMax {
 		connID = 0
 	}
+	peerKey := hs.PeerStatic
 	stamp := hs.Peer.Stamp
 	peerMTU := int(hs.Peer.MTU)
 	hs.Wipe()
@@ -499,7 +529,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 	// Ратчет эпох — на обоих направлениях и до первой записи данных, как и у пира.
 
 	h.logf("пир %s поднялся потоком с %s, MTU %d, шифр %s, ключи меняются каждые %d МиБ",
-		conf.KeyFP(h.opt.Conf.Peers[found].Pub), peerAddr, peerMTU, kind, noise.EpochBytes>>20)
+		conf.KeyFP(peerKey), peerAddr, peerMTU, kind, noise.EpochBytes>>20)
 
 	// Воркер на соединение: он нужен обработке кадров как хозяин буфера пересылки и очереди
 	// устройства. Заводить его на соединение дешевле, чем протаскивать эти две вещи параметрами
@@ -560,7 +590,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		activate()
 		if meter != nil && len(pt) > 0 && pt[0] == 2 {
 			req, id, e := readReport(pt)
-			if e != nil || h.replyPath(s, meter, req, rel, id) != nil {
+			if e != nil || h.replyPath(s, peerKey, meter, req, rel, id) != nil {
 				return
 			}
 			continue
