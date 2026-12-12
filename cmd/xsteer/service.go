@@ -40,6 +40,28 @@ func cmdService(a []string) error {
 		}
 		return e
 	}
+	if a[0] == "lossless" && len(a) == 3 {
+		n, e := strconv.ParseUint(a[2], 10, 16)
+		if e != nil || n == 0 {
+			return usage
+		}
+		cfg, sec, _, e := conf.LoadAny(a[1], conf.RoleSpoke)
+		if e != nil {
+			return e
+		}
+		defer sec.Wipe()
+		if !cfg.Provider || cfg.Transport == "tcp" {
+			return noise.ErrChannel
+		}
+		cfg.Transport = "quic"
+		nc, s, e := serviceConnect(cfg, sec, noise.Channel{Mask: provider.Lossless})
+		if e != nil {
+			return e
+		}
+		defer nc.Close()
+		defer s.Close()
+		return service.Lossless(context.Background(), s, nc, int(n), false)
+	}
 	if a[0] == "dns" && len(a) == 3 {
 		return dnsProxy(a[1], a[2])
 	}

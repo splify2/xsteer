@@ -46,6 +46,7 @@ func usage() {
     xsteer up <файл.conf|xs://…|-> [ключи]   поднять туннель (сторона, которая соединяется)
     xsteer hub <файл.conf> [ключи]   поднять хаб (сторона, которая слушает)
     xsteer ca                        ключи центра, выпуск, ротация и отзыв
+    xsteer lossless ПРОФИЛЬ ПОРТ     местный UDP для xlossless
     xsteer dns ПРОФИЛЬ ПОРТ          местный UDP для xdns
     xsteer enroll ПРОФИЛЬ НОВЫЙ      зарегистрировать устройство через xlink
     xsteer approve КАТАЛОГ КЛЮЧ ЦЕПОЧКА АДРЕС/ПРЕФИКС
@@ -115,7 +116,7 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
-	case "approve", "publish", "fetch", "enroll", "dns":
+	case "approve", "publish", "fetch", "enroll", "dns", "lossless":
 		err = cmdService(os.Args[1:])
 	case "ca":
 		err = cmdCA(os.Args[2:])

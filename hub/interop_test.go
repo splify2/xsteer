@@ -66,8 +66,11 @@ func TestInterop(t *testing.T) {
 	}
 	for _, proto := range []string{"tcp", "quic"} {
 		for _, side := range []string{"hub", "client"} {
-			for _, fault := range []string{"ok", "dns", "link", "pending", "down", "foreign", "revoke", "intermediate", "expired"} {
-				if proto == "quic" && fault != "ok" && fault != "down" && fault != "link" && fault != "dns" {
+			for _, fault := range []string{"ok", "dns", "loss", "link", "pending", "down", "foreign", "revoke", "intermediate", "expired"} {
+				if fault == "loss" && proto == "tcp" {
+					continue
+				}
+				if proto == "quic" && fault != "loss" && fault != "ok" && fault != "down" && fault != "link" && fault != "dns" {
 					continue
 				}
 				t.Run(proto+"/"+side+"/"+fault, func(t *testing.T) {
@@ -119,6 +122,26 @@ func TestInterop(t *testing.T) {
 									t.Fatal(e)
 								}
 							}
+						}
+					}
+					lossPort := 0
+					if fault == "loss" {
+						ch = noise.Channel{Mask: provider.Lossless}
+						args = []string{"loss", output}
+						if side == "client" {
+							l, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+							if e != nil {
+								t.Fatal(e)
+							}
+							defer l.Close()
+							lossPort = l.LocalAddr().(*net.UDPAddr).Port
+							go func() {
+								var b [1200]byte
+								n, addr, e := l.ReadFromUDP(b[:])
+								if e == nil {
+									l.WriteToUDP(b[:n], addr)
+								}
+							}()
 						}
 					}
 					resolverPort := 0
@@ -226,7 +249,29 @@ func TestInterop(t *testing.T) {
 						if e == nil {
 							defer s.Close()
 							nc.SetDeadline(time.Now().Add(4 * time.Second))
-							if fault == "dns" {
+							if fault == "loss" {
+								dg := nc.(noise.DatagramConn)
+								keys, err := s.Datagrams()
+								if err != nil {
+									t.Fatal(err)
+								}
+								defer keys.Close()
+								b, err := keys.Seal([]byte("test"))
+								if err != nil {
+									t.Fatal(err)
+								}
+								if err = dg.SendDatagram(b); err != nil {
+									t.Fatal(err)
+								}
+								b, err = dg.ReceiveDatagram(ctx)
+								if err != nil {
+									t.Fatal(err)
+								}
+								data, err := keys.Open(b)
+								if err != nil || string(data) != "test" {
+									t.Fatal("неверная датаграмма", err)
+								}
+							} else if fault == "dns" {
 								q := []byte{12, 34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'a', 0, 0, 1, 0, 1}
 								reply, err := service.Query(s, q)
 								if err != nil || len(reply) != 35 || reply[34] != 7 {
@@ -262,7 +307,7 @@ func TestInterop(t *testing.T) {
 						if e != nil {
 							t.Fatal(e)
 						}
-						hub := Hub{opt: Options{Conf: &conf.Conf{Provider: true, ResolverPort: resolverPort, Trust: remote.trust, Peers: []conf.Peer{{Pub: local.pub}}}, Sec: &conf.Secrets{Priv: remote.priv, HasPriv: true}}}
+						hub := Hub{opt: Options{Conf: &conf.Conf{Provider: true, ResolverPort: resolverPort, LosslessPort: lossPort, Trust: remote.trust, Peers: []conf.Peer{{Pub: local.pub}}}, Sec: &conf.Secrets{Priv: remote.priv, HasPriv: true}}}
 						if dir != "" {
 							hub.opt.Conf.ServiceDir = dir
 							hub.opt.Conf.Peers = nil
@@ -289,7 +334,7 @@ func TestInterop(t *testing.T) {
 							t.Fatal("заявка не дошла", err)
 						}
 					}
-					ok := fault == "ok" || dir != "" || fault == "dns"
+					ok := fault == "ok" || dir != "" || fault == "dns" || fault == "loss"
 					if ctx.Err() != nil || ok && (e != nil || runErr != nil) || !ok && e == nil {
 						t.Fatalf("C %v Go %v срок %v", e, runErr, ctx.Err())
 					}

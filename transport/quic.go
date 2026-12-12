@@ -23,7 +23,7 @@ import (
 const alpn = "xsteer/2"
 
 func config() *quic.Config {
-	return &quic.Config{MaxIncomingStreams: 1, MaxIncomingUniStreams: -1, HandshakeIdleTimeout: 4 * time.Second, MaxIdleTimeout: 30 * time.Second, MaxStreamReceiveWindow: 2 << 20, MaxConnectionReceiveWindow: 2 << 20}
+	return &quic.Config{EnableDatagrams: true, MaxIncomingStreams: 1, MaxIncomingUniStreams: -1, HandshakeIdleTimeout: 4 * time.Second, MaxIdleTimeout: 30 * time.Second, MaxStreamReceiveWindow: 2 << 20, MaxConnectionReceiveWindow: 2 << 20}
 }
 
 type conn struct {
@@ -121,3 +121,6 @@ func (l *Listener) Accept(ctx context.Context) (func(context.Context) (net.Conn,
 		return &conn{Stream: s, q: q}, nil
 	}, nil
 }
+
+func (c *conn) SendDatagram(p []byte) error                         { return c.q.SendDatagram(p) }
+func (c *conn) ReceiveDatagram(ctx context.Context) ([]byte, error) { return c.q.ReceiveDatagram(ctx) }

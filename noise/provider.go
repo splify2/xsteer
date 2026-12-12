@@ -33,7 +33,7 @@ func (c Channel) Valid() bool { return uint64(time.Now().Unix()) < c.Until }
 func (c Channel) allowed() bool {
 	switch c.Mode {
 	case 0:
-		return c.Mask == provider.Tun || c.Mask == provider.Link || c.Mask == provider.Down || c.Mask == provider.DNS
+		return c.Mask == provider.Tun || c.Mask == provider.Link || c.Mask == provider.Down || c.Mask == provider.DNS || c.Mask == provider.Lossless
 	case 1:
 		return c.Mask == provider.Link
 	case 2:

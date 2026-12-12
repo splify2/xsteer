@@ -72,6 +72,7 @@ type Peer struct {
 
 // Conf — всё, что можно печатать. Секретов здесь нет ни одного.
 type Conf struct {
+	LosslessPort int
 	ResolverPort int
 	ServiceDir   string
 	Transport    string
@@ -300,6 +301,12 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 
 		if inPeer == sectIface {
 			switch {
+			case ieq(key, "LosslessPort"):
+				port, e := strconv.ParseUint(val, 10, 16)
+				if role != RoleHub || e != nil || port == 0 || c.LosslessPort != 0 {
+					return nil, nil, fmt.Errorf("LosslessPort требует порт местной службы хаба")
+				}
+				c.LosslessPort = int(port)
 			case ieq(key, "ResolverPort"):
 				port, e := strconv.ParseUint(val, 10, 16)
 				if role != RoleHub || e != nil || port == 0 || c.ResolverPort != 0 {
@@ -466,7 +473,7 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 	}
 
 	// ---- проверки целого файла ----
-	if !c.Provider && (c.ResolverPort != 0 || c.ServiceDir != "" || c.Transport != "" || c.BrutalBPS != 0 || len(c.Trust.Chain) > 0 || len(c.Trust.Revoked) > 0) || c.Provider && role == RoleHub && len(c.Trust.Chain) == 0 {
+	if !c.Provider && (c.LosslessPort != 0 || c.ResolverPort != 0 || c.ServiceDir != "" || c.Transport != "" || c.BrutalBPS != 0 || len(c.Trust.Chain) > 0 || len(c.Trust.Revoked) > 0) || c.Provider && role == RoleHub && len(c.Trust.Chain) == 0 {
 		return nil, nil, provider.ErrCert
 	}
 	if !s.HasPriv {
