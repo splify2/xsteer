@@ -22,7 +22,7 @@ const (
 func (c *Client) watchNet(ctx context.Context) {
 	var have [4]byte
 	var had bool
-	if a, err := linkEgress(c.hub.addr); err == nil {
+	if a, err := c.streamEgress(ctx); err == nil {
 		have, had = a, true
 	}
 	t := time.NewTicker(netPoll)
@@ -33,7 +33,7 @@ func (c *Client) watchNet(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		a, err := linkEgress(c.hub.addr)
+		a, err := c.streamEgress(ctx)
 		now, ok := a, err == nil
 		if ok == had && now == have {
 			continue

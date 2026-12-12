@@ -83,6 +83,22 @@ func (j *streamJudge) dead(now, tx, rx int64) bool {
 	return tx > rx && now-rx-j.stall > link.DeadMS
 }
 
+// При полном туннеле обычный просмотр маршрута увидит сам Wintun.
+// Как и при наборе номера, спрашиваем про физический выход к порту хаба.
+// UDP connect без записи не посылает пакетов.
+func (c *Client) streamEgress(ctx context.Context) ([4]byte, error) {
+	if c.opt.DialControl == nil {
+		return linkEgress(c.hub.addr)
+	}
+	d := net.Dialer{Control: c.opt.DialControl}
+	nc, err := d.DialContext(ctx, "udp4", c.hub.str)
+	if err != nil {
+		return [4]byte{}, err
+	}
+	defer nc.Close()
+	return nc.LocalAddr().(*net.UDPAddr).AddrPort().Addr().As4(), nil
+}
+
 // streamSession поднимает соединение в режиме потока и работает до его обрыва.
 func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) error {
 	// Подписка на смену сети — ДО набора номера, как и в worker: смена, случившаяся во время
