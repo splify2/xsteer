@@ -8,6 +8,7 @@ require (
 	github.com/lxn/walk v0.0.0-20210112085537-c389da54e794
 	github.com/makiuchi-d/gozxing v0.1.1
 	github.com/mholt/acmez/v3 v3.1.4
+	github.com/miekg/dns v1.1.62
 	github.com/sagernet/gvisor v0.0.0-20260727.0-sing-box-mod.3
 	github.com/sagernet/quic-go v0.61.0-sing-box-mod.6
 	github.com/sagernet/sing-quic v0.7.1
@@ -29,7 +30,6 @@ require (
 	github.com/letsencrypt/challtestsrv v1.4.2 // indirect
 	github.com/lxn/win v0.0.0-20210218163916-a377121e959e // indirect
 	github.com/metacubex/utls v1.8.7 // indirect
-	github.com/miekg/dns v1.1.62 // indirect
 	github.com/sagernet/sing v0.9.0-beta.4 // indirect
 	go4.org/netipx v0.0.0-20220725152314-7e7bdc8411bf // indirect
 	golang.org/x/exp v0.0.0-20250911091902-df9299821621 // indirect
