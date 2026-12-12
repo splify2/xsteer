@@ -161,11 +161,18 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 	}
 	list := r[38+int(r[37]):]
 	index := r[36] & 0x3f
+	sniIndex := 0
 	if r[3] == '3' {
-		if len(list) == 0 || r[36]&63 != 0 {
+		if len(list) == 0 || r[36]&15 != 0 {
 			return nil, ErrAccess
 		}
 		index, list = list[0], list[1:]
+		if r[36]&0x20 != 0 {
+			if len(list) == 0 {
+				return nil, ErrAccess
+			}
+			sniIndex, list = int(list[0]), list[1:]
+		}
 	}
 	var ca []byte
 	if r[36]&0x40 != 0 {
@@ -192,6 +199,21 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 	sec := &conf.Secrets{HasPriv: true, Priv: [32]byte(key.Bytes())}
 	defer sec.Wipe()
 	cfg.TokenLabel, cfg.SignedNodes = label, list
+	if r[3] == '3' && r[36]&0x20 != 0 {
+		d, err := xlink.Verify(list, cfg.Trust, uint64(time.Now().Unix()))
+		if err != nil || sniIndex >= len(d.SNI) || sha256.Sum256(ca) != d.CAHash {
+			return nil, ErrAccess
+		}
+		cfg.SNI = d.SNI[sniIndex]
+		cfg.TLSName = cfg.SNI
+		mask := ^uint32(0) << (32 - d.Pool.Bits())
+		cfg.Peers[0].Allowed = []conf.Allowed{{Net: be.Uint32(d.Pool.Addr().AsSlice()), Mask: mask, Plen: d.Pool.Bits()}}
+		if r[36]&0x10 != 0 {
+			cfg.Peers[0].Allowed = []conf.Allowed{{}}
+		}
+	} else if list[3] == '4' {
+		return nil, ErrAccess
+	}
 	if target.Name != "" && hub.Name == "" {
 		return nil, ErrAccess
 	}
@@ -208,7 +230,9 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 			return nil, ErrAccess
 		}
 		cfg.Peers[0].Name = hub.Name
-		cfg.Peers[0].Allowed = []conf.Allowed{{Net: 0x0a4c0000, Mask: 0xfffe0000, Plen: 15}}
+		if cfg.SNI == "" {
+			cfg.Peers[0].Allowed = []conf.Allowed{{Net: 0x0a4c0000, Mask: 0xfffe0000, Plen: 15}}
+		}
 	}
 	if err := cfg.ValidateTLS(conf.RoleSpoke); err != nil {
 		return nil, ErrAccess

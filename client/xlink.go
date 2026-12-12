@@ -187,7 +187,7 @@ func (c *Client) change(ctx context.Context, m *monitor, ready chan<- *prepared)
 	dial := xlink.Dialer{Carrier: c.carrier, Priv: c.opt.Sec.Priv, Exit: m.home.Key, Trust: trust, SNI: cfg.SNI, Brutal: cfg.BrutalBPS, Control: c.dialControl}
 	forPath := func(p xlink.Path) xlink.Dialer {
 		d := dial
-		if p.Key != m.home.Key {
+		if p.Key != m.home.Key && len(m.list.SNI) == 0 {
 			d.Carrier = d.Carrier.ForPeer(p.Addr.Addr())
 		}
 		if d.Control == nil && !c.opt.Managed && c.opt.Routes && p.Addr.Addr() != m.home.Addr.Addr() {

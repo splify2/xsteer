@@ -2,6 +2,7 @@ package conf
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -569,7 +571,12 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 		}
 		if pe.Name != "" {
 			pe.Endpoint, pe.EndpointPort = n.Addr.Addr().String(), int(n.Addr.Port())
-			if c.TLSName == "@node" {
+			if len(d.SNI) > 0 {
+				if c.TLSName != "@node" || len(c.TLSCA) == 0 || sha256.Sum256(c.TLSCA) != d.CAHash || !slices.Contains(d.SNI, c.SNI) {
+					return nil, nil, provider.ErrCert
+				}
+				c.TLSName = c.SNI
+			} else if c.TLSName == "@node" {
 				c.TLSName = pe.Endpoint
 			}
 			c.Trust.Names = d.Names()

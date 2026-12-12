@@ -12,7 +12,7 @@ import (
 )
 
 const MaxNodes = 256
-const DirectoryMax = 84 + 1 + 247 + (48+1+63+24)*MaxNodes
+const DirectoryMax = 38 + 128*MaxSNI + 84 + 1 + 247 + (48+1+63+24)*MaxNodes
 
 type Node struct {
 	Name        string
@@ -25,6 +25,9 @@ type Node struct {
 	Rate, RTT   uint32
 }
 type Directory struct {
+	SNI        []string
+	CAHash     [32]byte
+	Pool       netip.Prefix
 	Start, End uint64
 	Nodes      []Node
 }
@@ -36,8 +39,22 @@ func (d Directory) Sign(sk ed25519.PrivateKey) ([]byte, error) {
 	b := be.AppendUint64([]byte("XSN2"), d.Start)
 	b = be.AppendUint64(b, d.End)
 	_, domain, named := provider.SplitName(d.Nodes[0].Name)
-	if named {
+	if len(d.SNI) > 0 {
+		if !named || !d.validPolicy() {
+			return nil, provider.ErrCert
+		}
+		b[3] = '4'
+		b = append(b, d.CAHash[:]...)
+		b = append(b, d.Pool.Addr().AsSlice()...)
+		b = append(b, byte(d.Pool.Bits()), byte(len(d.SNI)))
+		for _, name := range d.SNI {
+			b = append(b, byte(len(name)))
+			b = append(b, name...)
+		}
+	} else if named {
 		b[3] = '3'
+	}
+	if named {
 		b = append(b, byte(len(domain)))
 		b = append(b, domain...)
 	}
@@ -71,7 +88,7 @@ func (d Directory) Sign(sk ed25519.PrivateKey) ([]byte, error) {
 }
 func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 	var d Directory
-	if len(b) < 132 || len(b) > DirectoryMax || (string(b[:4]) != "XSN3" && string(b[:4]) != "XSN2") || t.Root == [32]byte{} || t.IsRevoked(t.Root) || !ed25519.Verify(t.Root[:], b[:len(b)-64], b[len(b)-64:]) {
+	if len(b) < 132 || len(b) > DirectoryMax || (string(b[:4]) != "XSN4" && string(b[:4]) != "XSN3" && string(b[:4]) != "XSN2") || t.Root == [32]byte{} || t.IsRevoked(t.Root) || !ed25519.Verify(t.Root[:], b[:len(b)-64], b[len(b)-64:]) {
 		return d, provider.ErrCert
 	}
 	d.Start, d.End = be.Uint64(b[4:]), be.Uint64(b[12:])
@@ -80,7 +97,23 @@ func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 	}
 	p := b[20 : len(b)-64]
 	domain := ""
-	if b[3] == '3' {
+	if b[3] == '4' {
+		d.CAHash = [32]byte(p)
+		d.Pool = netip.PrefixFrom(netip.AddrFrom4([4]byte(p[32:])), int(p[36]))
+		count := int(p[37])
+		p = p[38:]
+		for range count {
+			if len(p) < 2 || int(p[0])+1 >= len(p) {
+				return Directory{}, provider.ErrCert
+			}
+			d.SNI = append(d.SNI, string(p[1:1+int(p[0])]))
+			p = p[1+int(p[0]):]
+		}
+		if !d.validPolicy() {
+			return Directory{}, provider.ErrCert
+		}
+	}
+	if b[3] != '2' {
 		size := int(p[0])
 		if len(p) <= size+1 {
 			return Directory{}, provider.ErrCert
@@ -131,6 +164,9 @@ func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 		if !t.IsRevoked(n.Key) {
 			d.Nodes = append(d.Nodes, n)
 		}
+	}
+	if len(addresses) == 0 {
+		return Directory{}, provider.ErrCert
 	}
 	return d, nil
 }
@@ -220,7 +256,7 @@ func Choose(cur Path, paths []Path, base Quality, confirmed, home bool, shelf ui
 // UpdateDirectory добавляет замеры хаба по ключу, сохраняя исходный
 // порядок записей, включая локально отозванные. raw уже проверен Load.
 func UpdateDirectory(raw []byte, links map[ID]Report) []byte {
-	if len(raw) >= 132 && string(raw[:4]) == "XSN3" {
+	if len(raw) >= 132 && (string(raw[:4]) == "XSN3" || string(raw[:4]) == "XSN4") {
 		return raw
 	}
 	if len(raw) < 132 || len(raw) > DirectoryMax || (len(raw)-84)%48 != 0 {

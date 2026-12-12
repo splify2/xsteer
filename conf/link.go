@@ -347,7 +347,7 @@ func render(c *Conf, s *Secrets) (string, error) {
 			fmt.Fprintf(&b, "# XToken %s\n", c.TokenLabel)
 		}
 		// Большой каталог передаём в base64.
-		if len(c.SignedNodes) > 84+4*48 || len(c.SignedNodes) > 4 && c.SignedNodes[3] == '3' {
+		if len(c.SignedNodes) > 84+4*48 || len(c.SignedNodes) > 4 && c.SignedNodes[3] != '2' {
 			fmt.Fprintf(&b, "# XNodes64 %s\n", base64.StdEncoding.EncodeToString(c.SignedNodes))
 		} else if len(c.SignedNodes) > 0 {
 			fmt.Fprintf(&b, "# XNodesHex %x\n", c.SignedNodes)
@@ -363,7 +363,7 @@ func render(c *Conf, s *Secrets) (string, error) {
 		}
 		if c.TLSName != "" {
 			name := c.TLSName
-			if c.Peers[0].Name != "" && name == c.Peers[0].Endpoint {
+			if c.Peers[0].Name != "" && (name == c.Peers[0].Endpoint || len(c.SignedNodes) > 4 && c.SignedNodes[3] == '4') {
 				name = "@node"
 			}
 			fmt.Fprintf(&b, "TLSName = %s\n", name)

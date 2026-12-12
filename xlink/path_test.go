@@ -108,7 +108,7 @@ func TestDirectory(t *testing.T) {
 	trust := provider.Trust{Root: [32]byte(root)}
 	key := [32]byte{9}
 	node := Node{Key: key, Modes: 3, Addr: netip.MustParseAddrPort("192.0.2.1:443")}
-	d := Directory{1, 100, []Node{node}}
+	d := Directory{Start: 1, End: 100, Nodes: []Node{node}}
 	b, e := d.Sign(sk)
 	if e != nil {
 		t.Fatal(e)
@@ -174,7 +174,7 @@ func TestFrame(t *testing.T) {
 func TestLiveQuality(t *testing.T) {
 	root, sk, _ := ed25519.GenerateKey(rand.Reader)
 	a, b := [32]byte{1}, [32]byte{2}
-	d := Directory{1, 100, []Node{
+	d := Directory{Start: 1, End: 100, Nodes: []Node{
 		{Key: a, Addr: netip.MustParseAddrPort("192.0.2.1:443"), Modes: 1},
 		{Key: b, Addr: netip.MustParseAddrPort("192.0.2.2:443"), Modes: 2, Rate: 90000, RTT: 12000},
 	}}
@@ -271,5 +271,16 @@ func TestBookWindow(t *testing.T) {
 	book.Update(start.Add(time.Hour), ID{}, 1, Report{})
 	if book.order.Len() != 1 || book.sum != 1 {
 		t.Fatal("просроченные отчёты")
+	}
+}
+
+func TestSNIList(t *testing.T) {
+	for _, bad := range []string{"", "a.xst", "*.example", "010.1.1.1", "bad:80", "1..2", "a_b", "-aa", "1.2.3.400", "fe80::1%eth0"} {
+		if ValidSNI([]string{bad}) {
+			t.Errorf("принято %q", bad)
+		}
+	}
+	if !ValidSNI([]string{"example.org", "192.0.2.14", "2001:db8::1"}) || ValidSNI([]string{"a", "a"}) {
+		t.Fatal("список")
 	}
 }
