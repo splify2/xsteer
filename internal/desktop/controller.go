@@ -59,9 +59,13 @@ func (c *Controller) Ready(live *client.Client) {
 }
 func (c *Controller) Negotiated(i client.StreamInfo) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.status.Transport = i.Transport
 	c.status.Cipher = i.Cipher
+	c.mu.Unlock()
+	if i.Channel.Mask != 0 {
+		c.Logf("xsteer 2, %s, X25519 + ML-KEM-768, маска 0x%02x, хаб %s до %s",
+			i.Transport, i.Channel.Mask, conf.KeyFP(i.Channel.Peer.Key), date(i.Channel.Peer.End))
+	}
 }
 
 func (c *Controller) Logf(format string, args ...any) {

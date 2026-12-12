@@ -287,6 +287,9 @@ func TestВсеСлужбы(t *testing.T) {
 		if v.Service == "xlossless" && (v.Sent != 12 || v.Received != 12 || v.LossPercent != 0) {
 			t.Error(v)
 		}
+		if v.Service == "xtun" && (v.Sent != 261 || v.Received != 261 || v.LossPercent != 0 || v.MTU == 0) {
+			t.Error(v)
+		}
 		if (v.Service == "xtun" || v.Service == "xdown") && v.Mbps <= 0 {
 			t.Error(v)
 		}
@@ -424,6 +427,12 @@ func TestДваКлиентаЧерезХаб(t *testing.T) {
 	right, r := connectDevice(t, b)
 	if l.Snapshot().Transport != "quic" || r.Snapshot().Transport != "tcp" {
 		t.Fatal("транспорт")
+	}
+	for _, ctl := range []*Controller{l, r} {
+		log := strings.Join(ctl.Snapshot().Log, "\n")
+		if !strings.Contains(log, "ML-KEM-768") || strings.Contains(log, "PrivateKey") || strings.Contains(log, "test-token") {
+			t.Fatal("журнал рукопожатия")
+		}
 	}
 	for i, pair := range [][2]*memoryDevice{{left, right}, {right, left}} {
 		packet := []byte{0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 10, 77, 0, byte(7 + i), 10, 77, 0, byte(8 - i), 1, 2, 3, 4, 0, 8, 0, 0}

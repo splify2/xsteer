@@ -62,6 +62,9 @@ func (r Report) Text() string {
 		}
 		if v.Sent > 0 {
 			fmt.Fprintf(&b, "   ответов %d/%d", v.Received, v.Sent)
+			if v.Service == "xtun" {
+				fmt.Fprintf(&b, "   без подтверждения %.1f%%", v.LossPercent)
+			}
 		}
 		if v.Service == "xlossless" && v.Sent > 0 {
 			fmt.Fprintf(&b, "   джиттер %.2f мс   потери %.1f%%", v.JitterMs, v.LossPercent)
@@ -143,10 +146,13 @@ func (v *Result) tun(ctx context.Context, p Profile) error {
 	}
 	m, e := client.MeasureStream(ctx, client.Options{Conf: c, Sec: s, AESPreferred: true})
 	v.Sent, v.Received = m.Sent, m.Received
+	if v.Sent > 0 {
+		v.LossPercent = 100 * float64(v.Sent-v.Received) / float64(v.Sent)
+	}
 	v.RTTms = float64(m.RTT) / 1e6
 	v.Mbps = m.UploadMbps
 	v.MTU, v.Cipher, v.Mask = m.MTU, m.Cipher, m.Channel.Mask
-	v.Detail = "Отправка проб xtun, ответы в потоке"
+	v.Detail = "Пробы xtun вверх. Потери IP по потоку определить нельзя"
 	if m.Channel.Until != 0 {
 		v.Detail += fmt.Sprintf(". Хаб %s до %s", conf.KeyFP(m.Channel.Peer.Key), date(m.Channel.Peer.End))
 	}
@@ -330,8 +336,10 @@ func (v *Result) link(ctx context.Context, p Profile) error {
 	}
 	defer sec.Wipe()
 	v.Detail += fmt.Sprintf(". Получено запретов с учётом местных — %d", len(updated.Trust.Revoked))
-	_, e = updated.Trust.Local(sec.Priv, false, provider.Tun, uint64(time.Now().Unix()))
-	return e
+	if _, e = updated.Trust.Local(sec.Priv, false, provider.Tun, uint64(time.Now().Unix())); e != nil {
+		return e
+	}
+	return enroll
 }
 
 // Check не меняет профиль. Список отзыва применяется отдельной командой.
