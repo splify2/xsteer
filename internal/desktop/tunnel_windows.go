@@ -9,7 +9,6 @@ import (
 	"os"
 	"syscall"
 
-	"github.com/splify2/xsteer/client"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
 	"github.com/tailscale/wf"
@@ -84,11 +83,6 @@ func physical(network, address string, raw syscall.RawConn) error {
 	}
 	return control(network, address, raw)
 }
-
-type managedDevice struct{ tun.Device }
-
-// Сначала служба снимает маршруты и DNS. Затем закрывается сам адаптер.
-func (managedDevice) Close() error { return nil }
 
 func RunTunnel(ctx context.Context, p Profile, c *Controller) error {
 	cfg, sec, e := p.TunnelConfig()
@@ -193,5 +187,5 @@ func RunTunnel(ctx context.Context, p Profile, c *Controller) error {
 		defer stop()
 		c.Logf("Прокси выбранных приложений — SOCKS5 127.0.0.1:%d", ProxyPort)
 	}
-	return client.Run(ctx, client.Options{Conf: cfg, Sec: sec, Stream: true, Managed: true, GuardDefault: full, KillSwitch: p.Policy.Kill, Conns: 1, Devs: []tun.Device{managedDevice{dev}}, AESPreferred: true, DialControl: physical, Ready: c.Ready, Logf: c.Logf, Negotiated: c.Negotiated})
+	return c.runClient(ctx, cfg, sec, dev, full, p.Policy.Kill, physical)
 }

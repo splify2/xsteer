@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -22,6 +23,7 @@ import (
 	"github.com/splify2/xsteer/hub"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
+	"github.com/splify2/xsteer/tun"
 )
 
 func echo(t *testing.T, dns bool) int {
@@ -50,6 +52,7 @@ func echo(t *testing.T, dns bool) int {
 }
 
 type stand struct {
+	second Profile
 	p      Profile
 	dir    string
 	device [32]byte
@@ -57,12 +60,15 @@ type stand struct {
 }
 
 func (s stand) approve(t *testing.T, hours int) {
+	s.approveIP(t, hours, "10.77.0.7/24")
+}
+func (s stand) approveIP(t *testing.T, hours int, addr string) {
 	now := time.Now()
 	chain, e := (provider.Cert{Role: provider.Device, Rights: 31, Start: uint64(now.Unix() - 60), End: uint64(now.Add(time.Duration(hours) * time.Hour).Unix()), Key: s.device}).Sign(s.ca)
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e = service.Approve(s.dir, s.device, chain, "10.77.0.7/24"); e != nil {
+	if e = service.Approve(s.dir, s.device, chain, addr); e != nil {
 		t.Fatal(e)
 	}
 }
@@ -120,6 +126,19 @@ func local(t *testing.T, modern bool) stand {
 	device := Public(sec)
 	sec.Wipe()
 	cfg.Peers = []conf.Peer{{Pub: device, Allowed: []conf.Allowed{{Net: 0x0a4d0007, Mask: 0xffffffff, Plen: 32}}}}
+	var second Profile
+	if modern {
+		second, e = Import(t.Context(), "xsboot://"+ep+"?pk="+pk, pin, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		_, secondSec, e := second.Open()
+		if e != nil {
+			t.Fatal(e)
+		}
+		cfg.Peers = append(cfg.Peers, conf.Peer{Pub: Public(secondSec), Allowed: []conf.Allowed{{Net: 0x0a4d0008, Mask: 0xffffffff, Plen: 32}}})
+		secondSec.Wipe()
+	}
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	ready := make(chan struct{}, 2)
@@ -148,7 +167,7 @@ func local(t *testing.T, modern bool) stand {
 			t.Fatal("хаб не запустился")
 		}
 	}
-	return stand{p, dir, device, ca}
+	return stand{second, p, dir, device, ca}
 }
 
 func (s stand) register(t *testing.T) Profile {
@@ -285,6 +304,106 @@ func TestПроксиDNS(t *testing.T) {
 		reply := make([]byte, len(request))
 		if _, e = io.ReadFull(c, reply); e != nil || !service.Answer(q, reply[len(request)-len(q):]) {
 			t.Fatal(e)
+		}
+	}
+}
+
+// Устройство стенда хранит настоящие пакеты IPv4. Оба клиента идут через
+// тот же диспетчер и client.Run, что и служба с Wintun.
+type memoryDevice struct {
+	in, out chan []byte
+}
+
+func (d *memoryDevice) Name() string { return "xsmem" }
+func (d *memoryDevice) WaitRead(timeout time.Duration) (bool, error) {
+	if len(d.in) == 0 {
+		time.Sleep(min(timeout, 10*time.Millisecond))
+	}
+	return len(d.in) > 0, nil
+}
+func (d *memoryDevice) Read(b []byte) (int, error) {
+	select {
+	case p := <-d.in:
+		return copy(b, p), nil
+	default:
+		return 0, tun.ErrAgain
+	}
+}
+func (d *memoryDevice) Write(b []byte) (int, error) {
+	select {
+	case d.out <- append([]byte(nil), b...):
+		return len(b), nil
+	default:
+		return 0, tun.ErrAgain
+	}
+}
+func (d *memoryDevice) Flush() error { return nil }
+func (d *memoryDevice) Close() error {
+	panic("клиент закрыл устройство службы")
+}
+func (d *memoryDevice) SetMTU(int) error { return nil }
+
+func connectDevice(t *testing.T, p Profile) (*memoryDevice, *Controller) {
+	d := &memoryDevice{make(chan []byte, 1), make(chan []byte, 1)}
+	ctl := NewController(func(ctx context.Context, p Profile, c *Controller) error {
+		cfg, sec, e := p.TunnelConfig()
+		if e != nil {
+			return e
+		}
+		defer sec.Wipe()
+		return c.runClient(ctx, cfg, sec, d, false, false, nil)
+	})
+	if st := ctl.Handle(t.Context(), Command{"start", &p}); !st.Active {
+		t.Fatal(st)
+	}
+	t.Cleanup(func() { <-ctl.Stop() })
+	for end := time.Now().Add(4 * time.Second); time.Now().Before(end); {
+		if st := ctl.Snapshot(); st.Connected && st.MTU > 0 && st.Cipher != "" {
+			return d, ctl
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal(ctl.Snapshot())
+	return nil, nil
+}
+
+func TestДваКлиентаЧерезХаб(t *testing.T) {
+	st := local(t, true)
+	a := st.register(t)
+	b := st.second
+	_, s, e := b.Open()
+	if e != nil {
+		t.Fatal(e)
+	}
+	st.device = Public(s)
+	s.Wipe()
+	if _, e = b.Enroll(t.Context()); !errors.Is(e, service.Pending) {
+		t.Fatal(e)
+	}
+	st.approveIP(t, 1, "10.77.0.8/24")
+	b, e = b.Enroll(t.Context())
+	if e != nil {
+		t.Fatal(e)
+	}
+	b, e = b.SetTransport("tcp")
+	if e != nil {
+		t.Fatal(e)
+	}
+	left, l := connectDevice(t, a)
+	right, r := connectDevice(t, b)
+	if l.Snapshot().Transport != "quic" || r.Snapshot().Transport != "tcp" {
+		t.Fatal("транспорт")
+	}
+	for i, pair := range [][2]*memoryDevice{{left, right}, {right, left}} {
+		packet := []byte{0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 10, 77, 0, byte(7 + i), 10, 77, 0, byte(8 - i), 1, 2, 3, 4, 0, 8, 0, 0}
+		pair[0].in <- packet
+		select {
+		case got := <-pair[1].out:
+			if len(got) != len(packet) || got[8] != 63 || !bytes.Equal(got[12:], packet[12:]) {
+				t.Fatal(got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal(l.Snapshot(), r.Snapshot())
 		}
 	}
 }
