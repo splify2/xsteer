@@ -17,13 +17,14 @@ const maxAudit = 100000
 type indexes struct {
 	members, tokens, devices map[string]int
 	keys                     map[Key]int
+	revoked                  map[Key]bool
 }
 
 func (s *Network) reindex() error {
 	if len(s.Members) > xlink.MaxNodes || len(s.Devices) > conf.DeviceMax || len(s.Tokens) > maxTokens || len(s.Audit) > maxAudit || s.AuditHead < 0 || s.AuditHead >= maxAudit || len(s.Audit) < maxAudit && s.AuditHead != 0 {
 		return denied
 	}
-	ix := &indexes{make(map[string]int, len(s.Members)), make(map[string]int, len(s.Tokens)), make(map[string]int, len(s.Devices)), make(map[Key]int, len(s.Devices))}
+	ix := &indexes{make(map[string]int, len(s.Members)), make(map[string]int, len(s.Tokens)), make(map[string]int, len(s.Devices)), make(map[Key]int, len(s.Devices)), make(map[Key]bool)}
 	for i, m := range s.Members {
 		if _, ok := ix.members[m.ID]; ok {
 			return denied
@@ -53,8 +54,12 @@ func (s *Network) reindex() error {
 		if _, ok := ix.devices[d.ID]; ok {
 			return denied
 		}
-		if _, ok := ix.tokens[d.Token]; !ok {
+		ti, ok := ix.tokens[d.Token]
+		if !ok {
 			return denied
+		}
+		if d.Revoked || s.Tokens[ti].Revoked {
+			ix.revoked[d.Key] = true
 		}
 		ix.devices[d.ID] = i
 		ix.keys[d.Key] = i
@@ -123,13 +128,14 @@ func (s *Network) recent(start, end int) []Event {
 // Последовательность ревизий позволяет отличить повтор при сбое во время замены state.json.
 func (n *Node) archive(next Network) error {
 	old := &n.data.Network
-	if len(old.Audit) < maxAudit || next.Revision <= old.Revision {
+	if len(old.Audit) == 0 || next.Revision <= old.Revision+uint64(maxAudit-len(old.Audit)) {
 		return nil
 	}
-	count := min(next.Revision-old.Revision, uint64(maxAudit))
+	start := old.Revision + uint64(maxAudit-len(old.Audit))
+	count := min(next.Revision-start, uint64(len(old.Audit)))
 	var f *os.File
 	for i := uint64(0); i < count; i++ {
-		seq := old.Revision + i
+		seq := start + i
 		if f == nil || seq%maxAudit == 0 {
 			if f != nil {
 				if e := errors.Join(f.Sync(), f.Close()); e != nil {

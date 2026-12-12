@@ -143,11 +143,7 @@ func (n *Node) trust(s *Network) provider.Trust {
 	for _, m := range s.Members {
 		t.Names[m.Key] = m.Name
 	}
-	for _, d := range s.Devices {
-		if d.Revoked || s.token(d.Token) == nil || s.token(d.Token).Revoked {
-			t.Revoked = append(t.Revoked, d.Key)
-		}
-	}
+	t.RevokedDevices = s.index.revoked
 	if s.Revision == n.data.Network.Revision {
 		n.cached = &t
 	}
@@ -367,10 +363,13 @@ func (n *Node) syncOnce(ctx context.Context) error {
 	}
 	if len(data) > 0 {
 		next, err := decodeSnapshot(*s, data)
-		if err != nil || next.Domain != s.Domain || next.validate() != nil || !bytes.Equal(next.TLSCA, s.TLSCA) || next.Root != s.Root || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
+		// XSD3 описывает только событие, токен и устройство. Все поля
+		// членства взяты из уже проверенного локального снимка.
+		incremental := bytes.HasPrefix(data, []byte("XSD3"))
+		if err != nil || next.Domain != s.Domain || !incremental && next.validate() != nil || !bytes.Equal(next.TLSCA, s.TLSCA) || next.Root != s.Root || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
 			return denied
 		}
-		if e = n.persist(next, bytes.HasPrefix(data, []byte("XSD3"))); e != nil {
+		if e = n.persist(next, incremental); e != nil {
 			return e
 		}
 	}
@@ -650,7 +649,7 @@ func (n *Node) deviceLink(x *noise.Session, key Key, op byte, channel uint32, p 
 	switch {
 	case op == 5 && channel == 0 && len(p) == 0:
 		reply = 6
-		for _, k := range n.trust(s).Revoked {
+		for k := range s.index.revoked {
 			out = append(out, k[:]...)
 		}
 	case op == 7 && channel != 0 && len(p) == 72 && be.Uint32(p[40:]) <= 3 && be.Uint32(p[44:]) <= 100 && be.Uint32(p[32:]) <= 1000:

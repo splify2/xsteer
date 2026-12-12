@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/splify2/xsteer/provider"
@@ -26,6 +25,8 @@ type Node struct {
 type Directory struct {
 	Start, End uint64
 	Nodes      []Node
+	byKey      map[[32]byte]int
+	byName     map[string]int
 }
 
 func (d Directory) Sign(sk ed25519.PrivateKey) ([]byte, error) {
@@ -74,7 +75,6 @@ func (d Directory) Sign(sk ed25519.PrivateKey) ([]byte, error) {
 		} else if n.Name != "" || n.IPv4.IsValid() || n.IPv6.IsValid() || n.Tunnel.IsValid() {
 			return nil, provider.ErrCert
 		}
-
 	}
 	b = append(b, ed25519.Sign(sk, b)...)
 	_, e := Verify(b, provider.Trust{Root: [32]byte(sk[32:])}, d.Start)
@@ -83,7 +83,7 @@ func (d Directory) Sign(sk ed25519.PrivateKey) ([]byte, error) {
 func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 	var d Directory
 	fail := provider.ErrCert
-	if len(b) < 132 || len(b) > DirectoryMax || t.Root == [32]byte{} || slices.Contains(t.Revoked, t.Root) || !ed25519.Verify(t.Root[:], b[:len(b)-64], b[len(b)-64:]) {
+	if len(b) < 132 || len(b) > DirectoryMax || t.Root == [32]byte{} || t.IsRevoked(t.Root) || !ed25519.Verify(t.Root[:], b[:len(b)-64], b[len(b)-64:]) {
 		return d, fail
 	}
 	d.Start, d.End = be.Uint64(b[4:]), be.Uint64(b[12:])
@@ -110,10 +110,8 @@ func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 	keys := make(map[[32]byte]bool)
 	addrs := make(map[netip.AddrPort]bool)
 	names := make(map[string]bool)
-	revoked := make(map[[32]byte]bool, len(t.Revoked))
-	for _, k := range t.Revoked {
-		revoked[k] = true
-	}
+	d.byKey = make(map[[32]byte]int)
+	d.byName = make(map[string]int)
 	for len(p) > 0 {
 		if len(p) < 48 || len(addrs) >= MaxNodes {
 			return Directory{}, fail
@@ -155,7 +153,13 @@ func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 				}
 			}
 		}
-		if !revoked[n.Key] {
+		if !t.IsRevoked(n.Key) {
+			if _, ok := d.byKey[n.Key]; !ok {
+				d.byKey[n.Key] = len(d.Nodes)
+			}
+			if n.Name != "" {
+				d.byName[n.Name] = len(d.Nodes)
+			}
 			d.Nodes = append(d.Nodes, n)
 		}
 	}
@@ -174,6 +178,12 @@ func (d Directory) Bind(t *provider.Trust) {
 	}
 }
 func (d Directory) Named(name string) (Node, bool) {
+	if d.byName != nil {
+		if i, ok := d.byName[name]; ok {
+			return d.Nodes[i], true
+		}
+		return Node{}, false
+	}
 	for _, n := range d.Nodes {
 		if n.Name == name && name != "" {
 			return n, true
@@ -201,6 +211,12 @@ func Load(dir string, t provider.Trust) (Directory, []byte) {
 	return d, b
 }
 func (d Directory) Find(key [32]byte) (Node, bool) {
+	if d.byKey != nil {
+		if i, ok := d.byKey[key]; ok {
+			return d.Nodes[i], true
+		}
+		return Node{}, false
+	}
 	for _, n := range d.Nodes {
 		if n.Key == key {
 			return n, true

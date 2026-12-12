@@ -107,7 +107,7 @@ func TestDirectory(t *testing.T) {
 	trust := provider.Trust{Root: [32]byte(root)}
 	key := [32]byte{9}
 	node := Node{Key: key, Modes: 3, Addr: netip.MustParseAddrPort("192.0.2.1:443")}
-	d := Directory{1, 100, []Node{node}}
+	d := Directory{Start: 1, End: 100, Nodes: []Node{node}}
 	b, e := d.Sign(sk)
 	if e != nil {
 		t.Fatal(e)
@@ -173,7 +173,7 @@ func TestFrame(t *testing.T) {
 func TestLiveQuality(t *testing.T) {
 	root, sk, _ := ed25519.GenerateKey(rand.Reader)
 	a, b := [32]byte{1}, [32]byte{2}
-	d := Directory{1, 100, []Node{
+	d := Directory{Start: 1, End: 100, Nodes: []Node{
 		{Key: a, Addr: netip.MustParseAddrPort("192.0.2.1:443"), Modes: 1},
 		{Key: b, Addr: netip.MustParseAddrPort("192.0.2.2:443"), Modes: 2, Rate: 90000, RTT: 12000},
 	}}
