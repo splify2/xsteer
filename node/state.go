@@ -114,6 +114,8 @@ type local struct {
 	Network                         Network
 }
 type Node struct {
+	snapshot *snapshot
+	delta    []byte
 	cached   *provider.Trust
 	syncMu   sync.Mutex
 	active   int
@@ -301,6 +303,8 @@ func (n *Node) save(s Network) error {
 		e = write(n.path("state.json"), b)
 	}
 	if e == nil {
+		n.delta = difference(&n.data.Network, &s)
+		n.snapshot = nil
 		n.data = d
 		n.cached = nil
 	}
