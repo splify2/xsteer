@@ -580,7 +580,7 @@ func Run(ctx context.Context, opt Options) error {
 	if opt.Conf.ListenPort == 0 {
 		return errors.New("хабу нужен ListenPort")
 	}
-	if opt.Conf.TLSCertFile != "" {
+	if opt.Conf.TLSCertFile != "" || opt.Conf.GetCertificate != nil {
 		if opt.Decoy.Mode != "" || opt.Decoy.Dest != "" || opt.Decoy.FollowSNI {
 			return errors.New("внешний TLS несовместим с --decoy: расшифрованные записи не пересылаются")
 		}
@@ -588,6 +588,9 @@ func Run(ctx context.Context, opt Options) error {
 	carrier, err := transport.NewServer(opt.Conf.TLSCertFile, opt.Conf.TLSKeyFile)
 	if err != nil {
 		return err
+	}
+	if opt.Conf.GetCertificate != nil {
+		carrier = transport.ManagedServer(opt.Conf.GetCertificate)
 	}
 	h := &Hub{opt: opt, router: route.NewRouter(opt.Conf.Peers), carrier: carrier, trust: store}
 	if n := len(opt.Conf.Peers); n > conf.PeersMax {

@@ -2,15 +2,20 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/pem"
+	"github.com/splify2/xsteer/xlink"
 	"math/big"
 	"net"
+	"net/netip"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -26,7 +31,7 @@ func tunnelIssuer(root Key) (ed25519.PrivateKey, error) {
 }
 
 func (s *Network) issueTLS(root Key, m *Member) error {
-	if m.TLSPublic == (Key{}) || verifyKey(root) != s.Root {
+	if m.TLSPublic == (Key{}) || verifyKey(root) != s.Root || !xlink.ValidSNI(s.SNI) {
 		return denied
 	}
 	key, err := tunnelIssuer(root)
@@ -36,53 +41,182 @@ func (s *Network) issueTLS(root Key, m *Member) error {
 	defer clear(key)
 	now := time.Now()
 	if len(s.TLSCA) == 0 {
-		ca := &x509.Certificate{
-			SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "xnode TLS CA"},
-			IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true,
-			KeyUsage: x509.KeyUsageCertSign, NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(10, 0, 0),
-		}
+		ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "xnode TLS CA"}, IsCA: true, BasicConstraintsValid: true, MaxPathLen: 1, KeyUsage: x509.KeyUsageCertSign, NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(10, 0, 0)}
 		s.TLSCA, err = x509.CreateCertificate(rand.Reader, ca, ca, key.Public(), key)
 		if err != nil {
 			return err
 		}
 	}
 	ca, err := x509.ParseCertificate(s.TLSCA)
-	if err != nil {
-		return err
+	if err != nil || ca.MaxPathLenZero {
+		return denied
 	}
-	cert := &x509.Certificate{
-		IPAddresses: []net.IP{m.Address.Addr().AsSlice()},
-		KeyUsage:    x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		NotBefore: now.Add(-time.Hour), NotAfter: ca.NotAfter,
+	issuer := &x509.Certificate{Subject: pkix.Name{CommonName: "xnode " + m.ID}, IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true, KeyUsage: x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: now.Add(-5 * time.Minute), NotAfter: now.Add(30 * 24 * time.Hour), PermittedDNSDomainsCritical: true}
+	for _, name := range s.SNI {
+		if ip, err := netip.ParseAddr(name); err == nil {
+			issuer.PermittedIPRanges = append(issuer.PermittedIPRanges, &net.IPNet{IP: ip.AsSlice(), Mask: net.CIDRMask(ip.BitLen(), ip.BitLen())})
+		} else {
+			issuer.PermittedDNSDomains = append(issuer.PermittedDNSDomains, name)
+		}
 	}
-	m.TLSCert, err = x509.CreateCertificate(rand.Reader, cert, ca, ed25519.PublicKey(m.TLSPublic[:]), key)
+	if len(issuer.PermittedDNSDomains) == 0 {
+		issuer.ExcludedDNSDomains = []string{""}
+	}
+	if len(issuer.PermittedIPRanges) == 0 {
+		for _, cidr := range []string{"0.0.0.0/0", "::/0"} {
+			_, subnet, _ := net.ParseCIDR(cidr)
+			issuer.ExcludedIPRanges = append(issuer.ExcludedIPRanges, subnet)
+		}
+	}
+	m.TLSCert, err = x509.CreateCertificate(rand.Reader, issuer, ca, ed25519.PublicKey(m.TLSPublic[:]), key)
+	m.ServerName = s.SNI[0]
 	return err
 }
 
-func (m Member) verifyTLS(roots *x509.CertPool) error {
+func (m Member) verifyTLS(roots *x509.CertPool, names []string) error {
 	cert, err := x509.ParseCertificate(m.TLSCert)
 	if err != nil {
 		return err
 	}
 	pub, ok := cert.PublicKey.(ed25519.PublicKey)
-	if !ok || !bytes.Equal(pub, m.TLSPublic[:]) {
+	if !ok || !bytes.Equal(pub, m.TLSPublic[:]) || !cert.IsCA || !cert.MaxPathLenZero || cert.KeyUsage != x509.KeyUsageCertSign || !slices.Equal(cert.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}) || !cert.PermittedDNSDomainsCritical || m.ServerName != names[0] {
 		return denied
 	}
-	_, err = cert.Verify(x509.VerifyOptions{Roots: roots, DNSName: m.Address.Addr().String()})
+	actual := slices.Clone(cert.PermittedDNSDomains)
+	for _, ip := range cert.PermittedIPRanges {
+		ones, bits := ip.Mask.Size()
+		if ones != bits {
+			return denied
+		}
+		actual = append(actual, ip.IP.String())
+	}
+	if len(actual) != len(names) {
+		return denied
+	}
+	for _, name := range names {
+		if !slices.Contains(actual, name) {
+			return denied
+		}
+	}
+	_, err = cert.Verify(x509.VerifyOptions{Roots: roots})
 	return err
 }
 
-func (n *Node) installTLS(m Member) error {
-	if n.data.TLSPrivate == (Key{}) || m.TLSPublic != verifyKey(n.data.TLSPrivate) {
+type serverLeaves struct {
+	issuer []byte
+	renew  time.Time
+	leaves map[string]*tls.Certificate
+}
+
+func (n *Node) prepareTLS(s *Network) (*serverLeaves, error) {
+	m := s.member(n.id)
+	if m == nil || n.data.TLSPrivate == (Key{}) || m.TLSPublic != verifyKey(n.data.TLSPrivate) {
+		return nil, denied
+	}
+	now := time.Now()
+	if old := n.leaves.Load(); old != nil && bytes.Equal(old.issuer, m.TLSCert) && now.Before(old.renew) {
+		return old, nil
+	}
+	issuer, err := x509.ParseCertificate(m.TLSCert)
+	if err != nil {
+		return nil, err
+	}
+	set := &serverLeaves{issuer: m.TLSCert, leaves: make(map[string]*tls.Certificate), renew: now.Add(16 * time.Hour)}
+	var ips []net.IP
+	for _, name := range s.SNI {
+		if ip := net.ParseIP(name); ip != nil {
+			ips = append(ips, ip)
+		}
+	}
+	signer := signing(n.data.TLSPrivate)
+	defer clear(signer)
+	for _, name := range s.SNI {
+		tmpl := &x509.Certificate{KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: now.Add(-5 * time.Minute), NotAfter: now.Add(24 * time.Hour)}
+		if issuer.NotAfter.Before(tmpl.NotAfter) {
+			tmpl.NotAfter = issuer.NotAfter
+		}
+		if net.ParseIP(name) != nil {
+			// RFC 6066 §3. Все IP без server_name выбирают один лист по IP SAN.
+			if set.leaves[""] != nil {
+				set.leaves[name] = set.leaves[""]
+				continue
+			}
+			tmpl.IPAddresses = ips
+		} else {
+			tmpl.DNSNames = []string{name}
+		}
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, issuer, pub, signer)
+		if err != nil {
+			return nil, err
+		}
+		leaf, err := x509.ParseCertificate(der)
+		if err != nil {
+			return nil, err
+		}
+		pair := &tls.Certificate{Certificate: [][]byte{der, m.TLSCert}, PrivateKey: priv, Leaf: leaf}
+		set.leaves[name] = pair
+		if len(tmpl.IPAddresses) > 0 {
+			set.leaves[""] = pair
+		}
+	}
+	return set, nil
+}
+func (n *Node) certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	set := n.leaves.Load()
+	if set != nil {
+		if cert := set.leaves[strings.ToLower(hello.ServerName)]; cert != nil && time.Now().Before(cert.Leaf.NotAfter) {
+			return cert, nil
+		}
+	}
+	return nil, denied
+}
+func (s *Network) reissue(k Key, names []string) error {
+	if !xlink.ValidSNI(names) {
 		return denied
 	}
-	key, err := x509.MarshalPKCS8PrivateKey(signing(n.data.TLSPrivate))
-	if err != nil {
-		return err
+	s.SNI = names
+	for i := range s.Members {
+		if err := s.issueTLS(k, &s.Members[i]); err != nil {
+			return err
+		}
 	}
-	defer clear(key)
-	b := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: m.TLSCert})
-	b = append(b, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})...)
-	defer clear(b)
-	return write(n.path("hub.pem"), b)
+	for i, t := range s.Tokens {
+		if !slices.Contains(names, t.SNI) {
+			s.Tokens[i].SNI = names[0]
+		}
+	}
+	return s.sign(k)
+}
+func (n *Node) renewTLS(ctx context.Context) {
+	timer := time.NewTicker(time.Hour)
+	defer timer.Stop()
+	for {
+		n.mu.Lock()
+		s := &n.data.Network
+		m := s.member(n.id)
+		issuer, err := x509.ParseCertificate(m.TLSCert)
+		refresh := err == nil && time.Until(issuer.NotAfter) < 7*24*time.Hour && s.Manager == n.id && s.Main == n.id
+		if set, err := n.prepareTLS(s); err == nil {
+			n.leaves.Store(set)
+		}
+		n.mu.Unlock()
+		if refresh {
+			n.change("система", "Продление TLS", "", func(s *Network) error {
+				k, err := n.root()
+				if err != nil {
+					return err
+				}
+				return s.reissue(k, s.SNI)
+			})
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+	}
 }

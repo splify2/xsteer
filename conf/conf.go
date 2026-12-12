@@ -3,6 +3,7 @@ package conf
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -76,28 +77,29 @@ type Peer struct {
 
 // Conf — всё, что можно печатать. Секретов здесь нет ни одного.
 type Conf struct {
-	TokenLabel   string
-	SignedNodes  []byte
-	LosslessPort int
-	ResolverPort int
-	ServiceDir   string
-	Transport    string
-	TLSMode      string // пусто и required требуют TLS; legacy — только явная совместимость
-	RevokedFile  string
-	TLSName      string // имя хаба в сертификате внешнего TLS; не SNI внутреннего Hello
-	TLSCA        []byte // корень X.509 в переносимом профиле ноды
-	TLSCAFile    string // отдельные корни X.509 клиента (PEM)
-	TLSCertFile  string // цепочка X.509 хаба (PEM)
-	TLSKeyFile   string // путь к ключу TLS хаба
-	BrutalBPS    uint64
-	LinkKbps     uint32
-	Trust        provider.Trust
-	Provider     bool
-	Addr         uint32 // адрес внутри туннеля, хостовый порядок
-	AddrPlen     int
-	MTU          int // 0 — вывести из MTU канала
-	ListenPort   int // 0 — не слушать (пир)
-	SNI          string
+	GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error) `json:"-"`
+	TokenLabel     string
+	SignedNodes    []byte
+	LosslessPort   int
+	ResolverPort   int
+	ServiceDir     string
+	Transport      string
+	TLSMode        string // пусто и required требуют TLS; legacy — только явная совместимость
+	RevokedFile    string
+	TLSName        string // имя хаба в сертификате внешнего TLS; не SNI внутреннего Hello
+	TLSCA          []byte // корень X.509 в переносимом профиле ноды
+	TLSCAFile      string // отдельные корни X.509 клиента (PEM)
+	TLSCertFile    string // цепочка X.509 хаба (PEM)
+	TLSKeyFile     string // путь к ключу TLS хаба
+	BrutalBPS      uint64
+	LinkKbps       uint32
+	Trust          provider.Trust
+	Provider       bool
+	Addr           uint32 // адрес внутри туннеля, хостовый порядок
+	AddrPlen       int
+	MTU            int // 0 — вывести из MTU канала
+	ListenPort     int // 0 — не слушать (пир)
+	SNI            string
 	// DNS — серверы имён, которые встают на устройство туннеля. Пусто — не трогать резолвер.
 	//
 	// Нужны полному туннелю: без них запросы уходят серверу физического интерфейса (обычно это

@@ -152,7 +152,7 @@ func (h *Hub) streamServe(ctx context.Context, ln net.Listener) error {
 // «присланного у нас нет», и тогда проксировать нечего.
 func (h *Hub) streamStranger(nc net.Conn, hello []byte) {
 	h.stats.strangers.Add(1)
-	if h.opt.Conf.TLSCertFile != "" {
+	if h.opt.Conf.TLSCertFile != "" || h.opt.Conf.GetCertificate != nil {
 		// Это уже расшифрованный поток: закрываем, ничего не пересылая.
 		return
 	}

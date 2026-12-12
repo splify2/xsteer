@@ -120,7 +120,14 @@ func (h *Hub) pathDialer(key [32]byte, addr netip.AddrPort, trust provider.Trust
 	d := xlink.Dialer{Priv: h.opt.Sec.Priv, Exit: key, Trust: trust, SNI: c.SNI, Brutal: c.BrutalBPS}
 	if c.TLSMode != "legacy" {
 		var err error
-		d.Carrier, err = transport.NewClientWithCA(addr.Addr().String(), "", h.opt.PeerCA)
+		name := addr.Addr().String()
+		if h.opt.Policy != nil {
+			dir, _ := h.directory(trust)
+			if len(dir.SNI) > 0 {
+				name = dir.SNI[0]
+			}
+		}
+		d.Carrier, err = transport.NewClientWithCA(name, "", h.opt.PeerCA)
 		if err != nil {
 			return d, err
 		}

@@ -153,6 +153,9 @@ func TestNode(t *testing.T) {
 			var pool *x509.CertPool
 			var cert *x509.Certificate
 			if public {
+				if err := n.change("test", "sni", "", func(s *Network) error { k, _ := n.root(); return s.reissue(k, []string{"test.example", n.cfg.IP}) }); err != nil {
+					t.Fatal(err)
+				}
 				cert = pebble(t, n)
 				pool = x509.NewCertPool()
 				pool.AddCert(cert)

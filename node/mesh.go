@@ -373,7 +373,7 @@ func (n *Node) promote(target, source string) error {
 func (n *Node) hubOptions() hub.Options {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	c := &conf.Conf{Provider: true, TLSCertFile: n.path("hub.pem"), TLSKeyFile: n.path("hub.pem"), Trust: n.trust(&n.data.Network), ListenPort: n.cfg.Hub, ServiceDir: n.path("objects"), Transport: "auto", Addr: 0x0a4d0001, AddrPlen: 15, ResolverPort: n.cfg.Resolver, LosslessPort: n.cfg.Lossless}
+	c := &conf.Conf{Provider: true, GetCertificate: n.certificate, Trust: n.trust(&n.data.Network), ListenPort: n.cfg.Hub, ServiceDir: n.path("objects"), Transport: "auto", Addr: 0x0a4d0001, AddrPlen: 15, ResolverPort: n.cfg.Resolver, LosslessPort: n.cfg.Lossless}
 	// Слот не переиспользуется, пока могут жить прежние сессии.
 	if addr := n.data.Network.member(n.id).Tunnel; addr != [4]byte{} {
 		c.Addr = be.Uint32(addr[:])
@@ -411,6 +411,7 @@ func (n *Node) Run(ctx context.Context) error {
 		}
 		go n.tls.renew(ctx)
 	}
+	go n.renewTLS(ctx)
 	opt := n.hubOptions()
 	opt.ListenerFailed = func(e error) {
 		select {
@@ -488,7 +489,7 @@ func (n *Node) notify() {
 	wg.Wait()
 }
 func dialMember(ctx context.Context, m Member, ca []byte, timeout time.Duration) (net.Conn, error) {
-	carrier, err := transport.NewClientWithCA(m.Address.Addr().String(), "", ca)
+	carrier, err := transport.NewClientWithCA(m.ServerName, "", ca)
 	if err != nil {
 		return nil, err
 	}

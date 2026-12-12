@@ -231,7 +231,7 @@ func TestFullDirectoryTransfer(t *testing.T) {
 	}
 	defer key.Wipe()
 	last := list.Nodes[p.Selected]
-	if selected.Peers[0].Name != last.Name || selected.TLSName != last.Addr.Addr().String() || selected.Peers[0].Pub != last.Key {
+	if selected.Peers[0].Name != last.Name || selected.TLSName != list.SNI[0] || selected.Peers[0].Pub != last.Key {
 		t.Fatal("выбор последней ноды")
 	}
 	p.Nodes[p.Selected].Endpoint = last.Addr.String()

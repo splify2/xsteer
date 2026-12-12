@@ -151,3 +151,10 @@ func (s Server) WrapTCP(ln net.Listener) net.Listener {
 	}
 	return tls.NewListener(ln, s.cfg)
 }
+
+// ManagedServer использует один снимок сертификатов xnode для TCP и QUIC.
+func ManagedServer(get func(*tls.ClientHelloInfo) (*tls.Certificate, error)) Server {
+	cfg := strictTLS()
+	cfg.GetCertificate = get
+	return Server{cfg: cfg}
+}

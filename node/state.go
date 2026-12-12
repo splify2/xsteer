@@ -20,8 +20,10 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -49,6 +51,7 @@ func (c Config) address(port int) netip.AddrPort {
 }
 
 type Member struct {
+	ServerName     string
 	IPv4           [4]byte
 	IPv6           [16]byte
 	HasTunnel      bool
@@ -66,6 +69,7 @@ type Metrics struct {
 	Load, SyncRTT, RTT, Rate, Loss, Slow, Confidence int
 }
 type Grant struct {
+	SNI         string
 	NodeName    string
 	Label, Role string
 	Until       int64
@@ -93,6 +97,8 @@ type Event struct {
 	Source        []byte
 }
 type Network struct {
+	SNI           []string
+	Pool          netip.Prefix
 	index         index
 	Domain        string
 	Cursor        int
@@ -113,6 +119,7 @@ type local struct {
 	Network                         Network
 }
 type Node struct {
+	leaves   atomic.Pointer[serverLeaves]
 	packed   *snapshot
 	cached   provider.Trust
 	syncMu   sync.Mutex
@@ -164,7 +171,7 @@ func (s *Network) sign(k Key) error {
 	if verifyKey(k) != s.Root {
 		return denied
 	}
-	d := xlink.Directory{Start: uint64(now() - 60), End: uint64(time.Now().AddDate(1, 0, 0).Unix())}
+	d := xlink.Directory{SNI: s.SNI, Pool: s.Pool, CAHash: sha256.Sum256(s.TLSCA), Start: uint64(now() - 60), End: uint64(time.Now().AddDate(1, 0, 0).Unix())}
 	for _, m := range s.Members {
 		if !s.checkName(m) {
 			return denied
@@ -184,7 +191,7 @@ func (s *Network) validate() error {
 	}
 	d, e := xlink.Verify(s.Signed, provider.Trust{Root: s.Root}, uint64(now()))
 	list := d.Nodes
-	if e != nil || len(list) != len(s.Members) || s.member(s.Manager) == nil || s.member(s.Main) == nil {
+	if e != nil || !xlink.ValidSNI(s.SNI) || !slices.Equal(s.SNI, d.SNI) || d.Pool != s.Pool || d.CAHash != sha256.Sum256(s.TLSCA) || len(list) != len(s.Members) || s.member(s.Manager) == nil || s.member(s.Main) == nil {
 		return denied
 	}
 	ca, err := x509.ParseCertificate(s.TLSCA)
@@ -196,7 +203,7 @@ func (s *Network) validate() error {
 	for i, v := range list {
 		m := s.Members[i]
 		ca, err := (provider.Trust{Root: s.Root}).VerifyIssuer(m.Parent, uint64(now()))
-		if err != nil || ca.Key != m.Issuer || ca.Name != s.Domain || !s.checkName(m) || v.Name != m.Name || v.Tunnel != m.Tunnel || v.IPv4 != m.IPv4 || v.IPv6 != m.IPv6 || m.verifyTLS(roots) != nil || v.Key != m.Key || v.Addr != m.Address || m.ID != id(v.Key) {
+		if err != nil || ca.Key != m.Issuer || ca.Name != s.Domain || !s.checkName(m) || v.Name != m.Name || v.Tunnel != m.Tunnel || v.IPv4 != m.IPv4 || v.IPv6 != m.IPv6 || m.verifyTLS(roots, s.SNI) != nil || v.Key != m.Key || v.Addr != m.Address || m.ID != id(v.Key) {
 			return denied
 		}
 	}
@@ -266,6 +273,14 @@ func (n *Node) save(s Network) error {
 	if err := s.reindex(); err != nil {
 		return err
 	}
+	var leaves *serverLeaves
+	if n.web != nil && len(s.SNI) > 0 && s.Domain != "" {
+		var err error
+		leaves, err = n.prepareTLS(&s)
+		if err != nil {
+			return err
+		}
+	}
 	d := n.data
 	d.Network = s
 	b, e := json.Marshal(d)
@@ -274,6 +289,9 @@ func (n *Node) save(s Network) error {
 	}
 	if e == nil {
 		n.data = d
+		if leaves != nil {
+			n.leaves.Store(leaves)
+		}
 		n.packed = nil
 		n.cached = provider.Trust{}
 	}
@@ -377,7 +395,7 @@ func Open(c Config, join, pin string) (*Node, error) {
 			if c.Domain == "" {
 				c.Domain = "local"
 			}
-			s = Network{Domain: c.Domain, Revision: 1, Root: verifyKey(k), Manager: n.id, Main: n.id, AuditKey: random()}
+			s = Network{SNI: []string{c.IP}, Pool: netip.MustParsePrefix("10.77.0.0/16"), Domain: c.Domain, Revision: 1, Root: verifyKey(k), Manager: n.id, Main: n.id, AuditKey: random()}
 			if e = s.add(n.member(), k); e != nil {
 				return nil, e
 			}
@@ -405,9 +423,19 @@ func Open(c Config, join, pin string) (*Node, error) {
 	m := s.member(n.id)
 	// В старом томе одиночной ноды все необходимые ключи есть локально.
 	// Чужие ключи TLS для уже работающей группы здесь выпускать нельзя.
+	legacyTLS := len(s.SNI) == 0
+	if legacyTLS {
+		old, err := xlink.Verify(s.Signed, provider.Trust{Root: s.Root}, uint64(now()))
+		if err != nil || len(old.Nodes) != 1 || len(s.Members) != 1 || m == nil || s.Main != n.id || old.Nodes[0].Key != m.Key || old.Nodes[0].Addr != m.Address || old.Nodes[0].Name != m.Name || len(old.SNI) != 0 {
+			return nil, denied
+		}
+		s.SNI = []string{c.IP}
+		s.Pool = netip.MustParsePrefix("10.76.0.0/15")
+		s.TLSCA = nil
+	}
 	upgrade := len(s.TLSCA) == 0
 	if upgrade {
-		if m == nil || len(s.Members) != 1 || s.Main != n.id || n.data.TLSPrivate != (Key{}) {
+		if m == nil || len(s.Members) != 1 || s.Main != n.id {
 			return nil, errors.New("для прежней группы нод нужна повторная регистрация с TLS")
 		}
 		root, err := n.root()
@@ -433,6 +461,12 @@ func Open(c Config, join, pin string) (*Node, error) {
 		}
 		upgrade = true
 	}
+	if upgrade {
+		root, err := n.root()
+		if err != nil || s.reissue(root, s.SNI) != nil {
+			return nil, denied
+		}
+	}
 	if c.Domain != "" && c.Domain != s.Domain {
 		return nil, errors.New("нельзя менять домен созданной сети")
 	}
@@ -442,9 +476,11 @@ func Open(c Config, join, pin string) (*Node, error) {
 	if n.tls, e = certificates(c); e != nil {
 		return nil, e
 	}
-	if e = n.installTLS(*m); e != nil {
-		return nil, e
+	set, err := n.prepareTLS(s)
+	if err != nil {
+		return nil, err
 	}
+	n.leaves.Store(set)
 	if upgrade {
 		if e = n.save(*s); e != nil {
 			return nil, e
@@ -458,6 +494,12 @@ func (n *Node) issue(g Grant, pin, source string) (string, error) {
 	var link string
 	e := n.change("администратор", "Выпуск приглашения · "+g.Label, source, func(s *Network) error {
 		if len(s.Tokens) >= maxTokens || len(g.Nodes) > xlink.MaxNodes || g.Label == "" || len(g.Label) > 64 || !utf8.ValidString(g.Label) || strings.IndexFunc(g.Label, unicode.IsControl) >= 0 || g.Until <= now() || g.Until > now()+365*86400 || g.Limit < 1 || g.Limit > 32 || g.Rights > 31 {
+			return denied
+		}
+		if g.SNI == "" {
+			g.SNI = s.SNI[0]
+		}
+		if !slices.Contains(s.SNI, g.SNI) {
 			return denied
 		}
 		kind := byte(invite.Bootstrap)
@@ -560,9 +602,9 @@ func (n *Node) register(raw, key Key, source string) ([]byte, error) {
 		for i, m := range s.Members {
 			if s.allows(t, m.ID) && (m.ID == n.id || now()-n.stats[m.ID].Seen < 12) {
 				out = append([]byte("XSB3"), s.Root[:]...)
-				out = append(out, flags|0x40, byte(len(t.Label)))
+				out = append(out, flags|0x60, byte(len(t.Label)))
 				out = append(out, t.Label...)
-				out = append(out, byte(i))
+				out = append(out, byte(i), byte(max(0, slices.Index(s.SNI, t.SNI))))
 				out = be.AppendUint16(out, uint16(len(s.TLSCA)))
 				out = append(out, s.TLSCA...)
 				out = append(out, s.Signed...)

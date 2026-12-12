@@ -246,6 +246,19 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 	if op == "promote" && f("confirm") == "yes" {
 		return "", n.promote(key, src)
 	}
+	if op == "sni" {
+		names := strings.Fields(strings.ToLower(f("names")))
+		return "", n.change("администратор", "Обновление SNI", src, func(s *Network) error {
+			if s.Main != n.id || len(s.Members) > 1 && !slices.Contains(names, s.SNI[0]) {
+				return denied
+			}
+			k, err := n.root()
+			if err != nil {
+				return err
+			}
+			return s.reissue(k, names)
+		})
+	}
 	if op == "issue" {
 		var rights uint16
 		for _, v := range r.PostForm["rights"] {
@@ -261,7 +274,7 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 		default:
 			return "", denied
 		}
-		return n.issue(Grant{NodeName: f("node_label"), Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
+		return n.issue(Grant{SNI: f("sni"), NodeName: f("node_label"), Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
 	}
 	actions := map[string]string{"revoke": "Отзыв токена", "ban": "Отзыв устройства", "approve": "Одобрение заявки", "transfer": "Передача управления", "rotate": "Ротация издателя", "main": "Назначение главной ноды", "publish": "Публикация xdown", "remove": "Удаление публикации"}
 	if actions[op] == "" || len(key) > 64 || strings.Trim(key, "0123456789abcdef") != "" {
