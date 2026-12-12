@@ -37,3 +37,11 @@ func TestЛокальныеПути(t *testing.T) {
 		t.Fatal("правила имён")
 	}
 }
+
+func TestПутиДляWFP(t *testing.T) {
+	r := Rules{Only, []string{"test.exe", `D:\idle.exe`}, true}
+	paths := r.Paths([]Process{{1, 0, 10, `C:\Test.exe`}, {2, 1, 11, `C:\child.exe`}, {3, 0, 9, `C:\test.exe`}, {4, 0, 33, `C:\outside.exe`}})
+	if len(paths) != 3 || paths[0] != r.Apps[1] || paths[2] != `C:\child.exe` {
+		t.Fatal(paths)
+	}
+}

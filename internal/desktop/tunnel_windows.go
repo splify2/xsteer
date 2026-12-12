@@ -112,6 +112,9 @@ func RunTunnel(ctx context.Context, p Profile, c *Controller) error {
 	if e != nil {
 		return e
 	}
+	if p.Policy.Mode != "" {
+		return runApps(ctx, c, p, cfg, sec, dev, uint64(luid), exe, ep)
+	}
 	fw, e := wf.New(&wf.Options{Name: "xsteer", Dynamic: true})
 	if e != nil {
 		return fmt.Errorf("WFP — %w", e)

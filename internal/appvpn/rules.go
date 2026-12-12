@@ -88,3 +88,33 @@ func (r Rules) Route(pid uint32, lookup Lookup) Action {
 	}
 	return Direct
 }
+
+// Paths раскрывает имена и потомков для WFP, которому нужен полный путь.
+// Указанный явно EXE защищён и до первого запуска.
+func (r Rules) Paths(processes []Process) []string {
+	var paths []string
+	add := func(path string) {
+		for _, prev := range paths {
+			if strings.EqualFold(path, prev) {
+				return
+			}
+		}
+		paths = append(paths, path)
+	}
+	for _, path := range r.Apps {
+		if ValidEXE(path, false) {
+			add(path)
+		}
+	}
+	index := make(map[uint32]Process, len(processes))
+	for _, p := range processes {
+		index[p.PID] = p
+	}
+	lookup := func(pid uint32) (Process, bool) { p, ok := index[pid]; return p, ok }
+	for _, p := range processes {
+		if r.Selected(p, lookup) && ValidEXE(p.Path, false) {
+			add(p.Path)
+		}
+	}
+	return paths
+}

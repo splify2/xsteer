@@ -66,6 +66,10 @@ func (r *resolver) query(ctx context.Context, q []byte) []byte {
 // StartDNS проверяет доступность защищённого канала до настройки интерфейса.
 // Возвращённая функция дожидается закрытия обоих слушателей и ключей.
 func StartDNS(parent context.Context, p Profile, ctl Control, addr string) (func(), error) {
+	return startDNS(parent, addr, &resolver{p: p, ctl: ctl, cache: service.Cache{}})
+}
+
+func startDNS(parent context.Context, addr string, r *resolver) (func(), error) {
 	ctx, cancel := context.WithCancel(parent)
 	udp, e := net.ListenPacket("udp4", addr)
 	if e != nil {
@@ -78,8 +82,8 @@ func StartDNS(parent context.Context, p Profile, ctl Control, addr string) (func
 		cancel()
 		return nil, e
 	}
-	r := resolver{p: p, ctl: ctl, cache: service.Cache{}}
-	r.ch, e = p.connect(ctx, noise.Channel{Mask: provider.DNS}, ctl)
+
+	r.ch, e = r.p.connect(ctx, noise.Channel{Mask: provider.DNS}, r.ctl)
 	if e != nil {
 		udp.Close()
 		tcp.Close()
