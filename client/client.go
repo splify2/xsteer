@@ -115,6 +115,11 @@ type Options struct {
 	// наружу ничего не отдаёт. Встраивающему это нужно для двух вещей — двигать поколение сети
 	// (NetChanged) и снимать состояние (StateNow) без файла на диске.
 	Ready func(*Client)
+	// Для внешнего владельца устройства. Сокеты обходят туннель, а сторож
+	// включает уже подготовленный маршрут только после ответа хаба.
+	DialControl  func(string, string, syscall.RawConn) error
+	GuardDefault bool
+	Negotiated   func(StreamInfo)
 	// NoBatch — не собирать кадры в одну запись и не разрезать записи между сегментами.
 	//
 	// Нужно ровно для одного: разговора с хабом на C, который ни пачек, ни сборки пока не умеет.
@@ -126,11 +131,13 @@ type Options struct {
 
 // Client — поднятый туннель.
 type Client struct {
-	retryUDP [wire.ConnsMax]time.Time
-	opt      Options
-	hub      hubInfo
-	devs     []tun.Device
-	guard    *link.Guard
+	probe     *Measurement
+	defaultUp atomic.Bool
+	retryUDP  [wire.ConnsMax]time.Time
+	opt       Options
+	hub       hubInfo
+	devs      []tun.Device
+	guard     *link.Guard
 
 	// dialControl — хук, привязывающий НАШ сокет к физическому интерфейсу, чтобы соединение к
 	// хабу не уходило в туннель. nil означает «привязки нет»: либо система её не требует
@@ -354,7 +361,7 @@ func Run(ctx context.Context, opt Options) error {
 	if len(opt.Conf.Peers) != 1 {
 		return errors.New("у пира ровно один хаб")
 	}
-	c := &Client{opt: opt}
+	c := &Client{opt: opt, dialControl: opt.DialControl}
 	p := &opt.Conf.Peers[0]
 	ip, err := parseIP4(p.Endpoint)
 	if err != nil {
@@ -502,6 +509,13 @@ func Run(ctx context.Context, opt Options) error {
 			}
 		}
 	} else {
+		if opt.GuardDefault {
+			c.wg.Add(1)
+			go func() {
+				defer c.wg.Done()
+				c.routeGuard(ctx, name)
+			}()
+		}
 		if got := tun.DevMTU(name); got > 0 {
 			mtu = c.devMTU(name, got)
 		}
@@ -710,6 +724,7 @@ func (c *Client) routeGuard(ctx context.Context, name string) {
 				retryAfter = now + guardBackoff.Milliseconds()
 				continue
 			}
+			c.defaultUp.Store(true)
 			state, trialStart, txAt, rxAt = stTrial, now, tx, rx
 			c.logf("%s: хаб отвечает — пробую увести маршрут по умолчанию в туннель "+
 				"(испытание %d с)", name, int(guardTrial.Seconds()))
@@ -736,6 +751,7 @@ func (c *Client) routeGuard(ctx context.Context, name string) {
 					"держит маршрут: трафик наружу НЕ идёт", name, int(guardTrial.Seconds()))
 				continue
 			}
+			c.defaultUp.Store(false)
 			tun.DefaultRouteDown(name)
 			state, retryAfter = stWait, now+guardBackoff.Milliseconds()
 			lastQuiet = now
@@ -765,6 +781,7 @@ func (c *Client) routeGuard(ctx context.Context, name string) {
 				}
 				continue
 			}
+			c.defaultUp.Store(false)
 			tun.DefaultRouteDown(name)
 			state, retryAfter = stWait, now+guardBackoff.Milliseconds()
 			lastQuiet = now

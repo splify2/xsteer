@@ -114,6 +114,9 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 		return err
 	}
 	defer nc.Close()
+	// Отмена должна будить и чтение рукопожатия до запуска streamWatch.
+	stopDial := context.AfterFunc(ctx, func() { nc.Close() })
+	defer stopDial()
 	if tc, ok := nc.(*net.TCPConn); ok {
 		// Без задержки Нейгла: мелкий кадр (внутреннее подтверждение, проба, keepalive) не должен
 		// ждать, пока наберётся сегмент. Задержка здесь стоила бы кругов внутреннему TCP.
@@ -141,8 +144,9 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 		return err
 	}
 	tx, rx := hres.tx, hres.rx
+	var ch noise.Channel
 	if hs.Provider {
-		ch := noise.Channel{Mask: 1}
+		ch.Mask = 1
 		tx, rx, err = hs.Upgrade(st, tx, rx, c.opt.Conf.Trust, false, &ch)
 		if err != nil {
 			return err
@@ -170,6 +174,20 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 	rx.EnableEpochs()
 	c.logf("соединение %d: рукопожатие прошло, шифр %s, MTU %d (поток), ключи меняются каждые %d МиБ",
 		id, tx.Kind(), mtu, noise.EpochBytes>>20)
+	info := StreamInfo{Transport: "tcp", Cipher: tx.Kind().String(), MTU: mtu, Channel: ch}
+	if _, ok := nc.(noise.DatagramConn); ok {
+		info.Transport = "quic"
+	}
+	if c.opt.Negotiated != nil {
+		c.opt.Negotiated(info)
+	}
+	if c.probe != nil {
+		c.probe.StreamInfo = info
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = nc.SetDeadline(deadline)
+		}
+		return c.probe.measure(st, tx, rx)
+	}
 	if id == 0 {
 		c.applyMTU(dev, dev.Name(), mtu, "согласовано в рукопожатии (поток)")
 	}
