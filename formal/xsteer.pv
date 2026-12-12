@@ -1,0 +1,132 @@
+(* xsteer 2, certified mode. Public network, unbounded sessions.
+   XSC2 device, XSC3 scoped issuer and hub. Abstract validity and rights
+   into a single current epoch and the requested service xtun. *)
+free net:channel.
+free device,hub,issuer,domain,alpha,beta,xtun,version,epoch:bitstring.
+free ci,cr,confirmI,confirmR,trafficI,trafficR:bitstring.
+free testI,testR:bitstring [private].
+fun vk(bitstring):bitstring.
+fun sign(bitstring,bitstring):bitstring.
+reduc forall x:bitstring,s:bitstring; check(sign(x,s),vk(s)) = x.
+fun pub(bitstring):bitstring.
+fun dh(bitstring,bitstring):bitstring.
+equation forall a:bitstring,b:bitstring; dh(pub(a),b)=dh(pub(b),a).
+fun seal(bitstring,bitstring,bitstring):bitstring.
+reduc forall m:bitstring,k:bitstring,a:bitstring; openrec(seal(m,k,a),k,a)=m.
+fun ek(bitstring):bitstring.
+fun encap(bitstring,bitstring):bitstring.
+fun shared(bitstring,bitstring):bitstring.
+reduc forall d:bitstring,r:bitstring; decap(encap(ek(d),r),d)=shared(ek(d),r).
+fun hash(bitstring):bitstring.
+fun mix(bitstring,bitstring):bitstring.
+fun split(bitstring,bitstring):bitstring.
+fun extract(bitstring,bitstring,bitstring,bitstring):bitstring.
+
+event registered(bitstring,bitstring).
+event clientProof(bitstring,bitstring,bitstring,bitstring).
+event hubProof(bitstring,bitstring,bitstring,bitstring).
+event acceptC(bitstring,bitstring,bitstring,bitstring).
+event acceptH(bitstring,bitstring,bitstring,bitstring).
+event keyUse(bitstring).
+query attacker(testI).
+query attacker(testR).
+query k:bitstring; event(keyUse(k)) && attacker(k).
+query u:bitstring,h:bitstring,n:bitstring,t:bitstring;
+ inj-event(acceptC(u,h,n,t)) ==> inj-event(hubProof(u,h,n,t)).
+query u:bitstring,h:bitstring,n:bitstring,t:bitstring;
+ inj-event(acceptH(u,h,n,t)) ==> inj-event(clientProof(u,h,n,t)).
+query u:bitstring,h:bitstring,n:bitstring,t:bitstring;
+ event(acceptC(u,h,n,t)) ==> event(registered(n,h)).
+(* Reachability controls. Expect the negated queries to be false. *)
+query u:bitstring,h:bitstring,n:bitstring,t:bitstring; event(acceptC(u,h,n,t)).
+query u:bitstring,h:bitstring,n:bitstring,t:bitstring; event(acceptH(u,h,n,t)).
+
+let client(sk:bitstring,root:bitstring,own:bitstring,want:bitstring) =
+ in(net,catalog:bitstring);
+ let (=domain,=epoch,=want,h:bitstring) = check(catalog,root) in
+ new x:bitstring;
+ let e=pub(x) in
+ let es=dh(h,x) in
+ let ss=dh(h,sk) in
+ let a=seal(pub(sk),es,(version,h,e)) in
+ let first=(e,a,seal(xtun,mix(es,ss),a)) in
+ out(net,first);
+ in(net,(f:bitstring,fin:bitstring));
+ let ck=mix(mix(mix(es,ss),dh(f,x)),dh(f,sk)) in
+ let ik=hash((version,h,first,f)) in
+ let =ik=openrec(fin,split(ck,cr),cr) in
+ out(net,seal(ik,split(ck,ci),ci));
+ new dk:bitstring;
+ let offer=(version,xtun,ek(dk),own) in
+ out(net,seal(offer,split(ck,ci),ik));
+ in(net,response:bitstring);
+ let reply=openrec(response,split(ck,cr),ik) in
+ let (=version,=xtun,ct:bitstring,(parent:bitstring,leaf:bitstring))=reply in
+ let (=issuer,=domain,=epoch,=xtun,ca:bitstring)=check(parent,root) in
+ let (=hub,=domain,=epoch,=xtun,=want,=h)=check(leaf,ca) in
+ let secret=decap(ct,dk) in
+ let t=hash((ik,offer,reply)) in
+ let k=extract(ck,version,secret,t) in
+ event clientProof(pub(sk),h,want,t);
+ out(net,seal(t,split(k,ci),confirmI));
+ in(net,last:bitstring);
+ let =t=openrec(last,split(k,cr),confirmR) in
+ event acceptC(pub(sk),h,want,t);
+ event keyUse(split(k,ci));
+ out(net,seal(testI,split(k,ci),trafficI));
+ (* LEAK_I *)
+ 0.
+
+let server(sk:bitstring,root:bitstring,own:bitstring,name:bitstring) =
+ let h=pub(sk) in
+ in(net,(e:bitstring,a:bitstring,req:bitstring));
+ let es=dh(e,sk) in
+ let u=openrec(a,es,(version,h,e)) in
+ let ss=dh(u,sk) in
+ let =xtun=openrec(req,mix(es,ss),a) in
+ new y:bitstring;
+ let f=pub(y) in
+ let ck=mix(mix(mix(es,ss),dh(e,y)),dh(u,y)) in
+ let ik=hash((version,h,(e,a,req),f)) in
+ out(net,(f,seal(ik,split(ck,cr),cr)));
+ in(net,fin:bitstring);
+ let =ik=openrec(fin,split(ck,ci),ci) in
+ in(net,request:bitstring);
+ let offer=openrec(request,split(ck,ci),ik) in
+ let (=version,=xtun,pk:bitstring,(parent:bitstring,leaf:bitstring))=offer in
+ let (=issuer,=domain,=epoch,=xtun,ca:bitstring)=check(parent,root) in
+ let (=device,=epoch,=xtun,=u)=check(leaf,ca) in
+ new coins:bitstring;
+ let ct=encap(pk,coins) in
+ let secret=shared(pk,coins) in
+ let reply=(version,xtun,ct,own) in
+ let t=hash((ik,offer,reply)) in
+ let k=extract(ck,version,secret,t) in
+ out(net,seal(reply,split(ck,cr),ik));
+ in(net,last:bitstring);
+ let =t=openrec(last,split(k,ci),confirmI) in
+ event acceptH(u,h,name,t);
+ event hubProof(u,h,name,t);
+ out(net,seal(t,split(k,cr),confirmR));
+ event keyUse(split(k,cr));
+ out(net,seal(testR,split(k,cr),trafficR));
+ (* LEAK_R *)
+ 0.
+
+process
+ new root:bitstring;
+ new ca:bitstring;
+ new user:bitstring;
+ new a:bitstring;
+ new b:bitstring;
+ let parent=sign((issuer,domain,epoch,xtun,vk(ca)),root) in
+ let dc=(parent,sign((device,epoch,xtun,pub(user)),ca)) in
+ let ac=(parent,sign((hub,domain,epoch,xtun,alpha,pub(a)),ca)) in
+ let bc=(parent,sign((hub,domain,epoch,xtun,beta,pub(b)),ca)) in
+ event registered(alpha,pub(a));
+ event registered(beta,pub(b));
+ out(net,(vk(root),vk(ca),pub(user),pub(a),pub(b),dc,ac,bc,
+          sign((domain,epoch,alpha,pub(a)),root),
+          sign((domain,epoch,beta,pub(b)),root)));
+ ((!client(user,vk(root),dc,alpha)) | (!client(user,vk(root),dc,beta)) |
+  (!server(a,vk(root),ac,alpha)) | (!server(b,vk(root),bc,beta)))
