@@ -33,5 +33,21 @@ func ValidSNI(names []string) bool {
 }
 
 func (d Directory) validPolicy() bool {
-	return ValidSNI(d.SNI) && d.CAHash != [32]byte{} && d.Pool.IsValid() && d.Pool.Addr().Is4() && d.Pool.Addr().IsPrivate() && d.Pool == d.Pool.Masked() && d.Pool.Bits() >= 8 && d.Pool.Bits() <= 30
+	return ValidSNI(d.SNI) && d.CAHash != [32]byte{} && ValidPool(d.Pool)
+}
+
+// ValidPool проверяет весь диапазон, включая последнюю подсеть.
+func ValidPool(p netip.Prefix) bool {
+	if !p.IsValid() || !p.Addr().Is4() || !p.Addr().IsPrivate() || p != p.Masked() || p.Bits() > 29 {
+		return false
+	}
+	switch p.Addr().As4()[0] {
+	case 10:
+		return p.Bits() >= 8
+	case 172:
+		return p.Bits() >= 12
+	case 192:
+		return p.Bits() >= 16
+	}
+	return false
 }

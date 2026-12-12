@@ -63,7 +63,7 @@ func (n *Node) enqueue(to int, p []byte) {
 // Адрес слота восстанавливаем из пула, не доверяя индексу из пакета.
 func (s *Network) slot(ip uint32) int {
 	i := int(ip - be.Uint32(s.Pool.Addr().AsSlice()) - 2)
-	if s.Pool.String() == "10.76.0.0/15" {
+	if s.Pool == legacyPool {
 		if ip >= 0x0a4d0002 {
 			i = int(ip - 0x0a4d0002)
 		} else {

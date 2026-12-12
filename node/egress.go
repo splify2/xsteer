@@ -1,7 +1,9 @@
 package node
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/splify2/xsteer/hub"
 	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/xlink"
 )
 
 const tunName = "xnode0"
@@ -29,7 +32,7 @@ func (c *Config) configureEgress() error {
 	}
 	if c.Pool != "" {
 		p, e := netip.ParsePrefix(c.Pool)
-		if e != nil || !p.Addr().Is4() || !p.Addr().IsPrivate() || p != p.Masked() || p.Bits() < 8 || p.Bits() > 29 {
+		if e != nil || !xlink.ValidPool(p) {
 			return fmt.Errorf("неверный XNODE_POOL")
 		}
 	}
@@ -54,9 +57,29 @@ func capable() bool {
 	return false
 }
 
-func (s *Network) capacity() int { return min(hub.DeviceSlots, (1<<(32-s.Pool.Bits()))-3) }
+var legacyPool = netip.MustParsePrefix("10.76.0.0/15")
+
+func systemResolver(config string) *net.UDPAddr {
+	for line := range strings.SplitSeq(config, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || f[0] != "nameserver" {
+			continue
+		}
+		if ip, err := netip.ParseAddr(f[1]); err == nil && ip.Is4() && !ip.IsUnspecified() && !ip.IsMulticast() {
+			return &net.UDPAddr{IP: ip.AsSlice(), Port: 53}
+		}
+	}
+	return nil
+}
+
+func (s *Network) capacity() int {
+	if !s.Pool.Addr().Is4() || s.Pool.Bits() < 8 || s.Pool.Bits() > 29 {
+		return 0
+	}
+	return min(hub.DeviceSlots, (1<<(32-s.Pool.Bits()))-3)
+}
 func (s *Network) address(slot int) uint32 {
-	if s.Pool == netip.MustParsePrefix("10.76.0.0/15") {
+	if s.Pool == legacyPool {
 		return deviceIP(slot)
 	}
 	return be.Uint32(s.Pool.Addr().AsSlice()) + 2 + uint32(slot)
@@ -88,7 +111,13 @@ func publicIP(a netip.Addr) bool {
 	return true
 }
 
-func natRules(pool netip.Prefix) string {
+func natRules(pool netip.Prefix, connected ...netip.Prefix) string {
+	var direct strings.Builder
+	for _, p := range connected {
+		if p.Addr().Is4() && p.Bits() > 0 {
+			fmt.Fprintf(&direct, "  iifname \"%s\" ip daddr %s drop\n", tunName, p.Masked())
+		}
+	}
 	var denied []string
 	for _, p := range nonPublic {
 		denied = append(denied, p.String())
@@ -104,7 +133,7 @@ table inet xnode {
   iifname "%[1]s" meta nfproto != ipv4 drop
   iifname "%[1]s" ip saddr != %[2]s drop
   iifname "%[1]s" ip daddr { %[3]s } drop
-  iifname "%[1]s" ct state invalid drop
+%[4]s  iifname "%[1]s" ct state invalid drop
   oifname "%[1]s" ct state established,related ip daddr %[2]s accept
   oifname "%[1]s" drop
  }
@@ -113,7 +142,7 @@ table inet xnode {
   iifname "%[1]s" ip saddr %[2]s masquerade
  }
 }
-`, tunName, pool, strings.Join(denied, ", "))
+`, tunName, pool, strings.Join(denied, ", "), direct.String())
 }
 
 func installNAT(pool netip.Prefix) (func() error, error) {
@@ -121,8 +150,23 @@ func installNAT(pool netip.Prefix) (func() error, error) {
 	if err != nil {
 		return nil, err
 	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	var connected []netip.Prefix
+	for _, a := range addrs {
+		p, err := netip.ParsePrefix(a.String())
+		if err != nil || !p.Addr().Is4() {
+			continue
+		}
+		if p.Overlaps(pool) {
+			return nil, fmt.Errorf("XNODE_POOL пересекается с адресом интерфейса %s", p)
+		}
+		connected = append(connected, p)
+	}
 	cmd := exec.Command("nft", "-f", "-")
-	cmd.Stdin = strings.NewReader(natRules(pool))
+	cmd.Stdin = strings.NewReader(natRules(pool, connected...))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("nft: %w %s", err, out)
 	}
@@ -136,9 +180,7 @@ func installNAT(pool netip.Prefix) (func() error, error) {
 	}
 	return func() error {
 		if change {
-			if err := os.WriteFile(forwarding, prev, 0); err != nil {
-				return err
-			}
+			return errors.Join(os.WriteFile(forwarding, prev, 0), remove())
 		}
 		return remove()
 	}, nil

@@ -40,6 +40,11 @@ func ServeDNS(s *noise.Session, port int) error {
 	return ServeZone(s, port, nil)
 }
 func ServeZone(s *noise.Session, port int, load func() xlink.Directory) error {
+	return ServeZoneAt(s, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, load)
+}
+
+// ServeZoneAt использует резолвер ноды. Внутренние имена никогда ему не передаются.
+func ServeZoneAt(s *noise.Session, upstream *net.UDPAddr, load func() xlink.Directory) error {
 	if s.Channel.Mode != 0 {
 		return noise.ErrChannel
 	}
@@ -70,11 +75,11 @@ func ServeZone(s *noise.Session, port int, load func() xlink.Directory) error {
 			}
 			continue
 		}
-		if port <= 0 {
+		if upstream == nil || upstream.Port <= 0 {
 			return noise.ErrChannel
 		}
 		if sock == nil {
-			sock, e = net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+			sock, e = net.DialUDP("udp4", nil, upstream)
 			if e != nil {
 				return e
 			}

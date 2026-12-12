@@ -338,7 +338,7 @@ func (n *Node) syncOnce(ctx context.Context) error {
 		return denied
 	}
 	if len(data) > 0 {
-		if next.Domain != s.Domain || !bytes.Equal(next.TLSCA, s.TLSCA) || next.Root != s.Root || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
+		if next.Pool != s.Pool || next.Domain != s.Domain || !bytes.Equal(next.TLSCA, s.TLSCA) || next.Root != s.Root || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
 			return denied
 		}
 		if e = n.save(next); e != nil {
@@ -386,7 +386,12 @@ func (n *Node) hubOptions() hub.Options {
 	for i := range n.data.Network.capacity() {
 		c.Peers = append(c.Peers, conf.Peer{Allowed: []conf.Allowed{{Net: n.data.Network.address(i), Mask: 0xffffffff, Plen: 32}}})
 	}
-	return hub.Options{Conf: c, PeerCA: n.data.Network.TLSCA, Sec: &conf.Secrets{Priv: n.data.Private, HasPriv: true}, Device: tunName, NoTUN: n.cfg.Egress != "nat" && !n.cfg.TUN, Policy: n, Logf: func(string, ...any) {}}
+	var resolver *net.UDPAddr
+	if n.cfg.Egress == "nat" && n.cfg.Resolver == 0 {
+		raw, _ := os.ReadFile("/etc/resolv.conf")
+		resolver = systemResolver(string(raw))
+	}
+	return hub.Options{Conf: c, Resolver: resolver, PeerCA: n.data.Network.TLSCA, Sec: &conf.Secrets{Priv: n.data.Private, HasPriv: true}, Device: tunName, NoTUN: n.cfg.Egress != "nat" && !n.cfg.TUN, Policy: n, Logf: func(string, ...any) {}}
 }
 func server(h http.Handler) *http.Server {
 	return &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384, ErrorLog: log.New(io.Discard, "", 0)}

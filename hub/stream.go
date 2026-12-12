@@ -469,7 +469,11 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 				return
 			}
 			if ch.Mask == provider.DNS {
-				service.ServeZone(sess, h.opt.Conf.ResolverPort, func() xlink.Directory { d, _ := h.directory(h.pathTrust()); return d })
+				upstream := h.opt.Resolver
+				if upstream == nil {
+					upstream = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: h.opt.Conf.ResolverPort}
+				}
+				service.ServeZoneAt(sess, upstream, func() xlink.Directory { d, _ := h.directory(h.pathTrust()); return d })
 				return
 			}
 			if err = service.Serve(sess, h.opt.Conf.ServiceDir, key, trust.Revoked); err != nil {
