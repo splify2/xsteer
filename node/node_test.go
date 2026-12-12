@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -51,7 +52,8 @@ func config(t *testing.T) Config {
 		defer l.Close()
 		ports = append(ports, l.Addr().(*net.TCPAddr).Port)
 	}
-	return Config{Dir: t.TempDir(), IP: "127.0.0.1", HTTP: ports[0], HTTPS: ports[1], Hub: ports[2], Directory: "off"}
+	// Тесты не должны менять маршруты и nftables даже на хосте с NET_ADMIN.
+	return Config{Egress: "off", Dir: t.TempDir(), IP: "127.0.0.1", HTTP: ports[0], HTTPS: ports[1], Hub: ports[2], Directory: "off"}
 }
 func start(t *testing.T, n *Node) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -214,6 +216,38 @@ func TestNode(t *testing.T) {
 				}
 				if b, err := exec.Command(cli, "xsteer-revocations", file+".tcp", file+".tcpsync").CombinedOutput(); err != nil {
 					t.Fatalf("steer TCP %v %s", err, b)
+				}
+				foreign, err := Open(config(t), "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, body := range [][]byte{tcp, quic} {
+					for _, field := range []string{"SNI", "Endpoint", "TLSCA"} {
+						lines := bytes.Split(body, []byte("\n"))
+						replaced := false
+						for i, line := range lines {
+							if bytes.HasPrefix(line, []byte(field+" = ")) {
+								value := "missing.example"
+								if field == "Endpoint" {
+									value = "other.local.xst"
+								}
+								if field == "TLSCA" {
+									value = base64.StdEncoding.EncodeToString(foreign.data.Network.TLSCA)
+								}
+								lines[i] = []byte(field + " = " + value)
+								replaced = true
+							}
+						}
+						if !replaced {
+							t.Fatal("нет поля", field)
+						}
+						if err = os.WriteFile(file+".bad", bytes.Join(lines, []byte("\n")), 0600); err != nil {
+							t.Fatal(err)
+						}
+						if exec.Command(cli, "xsteer-revocations", file+".bad", file+".bad-out").Run() == nil {
+							t.Fatal("steer принял подмену", field)
+						}
+					}
 				}
 				cmd = exec.Command(cli, "xsteer-link", file)
 				cmd.Env = append(os.Environ(), "XSTEER_PIN=74825916")
