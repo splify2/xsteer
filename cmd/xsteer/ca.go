@@ -75,14 +75,14 @@ func cmdCA(a []string) error {
 	var parent []byte
 	if len(a) == 6 {
 		parent, e = hex.DecodeString(a[5])
-		if e != nil || len(parent) < 128 || len(parent) > 256 || len(parent)%128 != 0 || [32]byte(parent[len(parent)-96:]) != [32]byte(sk[32:]) {
+		if e != nil || len(parent) == 0 {
 			return provider.ErrCert
 		}
 	}
-	b, e := c.Sign(sk)
+	b, e := c.Issue(sk, parent)
 	if e != nil {
 		return e
 	}
-	fmt.Printf("%x\n", append(parent, b...))
+	fmt.Printf("%x\n", b)
 	return nil
 }

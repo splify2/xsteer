@@ -346,6 +346,9 @@ func Run(ctx context.Context, opt Options) error {
 		return errors.New("нет конфигурации или приватного ключа")
 	}
 	if opt.Conf.Provider {
+		if _, err := opt.Conf.Trust.Local(opt.Sec.Priv, false, 1, uint64(time.Now().Unix())); err != nil {
+			return err
+		}
 		opt.Stream = true
 	}
 	if len(opt.Conf.Peers) != 1 {

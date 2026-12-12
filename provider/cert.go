@@ -3,6 +3,7 @@
 package provider
 
 import (
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
@@ -56,6 +57,15 @@ func (c Cert) Sign(k ed25519.PrivateKey) ([]byte, error) {
 	return append(b, ed25519.Sign(k, b)...), nil
 }
 
+// Проверяем своё удостоверение до настройки интерфейсов или запуска слушателя.
+func (t Trust) Local(priv [32]byte, hub bool, need uint16, now uint64) (Cert, error) {
+	k, e := ecdh.X25519().NewPrivateKey(priv[:])
+	if e != nil {
+		return Cert{}, e
+	}
+	return t.Verify(t.Chain, [32]byte(k.PublicKey().Bytes()), hub, need, now)
+}
+
 func (t Trust) Verify(chain []byte, key [32]byte, hub bool, need uint16, now uint64) (Cert, error) {
 	var zero Cert
 	if len(chain) == 0 || len(chain)%Size != 0 || len(chain) > 3*Size || t.Root == [32]byte{} || slices.Contains(t.Revoked, t.Root) {
@@ -84,4 +94,39 @@ func (t Trust) Verify(chain []byte, key [32]byte, hub bool, need uint16, now uin
 		parent = c
 	}
 	return zero, ErrCert
+}
+
+// Issue проверяет делегирование перед подписью. Ключ корня хранится
+// отдельно, поэтому первую подпись проверяет получатель с закреплённым
+// корнем. Для выдачи сверяем открытый ключ последнего издателя.
+func (c Cert) Issue(k ed25519.PrivateKey, prefix []byte) ([]byte, error) {
+	if len(k) != ed25519.PrivateKeySize || len(prefix)%Size != 0 || len(prefix) > 2*Size {
+		return nil, ErrCert
+	}
+	if c.Role == Cross && len(prefix) > 0 || c.Role == Intermediate && len(prefix) > Size {
+		return nil, ErrCert
+	}
+	child := c
+	for end := len(prefix); end > 0; end -= Size {
+		b := prefix[end-Size : end]
+		parent := Cert{b[4], be.Uint16(b[6:]), be.Uint64(b[8:]), be.Uint64(b[16:]), [32]byte(b[32:64])}
+		if string(b[:4]) != "XSC2" || b[5] != 0 || parent.Key == [32]byte{} ||
+			!(parent.Role == Cross && end == Size || parent.Role == Intermediate && child.Role <= Admin) ||
+			child.Start < parent.Start || child.End > parent.End || child.Rights & ^parent.Rights != 0 {
+			return nil, ErrCert
+		}
+		if end == len(prefix) {
+			if parent.Key != [32]byte(k[32:]) {
+				return nil, ErrCert
+			}
+		} else if !ed25519.Verify(parent.Key[:], prefix[end:end+64], prefix[end+64:end+Size]) {
+			return nil, ErrCert
+		}
+		child = parent
+	}
+	leaf, e := c.Sign(k)
+	if e != nil {
+		return nil, e
+	}
+	return append(slices.Clone(prefix), leaf...), nil
 }

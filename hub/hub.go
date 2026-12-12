@@ -519,6 +519,9 @@ func Run(ctx context.Context, opt Options) error {
 		return errors.New("нет конфигурации или приватного ключа")
 	}
 	if opt.Conf.Provider {
+		if _, err := opt.Conf.Trust.Local(opt.Sec.Priv, true, 0, uint64(time.Now().Unix())); err != nil {
+			return err
+		}
 		opt.StreamOnly = true
 		if opt.StreamPort == 0 {
 			opt.StreamPort = opt.Conf.ListenPort

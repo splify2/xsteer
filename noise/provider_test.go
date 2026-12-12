@@ -1,0 +1,60 @@
+package noise
+
+import (
+	"errors"
+	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/wire"
+	"testing"
+)
+
+func TestVersions(t *testing.T) {
+	host, device := [32]byte{7}, [32]byte{9}
+	pub, err := pubOf(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []bool{false, true} {
+		c := HS{Provider: v}
+		defer c.Wipe()
+		hello, e := c.ClientHello(device, pub, "localhost", wire.MTUDefault, 2, true, false, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		other := HS{Provider: !v}
+		defer other.Wipe()
+		if e := other.ServerRead(host, hello, nil); !errors.Is(e, ErrVersion) {
+			t.Fatalf("версия %v, %v", v, e)
+		}
+		h := HS{Provider: v}
+		defer h.Wipe()
+		if e := h.ServerRead(host, hello, nil); e != nil {
+			t.Fatal(e)
+		}
+		if h.Peer.ConnID() != 2 || h.Peer.Flags&FlagSplit == 0 {
+			t.Fatal("потеряны флаги")
+		}
+		// Ответ без согласованного бита, как от прежнего хаба.
+		h.Provider = !v
+		b, tx, rx, e := h.ServerWrite(wire.MTUDefault)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer tx.Close()
+		defer rx.Close()
+		if _, _, _, e = c.ClientFinish(b); !errors.Is(e, ErrVersion) {
+			t.Fatalf("принята смена версии %v: %v", v, e)
+		}
+	}
+}
+
+func TestChannelModes(t *testing.T) {
+	for mode := byte(0); mode <= 3; mode++ {
+		for mask := uint16(0); mask <= 32; mask++ {
+			want := mode == 0 && (mask == 1 || mask == 2 || mask == 4 || mask == 8 || mask == 16) ||
+				mode == 1 && mask == provider.Link || mode == 2 && mask == provider.Down
+			if (Channel{Mode: mode, Mask: mask}).allowed() != want {
+				t.Fatal(mode, mask)
+			}
+		}
+	}
+}
