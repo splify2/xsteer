@@ -219,3 +219,21 @@ func TestNamedDirectory(t *testing.T) {
 		t.Fatal("подмена")
 	}
 }
+
+func TestParts(t *testing.T) {
+	var a Assembly
+	raw := make([]byte, DirectoryMax)
+	for i := range raw {
+		raw[i] = byte(i)
+	}
+	if a.Add(Part(raw, 2)) != nil {
+		t.Fatal("пропуск первой части")
+	}
+	var b []byte
+	for i := uint32(1); i <= 5; i++ {
+		b = a.Add(Part(raw, i))
+	}
+	if string(b) != string(raw) {
+		t.Fatal("сборка каталога")
+	}
+}

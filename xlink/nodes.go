@@ -310,3 +310,43 @@ func ReadDirectory(b []byte, t provider.Trust, now uint64) (Directory, error) {
 	}
 	return d, nil
 }
+
+// Part переносит каталог частями в пяти последовательных отчётах из пятнадцати.
+func Part(raw []byte, id uint32) []byte {
+	off := int((id-1)%15) * 8000
+	if off >= len(raw) {
+		return nil
+	}
+	if len(raw) <= 8000 {
+		return raw
+	}
+	b := be.AppendUint16([]byte("XSF3"), uint16(len(raw)))
+	b = be.AppendUint16(b, uint16(off))
+	return append(b, raw[off:min(off+8000, len(raw))]...)
+}
+
+type Assembly struct {
+	data  []byte
+	total int
+}
+
+func (a *Assembly) Add(b []byte) []byte {
+	if len(b) < 8 || string(b[:4]) != "XSF3" {
+		return b
+	}
+	n, off := int(be.Uint16(b[4:])), int(be.Uint16(b[6:]))
+	if off == 0 {
+		a.data = nil
+		a.total = n
+	}
+	if n <= 8000 || n > DirectoryMax || a.total != n || len(a.data) != off || len(b)-8 != min(8000, n-off) {
+		return nil
+	}
+	a.data = append(a.data, b[8:]...)
+	if len(a.data) != n {
+		return nil
+	}
+	out := a.data
+	a.data = nil
+	return out
+}

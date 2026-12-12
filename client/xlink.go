@@ -46,6 +46,7 @@ func (p *prepared) close() {
 }
 
 type monitor struct {
+	assembly xlink.Assembly
 	current  *prepared
 	home     xlink.Path
 	meter    xlink.Meter
@@ -99,8 +100,9 @@ func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	now := time.Now()
 	if len(b) > xlink.ReportSize {
 		trust, _ := c.trust.Snapshot()
-		list, e := xlink.ReadDirectory(b[xlink.ReportSize:], trust, uint64(now.Unix()))
-		if e == nil && list.Start >= m.list.Start {
+		list, e := xlink.ReadDirectory(m.assembly.Add(b[xlink.ReportSize:]), trust, uint64(now.Unix()))
+		home, ok := list.Find(m.home.Key)
+		if e == nil && list.Start >= m.list.Start && (trust.Names == nil || ok && home.Name == trust.Names[m.home.Key]) {
 			m.list = list
 		}
 	}
@@ -121,6 +123,9 @@ func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	}
 	m.report.Store(&r)
 	st := &PathStatus{m.id, r, peer, m.current.path.Addr.String(), xlink.Describe(r, peer.Capacity)}
+	if name := c.opt.Conf.Trust.Names[m.current.path.Key]; name != "" {
+		st.Entry = name
+	}
 	c.pathStatus[m.id].Store(st)
 	if (r.Class != prev.Class && r.Class != 0 || r.Action != 0 && prev.Received == 0) && now.After(c.logAfter[m.id]) {
 		c.logf("xlink %d — %s %s", m.id, st.Entry, st.Summary)
@@ -216,6 +221,7 @@ func (c *Client) change(ctx context.Context, m *monitor, ready chan<- *prepared)
 			if c.opt.KillSwitch || c.opt.FixedEndpoint {
 				req.list = xlink.Directory{}
 			}
+			req.list.Bind(&dial.Trust)
 			paths := candidates(cur.path, m.home, req.list, uint64(now.Unix()), round)
 			if !back && len(req.list.Nodes) > 0 {
 				round++

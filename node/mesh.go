@@ -635,7 +635,7 @@ func (n *Node) deviceLink(x *noise.Session, key Key, op byte, channel uint32, p 
 			return
 		}
 		n.recordReport(r)
-		out = append(make([]byte, 72), s.Signed...)
+		out = append(make([]byte, 72), xlink.Part(s.Signed, channel)...)
 	default:
 		n.mu.Unlock()
 		return
