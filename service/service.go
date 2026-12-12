@@ -22,6 +22,9 @@ import (
 
 const Limit = 1 << 30
 
+// Поле длины, максимальная цепочка и IPv4 с длиной префикса.
+const approvalMax = 2 + provider.MaxChain + 18
+
 var Pending = errors.New("заявка ожидает одобрения")
 var queue sync.Mutex
 var slots = make(chan struct{}, 8)
@@ -125,7 +128,7 @@ func Serve(s *noise.Session, dir string, key [32]byte, revoked [][32]byte) error
 		if f.Op != 1 || s.Channel.Mode != 1 || f.ID != 0 || len(p) != 0 {
 			return noise.ErrChannel
 		}
-		file, _, e := sharedFile(name(dir, key, ".approved"), 512)
+		file, _, e := sharedFile(name(dir, key, ".approved"), approvalMax)
 		if errors.Is(e, os.ErrNotExist) {
 			if e = request(dir, key); e != nil {
 				return e
@@ -138,8 +141,8 @@ func Serve(s *noise.Session, dir string, key [32]byte, revoked [][32]byte) error
 				return e
 			}
 			defer file.Close()
-			out, e := io.ReadAll(io.LimitReader(file, 513))
-			if e != nil || len(out) > 512 {
+			out, e := io.ReadAll(io.LimitReader(file, approvalMax+1))
+			if e != nil || len(out) > approvalMax {
 				return noise.ErrChannel
 			}
 			if e = s.Write(3, 0, out); e != nil {

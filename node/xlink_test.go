@@ -3,6 +3,9 @@ package node
 import (
 	"context"
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -173,6 +176,19 @@ func TestFullDirectoryTransfer(t *testing.T) {
 	move, err := invite.Seal(invite.Device, b, "")
 	if err != nil {
 		t.Fatal("размер профиля", len(b), err)
+	}
+	if cli := os.Getenv("STEER_XNODE_TEST"); cli != "" {
+		file := filepath.Join(t.TempDir(), "full.conf")
+		cmd := exec.Command(cli, "xsteer-bootstrap", file)
+		cmd.Stdin = strings.NewReader(move + "\n")
+		if err := cmd.Run(); err != nil {
+			t.Fatal("импорт 256 нод в steer", err)
+		}
+		back, err := exec.Command(cli, "xsteer-link", file).Output()
+		if err != nil {
+			t.Fatal("экспорт 256 нод из steer", err)
+		}
+		move = strings.TrimSpace(string(back))
 	}
 	profile, err := desktop.Import(t.Context(), move, "", nil)
 	if err != nil || len(profile.Nodes) != 256 || len(move) != invite.MaxLength {

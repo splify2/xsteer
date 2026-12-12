@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,6 +52,11 @@ type identity struct {
 }
 
 func identities(t *testing.T, expired byte) (identity, identity) {
+	h, d, _ := testChain(t, expired, "")
+	return h, d
+}
+
+func testChain(t *testing.T, expired byte, scope string) (identity, identity, []byte) {
 	t.Helper()
 	now := uint64(time.Now().Unix())
 	root, rk, _ := ed25519.GenerateKey(rand.Reader)
@@ -61,7 +67,16 @@ func identities(t *testing.T, expired byte) (identity, identity) {
 		if expired == role {
 			end = now - 1
 		}
-		b, e := (provider.Cert{Role: role, Key: key, Rights: 31, Start: now - 10, End: end}).Sign(k)
+		var name string
+		if scope != "" {
+			switch role {
+			case provider.Cross, provider.Intermediate:
+				name = scope
+			case provider.Hub:
+				name = "aa." + scope
+			}
+		}
+		b, e := (provider.Cert{Role: role, Key: key, Rights: 31, Start: now - 10, End: end, Name: name}).Sign(k)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -77,7 +92,17 @@ func identities(t *testing.T, expired byte) (identity, identity) {
 		chain = append(chain, sign(role, pub, mk)...)
 		return identity{[32]byte(key.Bytes()), pub, provider.Trust{Root: [32]byte(root), Chain: chain}}
 	}
-	return makeID(provider.Hub), makeID(provider.Device)
+	h, d := makeID(provider.Hub), makeID(provider.Device)
+	if scope == "" {
+		return h, d, nil
+	}
+	directory := xlink.Directory{Start: now - 10, End: now + 3600, Nodes: []xlink.Node{{Key: h.pub, Name: "aa." + scope, Addr: netip.MustParseAddrPort("127.0.0.1:12345"), Modes: 3}}}
+	raw, e := directory.Sign(rk)
+	if e != nil {
+		t.Fatal(e)
+	}
+	directory.Bind(&d.trust)
+	return h, d, raw
 }
 
 // Экспорт C ещё не содержит полей внешнего TLS. Совместимость включаем
@@ -97,11 +122,11 @@ func TestInterop(t *testing.T) {
 	}
 	for _, proto := range []string{"tcp", "quic"} {
 		for _, side := range []string{"hub", "client"} {
-			for _, fault := range []string{"ok", "meter", "probe", "dns", "loss", "link", "list", "pending", "down", "foreign", "revoke", "intermediate", "expired"} {
+			for _, fault := range []string{"ok", "meter", "probe", "dns", "loss", "link", "named-link", "list", "pending", "down", "foreign", "revoke", "intermediate", "expired"} {
 				if fault == "loss" && proto == "tcp" {
 					continue
 				}
-				if proto == "quic" && fault != "meter" && fault != "probe" && fault != "loss" && fault != "ok" && fault != "down" && fault != "link" && fault != "list" && fault != "dns" {
+				if proto == "quic" && fault != "named-link" && fault != "meter" && fault != "probe" && fault != "loss" && fault != "ok" && fault != "down" && fault != "link" && fault != "list" && fault != "dns" {
 					continue
 				}
 				t.Run(proto+"/"+side+"/"+fault, func(t *testing.T) {
@@ -114,7 +139,13 @@ func TestInterop(t *testing.T) {
 							expired = provider.Device
 						}
 					}
-					h, d := identities(t, expired)
+					scope := ""
+					if fault == "named-link" {
+						// Имя в 253 байта и цепочка устройства длиннее 512 байт.
+						scope = strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 54) + ".xst"
+						fault = "link"
+					}
+					h, d, raw := testChain(t, expired, scope)
 					local, remote := h, d
 					if side == "client" {
 						local, remote = d, h
@@ -236,7 +267,11 @@ func TestInterop(t *testing.T) {
 					}
 					cfg += "[Peer]\nPublicKey = " + conf.KeyEncode(remote.pub) + "\nAllowedIPs = 10.77.0.1/32\n"
 					if side == "client" {
-						cfg += "Endpoint = 127.0.0.1:12345\n"
+						if scope != "" {
+							cfg += fmt.Sprintf("Endpoint = aa.%s:12345\n# XNodesHex %x\n", scope, raw)
+						} else {
+							cfg += "Endpoint = 127.0.0.1:12345\n"
+						}
 					}
 					path := t.TempDir() + "/test.conf"
 					if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
