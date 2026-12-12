@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/splify2/xsteer/bootstrap"
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/provider"
@@ -98,13 +99,7 @@ func TestScale(t *testing.T) {
 	a.mu.Lock()
 	s := a.data.Network.clone()
 	a.mu.Unlock()
-	for i := len(s.Members); i < xlink.MaxNodes; i++ {
-		addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 1, byte(i)}), 8443)
-		key := pub(random())
-		if err = s.add(Member{ID: id(key), Key: key, Issuer: verifyKey(random()), TLSPublic: verifyKey(random()), Panel: addr, Address: addr}, root); err != nil {
-			t.Fatal(err)
-		}
-	}
+	fillNodes(t, &s, root)
 	for len(s.Tokens) < maxTokens {
 		k := random()
 		s.Tokens = append(s.Tokens, Token{ID: id(k), Grant: grant(), Digest: k})
@@ -215,5 +210,72 @@ func TestJournalRestart(t *testing.T) {
 	fresh, e := Open(c, "", "")
 	if e != nil || len(fresh.journal.Changes) > 0 || fresh.data.Network.Revision != n.data.Network.Revision {
 		t.Fatal("повтор журнала", e)
+	}
+}
+
+func fillNodes(t *testing.T, s *Network, root Key) {
+	t.Helper()
+	for i := len(s.Members); i < xlink.MaxNodes; i++ {
+		addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 1, byte(i)}), 8443)
+		key := pub(random())
+		if err := s.add(Member{ID: id(key), Key: key, Issuer: verifyKey(random()), TLSPublic: verifyKey(random()), Panel: addr, Address: addr}, root); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Предложить все 256 нод, но разрешить соединение только с последней
+// живой. Если индекс упакован в старые шесть бит XSB2, импорт не пройдёт.
+func TestBootstrapLastNode(t *testing.T) {
+	c := config(t)
+	c.Domain = "lab"
+	n, e := Open(c, "", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	root, e := n.root()
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := n.data.Network.clone()
+	fillNodes(t, &s, root)
+	last := len(s.Members) - 1
+	s.Members[0], s.Members[last] = s.Members[last], s.Members[0]
+	if e = s.sign(root); e != nil {
+		t.Fatal(e)
+	}
+	if e = n.save(s); e != nil {
+		t.Fatal(e)
+	}
+	start(t, n)
+	g := grant()
+	for _, m := range s.Members {
+		g.Nodes = append(g.Nodes, m.ID)
+	}
+	link, e := n.issue(g, "", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	raw, e := bootstrap.Import(t.Context(), link, "", nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if !bytes.Contains(raw, []byte("Endpoint = aa.lab.xst\n")) || bytes.Contains(raw, []byte("127.0.0.1")) {
+		t.Fatal("неверное имя или открытый адрес")
+	}
+	cfg, sec, e := conf.Parse(raw, conf.RoleSpoke)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer sec.Wipe()
+	if len(cfg.Trust.Names) != 256 || cfg.Peers[0].Pub != s.Members[last].Key || cfg.Peers[0].EndpointPort != c.Hub {
+		t.Fatal("неверная нода")
+	}
+	if e = dial(raw, provider.Link); e != nil {
+		t.Fatal(e)
+	}
+	g.Nodes = append(g.Nodes, g.Nodes[0])
+	if _, e = n.issue(g, "", ""); e == nil {
+		t.Fatal("разрешена 257-я запись")
 	}
 }
