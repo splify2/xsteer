@@ -1,0 +1,6 @@
+services:
+  xnode:
+    cap_add: !override [NET_BIND_SERVICE]
+    devices: !reset []
+    environment:
+      XNODE_EGRESS: "off"

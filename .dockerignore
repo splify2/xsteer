@@ -24,3 +24,5 @@
 **/*.key
 **/*.pem
 **/testdata/
+!vendor/
+!build/apk/
