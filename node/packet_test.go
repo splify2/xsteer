@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"net"
 	"os"
 	"os/exec"
 	"testing"
@@ -178,13 +179,60 @@ func TestParallelSessions(t *testing.T) {
 	}
 	defer k.Wipe()
 	c.Transport = "tcp"
-	d := &testDevice{make(chan []byte, 16), make(chan []byte, 1)}
 	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
-	done := make(chan error, 1)
-	go func() {
-		done <- client.Run(ctx, client.Options{Managed: true, NoNetWatch: true, Devs: []tun.Device{d}, Conf: c, Sec: k, Logf: t.Logf})
-	}()
-	defer func() { cancel(); <-done }()
+	defer cancel()
+	var send func([]byte)
+	if bin := os.Getenv("STEER_XNODE_PLATEAU"); bin != "" {
+		dir := t.TempDir()
+		text, e := conf.Render(c, k)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = os.WriteFile(dir+"/profile", []byte(text), 0600); e != nil {
+			t.Fatal(e)
+		}
+		input, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer input.Close()
+		f, e := input.File()
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer f.Close()
+		output, e := net.DialUDP("udp4", nil, input.LocalAddr().(*net.UDPAddr))
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer output.Close()
+		cmd := exec.CommandContext(ctx, bin, "xsteer", "--device", "xsmem0", "--config", "profile")
+		cmd.Dir = dir
+		cmd.ExtraFiles = []*os.File{f}
+		cmd.Stderr = os.Stderr
+		if e = cmd.Start(); e != nil {
+			t.Fatal(e)
+		}
+		defer func() { cancel(); cmd.Wait() }()
+		send = func(p []byte) {
+			if _, e := output.Write(p); e != nil {
+				t.Fatal(e)
+			}
+		}
+	} else {
+		d := &testDevice{make(chan []byte, 16), make(chan []byte, 1)}
+		done := make(chan error, 1)
+		go func() {
+			done <- client.Run(ctx, client.Options{Managed: true, NoNetWatch: true, Devs: []tun.Device{d}, Conf: c, Sec: k, Logf: t.Logf})
+		}()
+		defer func() { cancel(); <-done }()
+		send = func(p []byte) {
+			select {
+			case d.input <- p:
+			default:
+			}
+		}
+	}
 	count := func() int { n.mu.Lock(); defer n.mu.Unlock(); return n.stats[n.id].Connections }
 	wait(t, func() bool { return count() == 1 })
 	started := time.Now()
@@ -197,10 +245,7 @@ func TestParallelSessions(t *testing.T) {
 		case <-tick.C:
 			p := make([]byte, 1000)
 			copy(p, []byte{0x45, 0, 3, 232, 0, 0, 0, 0, 64, 17, 0x62, 0x67, 10, 77, 0, 2, 10, 77, 0, 3, 4, byte(i), 4, 1, 3, 212})
-			select {
-			case d.input <- p:
-			default:
-			}
+			send(p)
 		}
 		if time.Since(started) < 30*time.Second && count() > 1 {
 			t.Fatal("слишком рано")
