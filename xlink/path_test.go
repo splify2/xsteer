@@ -232,9 +232,9 @@ func TestAssembly(t *testing.T) {
 	if a.Add(Fragment(raw, 1)) != nil {
 		t.Fatal("нет начала")
 	}
-	for i := uint32(0); i < 5; i++ {
+	for i := uint32(0); i < uint32((len(raw)+7999)/8000); i++ {
 		b := a.Add(Fragment(raw, i))
-		if i < 4 && b != nil || i == 4 && string(b) != string(raw) {
+		if int(i+1)*8000 < len(raw) && b != nil || int(i+1)*8000 >= len(raw) && string(b) != string(raw) {
 			t.Fatal(i)
 		}
 	}
@@ -275,12 +275,12 @@ func TestBookWindow(t *testing.T) {
 }
 
 func TestSNIList(t *testing.T) {
-	for _, bad := range []string{"", "a.xst", "*.example", "010.1.1.1", "bad:80", "1..2", "a_b", "-aa", "1.2.3.400", "fe80::1%eth0"} {
+	for _, bad := range []string{"", "one", "192.0.2.14", "2001:db8::1", "a.xst", "*.example", "010.1.1.1", "bad:80", "1..2", "a_b", "-aa", "1.2.3.400", "fe80::1%eth0"} {
 		if ValidSNI([]string{bad}) {
 			t.Errorf("принято %q", bad)
 		}
 	}
-	if !ValidSNI([]string{"example.org", "192.0.2.14", "2001:db8::1"}) || ValidSNI([]string{"a", "a"}) {
+	if !ValidSNI([]string{"example.org", "ya.hui"}) || ValidSNI([]string{"a.b", "a.b"}) {
 		t.Fatal("список")
 	}
 }

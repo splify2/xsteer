@@ -82,7 +82,7 @@ func (n Node) apply(c *conf.Conf) error {
 		return errProfile
 	}
 	p := &c.Peers[0]
-	if c.Provider && c.TLSMode != "legacy" && !(len(c.SignedNodes) > 4 && c.SignedNodes[3] == '4') && (c.TLSName == "" || c.TLSName == p.Endpoint) {
+	if c.Provider && c.TLSMode != "legacy" && !(len(c.SignedNodes) > 4 && c.SignedNodes[3] >= '4') && (c.TLSName == "" || c.TLSName == p.Endpoint) {
 		c.TLSName = a.Addr().String()
 	}
 	p.Pub = k
