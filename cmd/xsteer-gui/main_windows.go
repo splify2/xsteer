@@ -108,8 +108,8 @@ func (l *lines) SetText(s string) {
 	}
 	l.view.SetModel(model)
 }
-func output(to *lines) d.Widget {
-	return d.ListBox{AssignTo: &to.view, StretchFactor: 1, Font: d.Font{Family: "Consolas", PointSize: 10}, ToolTipText: "Двойной щелчок копирует весь текст", OnItemActivated: func() { walk.Clipboard().SetText(to.text) }}
+func output(to *lines, name string) d.Widget {
+	return d.ListBox{Accessibility: accessible(name), AssignTo: &to.view, StretchFactor: 1, Font: d.Font{Family: "Consolas", PointSize: 10}, ToolTipText: "Двойной щелчок копирует весь текст", OnItemActivated: func() { walk.Clipboard().SetText(to.text) }}
 }
 
 func (a *app) window(icon *walk.Icon) error {
@@ -167,7 +167,7 @@ func (a *app) advancedPages() d.Widget {
 			row(label("Корень CA"), d.LineEdit{AssignTo: &a.root, Accessibility: accessible("Корень CA"), MaxLength: 90, CueBanner: "Для ручной сверки или старых ссылок"}, button("Из файла", a.importRoot)),
 			row(label("Новая ссылка"), d.LineEdit{AssignTo: &a.manual, Accessibility: accessible("Ссылка для импорта"), MaxLength: invite.MaxLength, PasswordMode: true}, button("Добавить", func() { a.add(a.manual.Text(), false) }), button("Файл или QR", a.importFile)),
 			row(label("Открытый ключ"), d.LineEdit{AssignTo: &a.key, Accessibility: accessible("Открытый ключ"), ReadOnly: true}, button("Копировать", func() { walk.Clipboard().SetText(a.key.Text()) })),
-			output(&a.info),
+			output(&a.info, "Параметры профиля"),
 			row(button("Регистрация / продление", a.enroll), button("Получить отзывы", a.revokeList), button("Заблокировать здесь", a.revoke), d.HSpacer{})),
 		page("Туннель",
 			row(label("Транспорт"), d.ComboBox{AssignTo: &a.transport, Accessibility: accessible("Транспорт"), Model: []string{"Авто · QUIC, затем TCP", "TCP", "QUIC"}}, d.Label{Text: "SNI"}, d.ComboBox{AssignTo: &a.sni, Accessibility: accessible("SNI"), StretchFactor: 2}),
@@ -180,8 +180,8 @@ func (a *app) advancedPages() d.Widget {
 			row(label("Имя для xdns"), d.LineEdit{AssignTo: &a.host, Accessibility: accessible("Имя для xdns"), Text: "example.com", MaxLength: 253}),
 			row(label("Объект xdown"), d.LineEdit{AssignTo: &a.hash, Accessibility: accessible("Объект xdown"), CueBanner: "SHA-256, иначе пропустить", MaxLength: 64}),
 			d.TextLabel{MinSize: d.Size{Width: 460}, Text: "Проверка занимает слот туннеля. Для xlossless нужен эхо-сервер. xlink может создать заявку. Отчёт содержит адреса нод и отпечатки сертификатов."},
-			output(&a.results), row(button("Проверить все ноды", a.check), d.HSpacer{}, button("Сохранить JSON", func() { a.export(true) }), button("Сохранить текст", func() { a.export(false) }))),
-		page("Журнал", output(&a.log), row(d.HSpacer{}, button("Сохранить журнал", func() { a.saveFile("xsteer.log", []byte(a.log.Text())) }))),
+			output(&a.results, "Результаты диагностики"), row(button("Проверить все ноды", a.check), d.HSpacer{}, button("Сохранить JSON", func() { a.export(true) }), button("Сохранить текст", func() { a.export(false) }))),
+		page("Журнал", output(&a.log, "Журнал службы"), row(d.HSpacer{}, button("Сохранить журнал", func() { a.saveFile("xsteer.log", []byte(a.log.Text())) }))),
 		page("Обновление", head("Сборка "+Build),
 			d.TextLabel{MinSize: d.Size{Width: 460}, Text: "Выберите манифест JSON от издателя xsteer. Подпись, версия и SHA-256 установщика проверяются для обоих способов загрузки."},
 			d.TextLabel{MinSize: d.Size{Width: 460}, Text: updateNotice()},

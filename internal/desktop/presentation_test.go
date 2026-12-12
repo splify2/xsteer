@@ -40,7 +40,7 @@ func TestLiveRates(t *testing.T) {
 	}
 }
 func TestUserMessages(t *testing.T) {
-	for e, word := range map[error]string{ErrClock: "синхронизируйте", xbootstrap.ErrToken: "попросите", xbootstrap.ErrUnavailable: "выберите", invite.ErrLink: "ссылку", ErrPIN: "PIN", errors.New("private"): "повторите"} {
+	for e, word := range map[error]string{ErrClock: "синхронизируйте", xbootstrap.ErrClock: "синхронизируйте", xbootstrap.ErrToken: "попросите", xbootstrap.ErrUnavailable: "выберите", invite.ErrLink: "ссылку", ErrPIN: "PIN", errors.New("private"): "повторите"} {
 		if got := FriendlyError(e); !strings.Contains(got, word) || strings.Contains(got, "private") {
 			t.Error(got)
 		}

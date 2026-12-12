@@ -73,7 +73,7 @@ func FriendlyError(err error) string {
 	switch {
 	case errors.Is(err, ErrNoDNS), has("нужны права xtun и xdns"):
 		return "Для этой сети отключён DNS — попросите приглашение с доступом к xdns"
-	case errors.Is(err, ErrClock), has("ещё не начался", "current time is before"):
+	case errors.Is(err, ErrClock), errors.Is(err, xbootstrap.ErrClock), has("ещё не начался", "current time is before"):
 		return "Часы компьютера отстают — синхронизируйте время"
 	case errors.Is(err, xbootstrap.ErrToken), has("израсходовано", "уже использовано"):
 		return "Приглашение уже использовано или недействительно — попросите новое"
