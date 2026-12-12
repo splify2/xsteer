@@ -228,6 +228,9 @@ func ImportWithPIN(ctx context.Context, raw, root, password string, httpClient *
 	switch {
 	case strings.HasPrefix(raw, invite.Prefix):
 		body, e := xbootstrap.Import(ctx, raw, password, nil)
+		if password != "" && errors.Is(e, invite.ErrLink) {
+			return p, ErrPIN
+		}
 		if e != nil && !errors.Is(e, service.Pending) {
 			return p, e
 		}

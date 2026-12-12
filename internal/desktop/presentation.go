@@ -12,6 +12,7 @@ import (
 )
 
 var ErrNoDNS = errors.New("для подключения Windows нужны права xtun и xdns")
+var ErrPIN = errors.New("не удалось открыть приглашение с указанным PIN")
 var ErrClock = errors.New("срок действия сертификата устройства ещё не начался")
 
 // Выбор по уже подтверждённым пробам xtun не открывает дополнительных
@@ -76,8 +77,10 @@ func FriendlyError(err error) string {
 		return "Часы компьютера отстают — синхронизируйте время"
 	case errors.Is(err, xbootstrap.ErrToken), has("израсходовано", "уже использовано"):
 		return "Приглашение уже использовано или недействительно — попросите новое"
+	case errors.Is(err, ErrPIN):
+		return "Не удалось открыть приглашение — проверьте PIN"
 	case errors.Is(err, invite.ErrLink):
-		return "Не удалось открыть приглашение — проверьте ссылку и PIN"
+		return "Не удалось открыть приглашение — вставьте ссылку целиком"
 	case errors.Is(err, errProfile), has("qr-код", "слишком большой файл"):
 		return "Не удалось прочитать приглашение — попросите новую ссылку"
 	case errors.Is(err, xbootstrap.ErrCertificate), errors.Is(err, xbootstrap.ErrAccess), has("корень провайдера", "сертификат", "certificate"):
