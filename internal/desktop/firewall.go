@@ -68,10 +68,12 @@ func appFirewall(mode appvpn.Mode, paths []string, ep netip.AddrPort, exe, syste
 		{priority: 98, app: exe},
 		{priority: 97, allow: true, app: systemHost, protocol: 17, localPort: 68, port: 67},
 	}
-	// Запросы DNS Client идут от общего процесса svchost. Допускается
-	// локальный xdns. Собственный резолвер прямого приложения не затронут.
-	for _, port := range []uint16{53, 853, 5353, 5355, 137} {
-		plan = append(plan, rule{priority: 96, app: systemHost, port: port}, rule{priority: 96, app: systemHost, port: port, v6: true})
+	// DNS Client обслуживает и прямые приложения. Правила отдельных
+	// процессов применяются только к принадлежащим им сокетам.
+	if mode == appvpn.Except {
+		for _, proto := range []byte{6, 17} {
+			plan = append(plan, rule{priority: 96, app: systemHost, port: 53, protocol: proto, allow: true}, rule{priority: 96, app: systemHost, port: 53, protocol: proto, v6: true, allow: true})
+		}
 	}
 	protect := func(app string) {
 		plan = append(plan, rule{priority: 30, app: app}, rule{priority: 30, app: app, v6: true})
@@ -90,4 +92,17 @@ func appFirewall(mode appvpn.Mode, paths []string, ep netip.AddrPort, exe, syste
 		}
 	}
 	return plan
+}
+
+// Разрешение на Wintun по LUID действительно только при живом адаптере.
+func crashPlan(plan []rule, kill bool) []rule {
+	var out []rule
+	if kill {
+		for _, r := range plan {
+			if !r.tunnel {
+				out = append(out, r)
+			}
+		}
+	}
+	return out
 }

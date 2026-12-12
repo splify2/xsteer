@@ -120,7 +120,7 @@ func (a *app) window(icon *walk.Icon) error {
 					d.Label{AssignTo: &a.detail, Text: "Добавьте профиль в разделе «Доступ»."},
 					d.Label{AssignTo: &a.routeState, Text: "Замедление и перестроение маршрута — нет данных"},
 					d.VSpacer{},
-					row(d.CheckBox{AssignTo: &a.login, Text: "Открывать xsteer при входе в Windows", OnClicked: a.onLogin}, d.HSpacer{}),
+					row(d.CheckBox{AssignTo: &a.login, Text: "Открывать xsteer при входе в Windows", OnClicked: a.onLogin}, d.HSpacer{}, button("Снять защиту", a.unlock)),
 					row(d.CheckBox{AssignTo: &a.auto, Text: "Подключать выбранный профиль при запуске", OnClicked: a.onAuto}, d.HSpacer{})),
 				page("Доступ",
 					head("Добавить сеть"),
@@ -239,6 +239,7 @@ func (a *app) setupTray(icon *walk.Icon) {
 		ni.ContextMenu().Actions().Add(act)
 	}
 	add("Показать", show)
+	add("Снять защиту", a.unlock)
 	add("Подключить / отключить", a.toggle)
 	add("Выйти из интерфейса", func() {
 		if a.cancel != nil {

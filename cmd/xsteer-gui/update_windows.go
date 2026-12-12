@@ -91,3 +91,20 @@ func install(path string, m desktop.Package) error {
 	verb, _ := windows.UTF16PtrFromString("runas")
 	return windows.ShellExecute(0, verb, name, nil, nil, windows.SW_SHOWNORMAL)
 }
+
+func (a *app) unlock() {
+	if !a.confirm("Остановить службу и снять защиту xsteer? Трафик сможет идти напрямую.") {
+		return
+	}
+	exe, e := os.Executable()
+	if e != nil {
+		a.warn(e)
+		return
+	}
+	verb, _ := windows.UTF16PtrFromString("runas")
+	name, _ := windows.UTF16PtrFromString(filepath.Join(filepath.Dir(exe), "xsteer-service.exe"))
+	args, _ := windows.UTF16PtrFromString("--unlock")
+	if e = windows.ShellExecute(0, verb, name, args, nil, windows.SW_SHOWNORMAL); e != nil {
+		a.warn(e)
+	}
+}

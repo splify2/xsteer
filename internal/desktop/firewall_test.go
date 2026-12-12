@@ -66,13 +66,34 @@ func TestЗащитаПриложенийWFP(t *testing.T) {
 				return best.allow
 			}
 			for _, proto := range []byte{6, 17} {
-				if !allows("служба", false, 443, proto) || allows("служба", false, 80, proto) || !allows(direct, false, 443, proto) || !allows(direct, true, 80, proto) || allows(protected, false, 443, proto) != up || allows(protected, true, 443, proto) || allows("DNS", false, 53, proto) || !allows(direct, false, 53, proto) {
+				if !allows("служба", false, 443, proto) || allows("служба", false, 80, proto) || !allows(direct, false, 443, proto) || !allows(direct, true, 80, proto) || allows(protected, false, 443, proto) != up || allows(protected, true, 443, proto) || !allows("DNS", false, 53, proto) || !allows(direct, false, 53, proto) {
 					t.Fatal("нарушена изоляция", mode, up, proto)
 				}
 			}
 			if allows(protected, false, 0, 1) {
 				t.Fatal("неподдерживаемый протокол")
 			}
+		}
+	}
+}
+
+func TestCrashPlan(t *testing.T) {
+	ep := netip.MustParseAddrPort("192.0.2.3:443")
+	full := firewallPlan(Policy{Full: true, Kill: true}, ep, "service", true, nil, []string{"0.0.0.0/0"})
+	if len(crashPlan(full, false)) != 0 {
+		t.Fatal("kill выключен")
+	}
+	for _, r := range crashPlan(full, true) {
+		if r.tunnel {
+			t.Fatal("постоянный LUID")
+		}
+	}
+	for _, r := range appFirewall(appvpn.Only, []string{"selected"}, ep, "service", "system", false) {
+		if !r.allow && r.app != "selected" && r.app != "service" {
+			t.Fatal("заблокированы прямые приложения")
+		}
+		if r.app == "selected" && r.allow {
+			t.Fatal("разрешение пережило аварию")
 		}
 	}
 }

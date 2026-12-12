@@ -15,21 +15,21 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func install(s *wf.Session, luid uint64, rules []rule) error {
-	key, e := windows.GenerateGUID()
-	if e != nil {
-		return e
-	}
-	sub := wf.SublayerID(key)
-	if e = s.AddSublayer(&wf.Sublayer{ID: sub, Name: "xsteer", Weight: 0xffff}); e != nil {
-		return e
-	}
-	for _, r := range rules {
-		id, e := windows.GenerateGUID()
+// Разрешения живут только до завершения службы. В том же подслое
+// запреты с меньшим весом продолжают действовать после закрытия сессии.
+func install(s *wf.Session, luid uint64, rules []rule, persistent []string) error {
+	for i, r := range rules {
+		var id windows.GUID
+		var e error
+		if persistent == nil {
+			id, e = windows.GenerateGUID()
+		} else {
+			id, e = windows.GUIDFromString(persistent[i])
+		}
 		if e != nil {
 			return e
 		}
-		filter := &wf.Rule{ID: wf.RuleID(id), Sublayer: sub, Name: "xsteer", Weight: r.priority, Layer: wf.LayerALEAuthConnectV4, Action: wf.ActionBlock}
+		filter := &wf.Rule{ID: wf.RuleID(id), Provider: guardProvider, Sublayer: guardLayer, Persistent: persistent != nil, Name: "xsteer", Weight: r.priority, Layer: wf.LayerALEAuthConnectV4, Action: wf.ActionBlock}
 		if r.v6 {
 			filter.Layer = wf.LayerALEAuthConnectV6
 		}
@@ -84,7 +84,14 @@ func physical(network, address string, raw syscall.RawConn) error {
 	return control(network, address, raw)
 }
 
-func RunTunnel(ctx context.Context, p Profile, c *Controller) error {
+func RunTunnel(ctx context.Context, p Profile, c *Controller) (result error) {
+	defer func() {
+		if ctx.Err() != nil {
+			if err := ReleaseProtection(); err != nil {
+				result = fmt.Errorf("снятие защиты WFP — %w", err)
+			}
+		}
+	}()
 	cfg, sec, e := p.TunnelConfig()
 	if e != nil {
 		return e
@@ -115,12 +122,16 @@ func RunTunnel(ctx context.Context, p Profile, c *Controller) error {
 	if p.Policy.Mode != "" {
 		return runApps(ctx, c, p, cfg, sec, dev, uint64(luid), exe, ep)
 	}
+	plan := firewallPlan(p.Policy, ep, exe, cfg.Provider, cfg.DNS, routes)
+	if e = persist(crashPlan(plan, p.Policy.Kill)); e != nil {
+		return fmt.Errorf("постоянная защита WFP — %w", e)
+	}
 	fw, e := wf.New(&wf.Options{Name: "xsteer", Dynamic: true})
 	if e != nil {
 		return fmt.Errorf("WFP — %w", e)
 	}
 	defer fw.Close()
-	if e = install(fw, uint64(luid), firewallPlan(p.Policy, ep, exe, cfg.Provider, cfg.DNS, routes)); e != nil {
+	if e = install(fw, uint64(luid), plan, nil); e != nil {
 		return fmt.Errorf("защита WFP — %w", e)
 	}
 	c.Logf("Включена защита WFP, блокировка IPv6. Защита при обрыве — %t", p.Policy.Kill)

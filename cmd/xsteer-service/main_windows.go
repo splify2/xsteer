@@ -16,12 +16,16 @@ type handler struct{}
 
 func (handler) Execute(_ []string, requests <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	changes <- svc.Status{State: svc.StartPending}
+	if err := desktop.RecoverProtection(); err != nil {
+		return true, 3
+	}
 	ln, e := desktop.Listen()
 	if e != nil {
 		return true, 1
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ctl := desktop.NewController(desktop.RunTunnel)
+	ctl.ReleaseIdle = desktop.ReleaseProtection
 	var wg sync.WaitGroup
 	failed := make(chan struct{})
 	wg.Go(func() {
@@ -74,7 +78,7 @@ loop:
 
 func main() {
 	if len(os.Args) > 1 {
-		if len(os.Args) == 2 && (os.Args[1] == "--install" || os.Args[1] == "--stop" || os.Args[1] == "--remove") {
+		if len(os.Args) == 2 && (os.Args[1] == "--install" || os.Args[1] == "--stop" || os.Args[1] == "--remove" || os.Args[1] == "--unlock") {
 			if err := setup(os.Args[1]); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)

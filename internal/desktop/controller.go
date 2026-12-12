@@ -42,13 +42,14 @@ type Runner func(context.Context, Profile, *Controller) error
 
 // Один туннель на машину. Пока очистка не закончена, новый запуск запрещён.
 type Controller struct {
-	mu      sync.Mutex
-	run     Runner
-	status  Status
-	cancel  context.CancelFunc
-	done    chan struct{}
-	current *client.Client
-	full    bool
+	ReleaseIdle func() error
+	mu          sync.Mutex
+	run         Runner
+	status      Status
+	cancel      context.CancelFunc
+	done        chan struct{}
+	current     *client.Client
+	full        bool
 }
 
 func NewController(run Runner) *Controller { return &Controller{run: run} }
@@ -163,7 +164,14 @@ func (c *Controller) Handle(ctx context.Context, cmd Command) Status {
 	switch {
 	case cmd.Action == "status" && cmd.Profile == nil:
 	case cmd.Action == "stop" && cmd.Profile == nil:
-		c.Stop()
+		c.mu.Lock()
+		if c.cancel == nil && c.ReleaseIdle != nil {
+			e = c.ReleaseIdle()
+		} else if c.cancel != nil {
+			c.status.Stopping = true
+			c.cancel()
+		}
+		c.mu.Unlock()
 	case cmd.Action == "start" && cmd.Profile != nil:
 		e = c.start(ctx, *cmd.Profile)
 	default:

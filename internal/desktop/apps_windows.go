@@ -45,15 +45,29 @@ func (g *appGuard) apply(up bool) error {
 		}
 	}
 	paths := g.rules.Paths(ps)
+	// Сохраняем увиденные AppID при выходе процесса. При аварии защита
+	// известного пути продолжит действовать и для следующего запуска.
+	if g.rules.Mode == appvpn.Only {
+		for _, path := range g.paths {
+			if !slices.Contains(paths, path) {
+				paths = append(paths, path)
+			}
+		}
+	}
 	slices.Sort(paths)
 	if g.fw != nil && up == g.up && slices.Equal(paths, g.paths) {
 		return nil
+	}
+	if g.fw == nil || !slices.Equal(paths, g.paths) {
+		if err = persist(appFirewall(g.rules.Mode, paths, g.ep, g.exe, g.systemHost, false)); err != nil {
+			return err
+		}
 	}
 	next, err := wf.New(&wf.Options{Name: "xsteer", Dynamic: true})
 	if err != nil {
 		return err
 	}
-	if err = install(next, g.luid, appFirewall(g.rules.Mode, paths, g.ep, g.exe, g.systemHost, up)); err != nil {
+	if err = install(next, g.luid, appFirewall(g.rules.Mode, paths, g.ep, g.exe, g.systemHost, up), nil); err != nil {
 		next.Close()
 		return err
 	}
