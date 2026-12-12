@@ -9,6 +9,8 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"github.com/splify2/xsteer/internal/qos"
 )
 
 const (
@@ -30,6 +32,7 @@ const (
 
 type Capacity struct{ CPU, Uplink, Limit, Busy uint32 }
 type Report struct {
+	Classes  qos.Stats `json:"classes"`
 	Received uint64
 	Capacity
 	Rate, RTT, Loss, Bottleneck, Class, Confidence, Shelf, Action, Result, EntryIP, Port, Transport uint32

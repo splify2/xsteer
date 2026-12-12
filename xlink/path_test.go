@@ -284,3 +284,19 @@ func TestSNIList(t *testing.T) {
 		t.Fatal("список")
 	}
 }
+
+func TestReportClasses(t *testing.T) {
+	var r Report
+	r.Classes.Fast, r.Classes.Before, r.Classes.After, r.Classes.Recovered = 7, 10, 3, 7
+	b := r.EncodeClasses()
+	if got, ok := DecodeClasses(b); !ok || got.Classes != r.Classes || len(b) != 116 {
+		t.Fatal(got, ok)
+	}
+	if _, ok := DecodeClasses(b[:ReportSize]); ok {
+		t.Fatal("усечение")
+	}
+	b[99] ^= 1
+	if _, ok := DecodeClasses(b); ok {
+		t.Fatal("потери не сходятся")
+	}
+}

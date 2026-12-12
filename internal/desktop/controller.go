@@ -233,10 +233,14 @@ func (c *Controller) runClient(ctx context.Context, cfg *conf.Conf, sec *conf.Se
 	if d, ok := dev.(interface{ StreamState(int) }); ok {
 		streamState = d.StreamState
 	}
+	conns := 1
+	if cfg.Provider {
+		conns = 3
+	}
 	return client.Run(ctx, client.Options{
 		StreamState: streamState,
 		Conf:        cfg, Sec: sec, Stream: true, Managed: true, GuardDefault: full, KeepDefaultRoute: kill, FixedEndpoint: true,
-		Conns: 1, Devs: []tun.Device{dev}, ExternalDeviceOwner: true, AESPreferred: true,
+		Conns: conns, Devs: []tun.Device{dev}, ExternalDeviceOwner: true, AESPreferred: true,
 		DialControl: control, Ready: c.Ready, Logf: c.Logf, Negotiated: c.Negotiated,
 	})
 }

@@ -343,6 +343,9 @@ func render(c *Conf, s *Secrets) (string, error) {
 	fmt.Fprintf(&b, "Address = %d.%d.%d.%d/%d\n",
 		byte(c.Addr>>24), byte(c.Addr>>16), byte(c.Addr>>8), byte(c.Addr), c.AddrPlen)
 	if c.Provider {
+		for _, r := range c.Traffic {
+			fmt.Fprintf(&b, "TrafficClass = %s\n", r.String())
+		}
 		if c.TokenLabel != "" && !strings.ContainsAny(c.TokenLabel, "\r\n") {
 			fmt.Fprintf(&b, "# XToken %s\n", c.TokenLabel)
 		}

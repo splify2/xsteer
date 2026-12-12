@@ -279,3 +279,14 @@ func TestХешПотока(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkDSCP(t *testing.T) {
+	for _, d := range []byte{34, 46} {
+		p := make([]byte, 24)
+		p[0], p[1], p[3] = 0x46, 3, 24
+		MarkDSCP(p, d)
+		if p[1] != d<<2|3 || uint16(p[10])<<8|uint16(p[11]) != ipCsum(p, len(p)) {
+			t.Fatal(d, p)
+		}
+	}
+}

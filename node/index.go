@@ -22,6 +22,14 @@ type index struct {
 }
 
 func (s *Network) reindex() error {
+	if len(s.Traffic) > 64 {
+		return denied
+	}
+	for _, r := range s.Traffic {
+		if r.Protocol != 6 && r.Protocol != 17 || r.Port == 0 || r.Class > 2 {
+			return denied
+		}
+	}
 	if len(s.Members) > xlink.MaxNodes || len(s.Tokens) > maxTokens || len(s.Devices) > hub.DeviceSlots || s.Pool.IsValid() && len(s.Devices) > s.capacity() || len(s.Audit) > maxAudit || s.Cursor < 0 || s.Cursor >= maxAudit || len(s.Audit) < maxAudit && s.Cursor != 0 {
 		return denied
 	}
