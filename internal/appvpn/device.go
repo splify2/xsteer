@@ -137,6 +137,7 @@ func (d *Device) Flush() error {
 }
 
 type dnsRequest struct {
+	stamp int64
 	key   Key
 	iface Interface
 	query [4096]byte
@@ -163,13 +164,10 @@ func (d *Device) dispatch(b *batch, count int, resolve func(Key, int64), dns cha
 			continue
 		}
 		addr := b.addrs[i]
-		action := Direct
-		if !(k.Proto == UDP && k.Local.Port() == 68 && k.Remote.Port() == 67 && k.Local.Addr().Is4()) {
-			if _, known := d.table.Lookup(k, addr.stamp); !known {
-				resolve(k, addr.stamp)
-			}
-			action = d.table.Outbound(p, k, addr.iface(), addr.stamp, int(uint16(state)), now)
+		if _, known := d.table.Lookup(k, addr.stamp); !known {
+			resolve(k, addr.stamp)
 		}
+		action := d.table.Outbound(p, k, addr.iface(), addr.stamp, int(uint16(state)), now)
 		switch action {
 		case Direct:
 			b.addrs[direct] = addr
@@ -188,7 +186,7 @@ func (d *Device) dispatch(b *batch, count int, resolve func(Key, int64), dns cha
 			if len(query) > 4096 {
 				continue
 			}
-			req := dnsRequest{key: k, iface: addr.iface(), state: state}
+			req := dnsRequest{stamp: addr.stamp, key: k, iface: addr.iface(), state: state}
 			req.n = copy(req.query[:], query)
 			select {
 			case dns <- req:

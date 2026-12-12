@@ -66,7 +66,7 @@ func appFirewall(mode appvpn.Mode, paths []string, ep netip.AddrPort, exe, syste
 		{priority: 99, allow: true, loop: true},
 		{priority: 99, allow: true, loop: true, v6: true},
 		{priority: 98, app: exe},
-		{priority: 97, allow: true, protocol: 17, localPort: 68, port: 67},
+		{priority: 97, allow: true, app: systemHost, protocol: 17, localPort: 68, port: 67},
 	}
 	// Запросы DNS Client идут от общего процесса svchost. Допускается
 	// локальный xdns. Собственный резолвер прямого приложения не затронут.

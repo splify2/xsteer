@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,12 +13,13 @@ import (
 )
 
 type Options struct {
-	Rules   Rules
-	Address netip.Addr
-	Node    netip.AddrPort
-	Query   func(context.Context, []byte) []byte
-	Guard   func(bool) error
-	Fail    func(error)
+	Rules      Rules
+	Address    netip.Addr
+	Node       netip.AddrPort
+	SystemHost string
+	Query      func(context.Context, []byte) []byte
+	Guard      func(bool) error
+	Fail       func(error)
 }
 
 // Open вызывается службой один раз на всё время жизни профиля. При
@@ -39,6 +41,11 @@ func Open(parent context.Context, dev tun.Device, opt Options) (*Device, func(),
 		if !e.Closed && e.Remote.Port() != 0 {
 			if e.PID == self {
 				if e.Remote == opt.Node {
+					action = Direct
+				}
+			} else if e.Proto == UDP && e.Local.Port() == 68 && e.Remote.Port() == 67 && e.Local.Addr().Is4() {
+				// Исключение DHCP не должно открывать произвольный UDP-сокет.
+				if p, ok := process(e.PID); ok && strings.EqualFold(p.Path, opt.SystemHost) {
 					action = Direct
 				}
 			} else {
@@ -113,7 +120,7 @@ func Open(parent context.Context, dev tun.Device, opt Options) (*Device, func(),
 					continue
 				}
 				answer := opt.Query(ctx, req.query[:req.n])
-				action, _ := d.table.Lookup(req.key, 0)
+				action, _ := d.table.Lookup(req.key, req.stamp)
 				if action != Tunnel || d.state.Load() != req.state {
 					continue
 				}

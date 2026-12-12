@@ -118,7 +118,8 @@ func runApps(ctx context.Context, c *Controller, p Profile, cfg *conf.Conf, sec 
 	live, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	traffic, closeTraffic, err := appvpn.Open(ctx, dev, appvpn.Options{
-		Rules: g.rules, Address: addr, Node: ep, Query: resolver.query, Guard: g.refresh, Fail: cancel,
+		Rules: g.rules, Address: addr, Node: ep, SystemHost: g.systemHost,
+		Query: resolver.query, Guard: g.refresh, Fail: cancel,
 	})
 	if err != nil {
 		return fmt.Errorf("WinDivert недоступен. Выберите SOCKS5 в разделе «Туннель». Причина — %w", err)
@@ -129,6 +130,7 @@ func runApps(ctx context.Context, c *Controller, p Profile, cfg *conf.Conf, sec 
 		return fmt.Errorf("xdns или порт 53 — %w", err)
 	}
 	defer stopDNS()
+	closeTraffic = sync.OnceFunc(closeTraffic)
 	defer closeTraffic()
 	defer tun.TeardownRoutes(dev.Name())
 	if err = tun.SetDNS(dev.Name(), []string{"127.0.0.1"}); err != nil {
@@ -136,8 +138,8 @@ func runApps(ctx context.Context, c *Controller, p Profile, cfg *conf.Conf, sec 
 	}
 	if g.dynamic {
 		var wg sync.WaitGroup
-		wg.Go(func() { g.watch(live, cancel) })
-		defer func() { cancel(nil); wg.Wait() }()
+		wg.Go(func() { g.watch(ctx, cancel) })
+		defer wg.Wait()
 	}
 	c.Logf("WinDivert включён. TCP и UDP, блокировка IPv6 и защита при обрыве для приложений VPN. Системный DNS через xdns")
 	err = c.runClient(live, cfg, sec, traffic, false, true, physical)
@@ -149,6 +151,9 @@ func runApps(ctx context.Context, c *Controller, p Profile, cfg *conf.Conf, sec 
 		// пользователя. Обычный обрыв xtun обрабатывается внутри client.Run.
 		if e := g.refresh(false); e != nil {
 			err = errors.Join(err, e)
+		} else {
+			// Не оставляем захват NETWORK без читателя после отказа драйвера.
+			closeTraffic()
 		}
 		c.Logf("Сбой перехвата или туннеля — %v. Нажмите «Отключить»", err)
 		c.mu.Lock()
