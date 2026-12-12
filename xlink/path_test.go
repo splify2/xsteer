@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/netip"
 	"testing"
 	"time"
@@ -195,5 +196,30 @@ func TestLiveQuality(t *testing.T) {
 	w[6+20+48+32] ^= 1
 	if _, e = ReadDirectory(w, trust, 9); e == nil {
 		t.Fatal("изменённый адрес")
+	}
+}
+
+func TestNamedDirectory(t *testing.T) {
+	pub, k, _ := ed25519.GenerateKey(nil)
+	d := Directory{Start: 1, End: 10}
+	for i := range MaxNodes {
+		d.Nodes = append(d.Nodes, Node{Name: fmt.Sprintf("n%d.domain.xst", i), Key: [32]byte{1, byte(i)}, Modes: 3, Addr: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(i+1)), IPv6: [16]byte{0xfd, byte(i)}})
+	}
+	b, e := d.Sign(k)
+	if e != nil {
+		t.Fatal(e)
+	}
+	trust := provider.Trust{Root: [32]byte(pub)}
+	got, e := Verify(b, trust, 2)
+	if e != nil || len(got.Nodes) != 256 || got.Nodes[255] != d.Nodes[255] {
+		t.Fatal(e)
+	}
+	b[64] ^= 1
+	if _, e = Verify(b, trust, 2); e == nil {
+		t.Fatal("подмена")
+	}
+	d.Nodes[1].Name = d.Nodes[0].Name
+	if _, e = d.Sign(k); e == nil {
+		t.Fatal("повтор имени")
 	}
 }
