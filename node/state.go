@@ -106,11 +106,14 @@ type Network struct {
 	AuditKey      Key
 }
 type local struct {
+	Generation                      Key
 	Private, Issuer, Salt, Password Key
 	TLSPrivate                      Key
 	Network                         Network
 }
 type Node struct {
+	history  []delta
+	snapshot *packed
 	syncMu   sync.Mutex
 	active   int
 	mu       sync.Mutex
@@ -251,12 +254,15 @@ func (n *Node) save(s Network) error {
 	}
 	d := n.data
 	d.Network = s
+	d.Generation = random()
 	b, e := json.Marshal(d)
 	if e == nil {
 		e = write(n.path("state.json"), b)
 	}
 	if e == nil {
 		n.data = d
+		n.history = nil
+		n.snapshot = nil
 	}
 	return e
 }
@@ -302,7 +308,15 @@ func (n *Node) commit(actor, action, source string, f func(*Network) error) erro
 		return err
 	}
 	s.record(actor, action, source)
-	e := n.save(s)
+	var e error
+	if d, ok := difference(n.data.Network, s); ok && previous == n.data.Issuer {
+		if !s.reindex() {
+			return denied
+		}
+		e = n.persist(s, []delta{d})
+	} else {
+		e = n.save(s)
+	}
 	if e != nil {
 		n.data.Issuer = previous
 	}
@@ -365,6 +379,9 @@ func Open(c Config, join, pin string) (*Node, error) {
 			return nil, denied
 		}
 		n.id = id(pub(n.data.Private))
+		if e = n.replay(); e != nil {
+			return nil, e
+		}
 	}
 	s := &n.data.Network
 	if c.Domain != "" && c.Domain != s.Domain {

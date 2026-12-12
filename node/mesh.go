@@ -116,6 +116,7 @@ func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 	s.Devices = nil
 	s.Tokens = nil
 	s.Audit = nil
+	s.AuditHead = 0
 	s.AuditKey = Key{}
 	s.Revision = 0
 	return json.Marshal(s)
@@ -234,7 +235,7 @@ func (n *Node) Mesh(x *noise.Session, key Key, op byte, p []byte) {
 		}
 		source := netip.AddrFrom16([16]byte(p[1:])).Unmap().String()
 		if reply, err := n.redeemRequest(p[0] == 1, p[17:], source); err == nil {
-			x.Write(unchanged, 0, reply)
+			chunks(x, unchanged, reply)
 		}
 		return
 	}
@@ -274,18 +275,11 @@ func (n *Node) Mesh(x *noise.Session, key Key, op byte, p []byte) {
 		x.Write(unchanged, 0, nil)
 		return
 	}
-	b, e := json.Marshal(s)
 	n.mu.Unlock()
-	if e != nil {
-		return
+	b, e := n.pack(req.Revision)
+	if e == nil {
+		chunks(x, finish, b)
 	}
-	for len(b) > 8000 {
-		if x.Write(part, 0, b[:8000]) != nil {
-			return
-		}
-		b = b[8000:]
-	}
-	x.Write(finish, 0, b)
 }
 
 func (n *Node) syncOnce(ctx context.Context) error {
@@ -312,7 +306,7 @@ func (n *Node) syncOnce(ctx context.Context) error {
 		return e
 	}
 	defer x.Close()
-	nc.SetDeadline(time.Now().Add(5 * time.Second))
+	nc.SetDeadline(time.Now().Add(90 * time.Second))
 	b, _ := json.Marshal(req)
 	if e = x.Write(pull, 0, b); e != nil {
 		return e
@@ -320,7 +314,7 @@ func (n *Node) syncOnce(ctx context.Context) error {
 	var data []byte
 	for {
 		f, p, e := x.Read()
-		if e != nil || f.ID != 0 || len(data)+len(p) > 4<<20 {
+		if e != nil || f.ID != 0 || len(data)+len(p) > snapshotLimit || len(p) > 8000 || f.Op == part && len(p) != 8000 {
 			return denied
 		}
 		if f.Op == unchanged && len(data) == 0 && len(p) == 0 {
@@ -334,6 +328,16 @@ func (n *Node) syncOnce(ctx context.Context) error {
 			break
 		}
 	}
+	var u update
+	if len(data) > 0 {
+		u, e = unpack(data)
+		if e != nil {
+			return e
+		}
+		if u.Full != nil && u.Full.validate() != nil {
+			return denied
+		}
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	s = &n.data.Network
@@ -341,11 +345,17 @@ func (n *Node) syncOnce(ctx context.Context) error {
 		return denied
 	}
 	if len(data) > 0 {
-		var next Network
-		if json.Unmarshal(data, &next) != nil || next.validate() != nil || !bytes.Equal(next.TLSCA, s.TLSCA) || next.Root != s.Root || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
+		next := u.Full
+		if next == nil {
+			copy := s.clone()
+			if copy.apply(u.Changes) != nil {
+				return denied
+			}
+			next = &copy
+		} else if !bytes.Equal(next.TLSCA, s.TLSCA) || next.Domain != s.Domain || next.Root != s.Root || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
 			return denied
 		}
-		if e = n.save(next); e != nil {
+		if e = n.persist(*next, u.Changes); e != nil {
 			return e
 		}
 	}
@@ -512,11 +522,17 @@ func meshRPC(m Member, ca []byte, priv Key, trust provider.Trust, op byte, msg [
 	if e = x.Write(op, 0, msg); e != nil {
 		return nil, e
 	}
-	f, b, e := x.Read()
-	if e != nil || f.ID != 0 || f.Op != unchanged {
-		return nil, denied
+	var data []byte
+	for {
+		f, b, e := x.Read()
+		if e != nil || f.ID != 0 || len(data)+len(b) > 1<<20 || f.Op != unchanged && (f.Op != part || len(b) != 8000) {
+			return nil, denied
+		}
+		data = append(data, b...)
+		if f.Op == unchanged {
+			return data, nil
+		}
 	}
-	return b, nil
 }
 
 // Главная нода подписывает членство по запросу управляющей. Ключ корня остаётся у неё.
@@ -546,7 +562,7 @@ func (n *Node) signMember(x *noise.Session, s Network, b []byte) {
 		return
 	}
 	answer, _ := json.Marshal(delegation{*s.member(m.ID), s.Signed})
-	x.Write(unchanged, 0, answer)
+	chunks(x, unchanged, answer)
 }
 func (n *Node) delegate(s *Network, m Member) error {
 	req, _ := json.Marshal(m)
