@@ -64,9 +64,9 @@ let client(sk:bitstring,root:bitstring,own:bitstring,want:bitstring) =
  let (=version,=xtun,ct:bitstring,(parent:bitstring,leaf:bitstring))=reply in
  let (=issuer,=domain,=epoch,=xtun,ca:bitstring)=check(parent,root) in
  let (=hub,=domain,=epoch,=xtun,=want,=h)=check(leaf,ca) in
- let secret=decap(ct,dk) in
+ let kemvalue=decap(ct,dk) in
  let t=hash((ik,offer,reply)) in
- let k=extract(ck,version,secret,t) in
+ let k=extract(ck,version,kemvalue,t) in
  event clientProof(pub(sk),h,want,t);
  out(net,seal(t,split(k,ci),confirmI));
  in(net,last:bitstring);
@@ -98,10 +98,10 @@ let server(sk:bitstring,root:bitstring,own:bitstring,name:bitstring) =
  let (=device,=epoch,=xtun,=u)=check(leaf,ca) in
  new coins:bitstring;
  let ct=encap(pk,coins) in
- let secret=shared(pk,coins) in
+ let kemvalue=shared(pk,coins) in
  let reply=(version,xtun,ct,own) in
  let t=hash((ik,offer,reply)) in
- let k=extract(ck,version,secret,t) in
+ let k=extract(ck,version,kemvalue,t) in
  out(net,seal(reply,split(ck,cr),ik));
  in(net,last:bitstring);
  let =t=openrec(last,split(k,ci),confirmI) in

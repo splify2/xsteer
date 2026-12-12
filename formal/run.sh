@@ -9,7 +9,7 @@ for model in base kem ik
 do
  case "$model" in
  base) leak='' ;;
- kem) leak='out(net,secret);' ;;
+ kem) leak='out(net,kemvalue);' ;;
  ik) leak='phase 1; out(net,ck);' ;;
  esac
  sed -e "/LEAK_[IR]/c\\ $leak" xsteer.pv > "$tmp/$model.pv"
