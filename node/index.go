@@ -1,7 +1,6 @@
 package node
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 
@@ -23,7 +22,7 @@ type index struct {
 }
 
 func (s *Network) reindex() error {
-	if len(s.Members) > xlink.MaxNodes || len(s.Tokens) > maxTokens || len(s.Devices) > hub.DeviceSlots || len(s.Audit) > maxAudit || s.Cursor < 0 || s.Cursor >= maxAudit || len(s.Audit) < maxAudit && s.Cursor != 0 {
+	if len(s.Members) > xlink.MaxNodes || len(s.Tokens) > maxTokens || len(s.Devices) > hub.DeviceSlots || s.Pool.IsValid() && len(s.Devices) > s.capacity() || len(s.Audit) > maxAudit || s.Cursor < 0 || s.Cursor >= maxAudit || len(s.Audit) < maxAudit && s.Cursor != 0 {
 		return denied
 	}
 	v := index{
@@ -52,7 +51,7 @@ func (s *Network) reindex() error {
 		}
 	}
 	for i, d := range s.Devices {
-		if _, ok := v.devices[d.ID]; ok || d.ID != id(d.Key) || d.Slot != i {
+		if _, ok := v.devices[d.ID]; ok || d.ID != id(d.Key) || d.Slot != i || d.Kbps < 0 || d.Kbps > 10000000 {
 			return denied
 		}
 		v.devices[d.ID] = i
@@ -139,10 +138,6 @@ func deviceIP(i int) uint32 {
 		return 0x0a4d0002 + uint32(i)
 	}
 	return 0x0a4c0002 + uint32(i-65533)
-}
-func (d Device) address() string {
-	a := deviceIP(d.Slot)
-	return fmt.Sprintf("10.%d.%d.%d/15", byte(a>>16), byte(a>>8), byte(a))
 }
 func (s *Network) provision(k Key, m *Member) error {
 	if !s.checkName(*m) {

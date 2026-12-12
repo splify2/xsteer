@@ -193,6 +193,7 @@ type Policy interface {
 	Directory() (provider.Trust, []byte)
 	Observe([32]byte, xlink.Report)
 	Track() func()
+	Allow(slot int, p []byte, download, internet bool) bool
 }
 
 // Options — что нужно хабу, чтобы подняться.
@@ -663,6 +664,9 @@ func Run(ctx context.Context, opt Options) error {
 		// Маршруты к сетям пиров: без них ядро не знает, что ответы им идут через это устройство, и
 		// выход в интернет работал бы только в одну сторону.
 		for i := range opt.Conf.Peers {
+			if opt.Policy != nil {
+				break
+			} // Весь пул уже подключён через адрес TUN.
 			for _, a := range opt.Conf.Peers[i].Allowed {
 				if a.Plen == 0 {
 					continue // 0.0.0.0/0 — не наш маршрут

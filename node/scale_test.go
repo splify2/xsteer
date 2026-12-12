@@ -82,6 +82,7 @@ func TestScale(t *testing.T) {
 	}
 	cfg := config(t)
 	cfg.Domain = "scale"
+	cfg.Pool = "10.76.0.0/15"
 	n, e := Open(cfg, "", "")
 	if e != nil {
 		t.Fatal(e)

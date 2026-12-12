@@ -210,6 +210,7 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 		cfg.Peers[0].Allowed = []conf.Allowed{{Net: be.Uint32(d.Pool.Addr().AsSlice()), Mask: mask, Plen: d.Pool.Bits()}}
 		if r[36]&0x10 != 0 {
 			cfg.Peers[0].Allowed = []conf.Allowed{{}}
+			cfg.DNS = []string{"1.1.1.1"}
 		}
 	} else if list[3] == '4' {
 		return nil, ErrAccess

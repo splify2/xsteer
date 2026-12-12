@@ -67,7 +67,7 @@ details summary{cursor:pointer;color:var(--text2)}details[open] summary{margin-b
 <button name="op" value="login">Войти</button></form></section></main>
 {{else}}<div class="shell">
 <header><b>xsteer<small>Управление сетью</small></b>
-<nav><a href="#nodes">Ноды</a><a href="#tokens">Токены</a><a href="#devices">Устройства</a><a href="#ca">Центр сертификации</a><a href="#down">Публикации</a><a href="#audit">Журнал</a></nav>
+<nav><a href="#nodes">Ноды</a><a href="#tokens">Токены</a><a href="#devices">Устройства</a><a href="#egress">Выход</a><a href="#ca">Центр сертификации</a><a href="#down">Публикации</a><a href="#audit">Журнал</a></nav>
 <form method="post">{{template "csrf" .}}<button class="quiet" name="op" value="logout">Выйти</button></form></header>
 <main>
 {{if .Message}}<p class="note">{{.Message}}</p>{{end}}
@@ -90,6 +90,7 @@ details summary{cursor:pointer;color:var(--text2)}details[open] summary{margin-b
 <label>SNI профиля<select name="sni">{{range .SNI}}<option>{{.}}</option>{{end}}</select></label><label>Метка новой ноды<input name="node_label" maxlength="63" placeholder="Автоматически"></label><label>Дней<input type="number" name="days" value="30" min="1" max="365"></label><label>Использований<input type="number" name="limit" value="1" min="1" max="32"></label></div>
 <div class="group"><span>Службы</span><input type="hidden" name="rights" value="1"><label class="check"><input type="checkbox" checked disabled>xtun</label>
 <label class="check"><input name="rights" value="2" type="checkbox" checked>xlink</label><label class="check"><input name="rights" value="4" type="checkbox">xdown</label><label class="check"><input name="rights" value="8" type="checkbox">xdns</label><label class="check"><input name="rights" value="16" type="checkbox">xlossless</label></div>
+<div class="group"><label class="check"><input name="full" type="checkbox" value="yes">Весь трафик через VPN с xdns</label><label>Выход<select name="exit"><option value="">Через ноду подключения</option>{{range .Members}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select></label></div>
 <div class="group"><span>Ноды</span>{{range .Members}}<label class="check"><input name="nodes" type="checkbox" value="{{.ID}}"><code>{{.Name}}</code></label>{{end}}<small>Без отметок доступ ко всем нодам</small></div>
 <div class="row"><input type="password" name="pin" maxlength="128" placeholder="PIN, необязательно" autocomplete="new-password" aria-label="PIN"><button name="op" value="issue">Создать ссылку и QR</button></div></form>{{end}}
 <table style="margin-top:24px"><tr><th>Метка</th><th>Роль</th><th>До, UTC</th><th class="num">Использовано</th><th>Права</th><th></th></tr>
@@ -97,6 +98,9 @@ details summary{cursor:pointer;color:var(--text2)}details[open] summary{margin-b
 <section id="devices"><h2>Устройства и заявки</h2>{{template "pages" .DPage}}
 {{range .DeviceRows}}<div class="device"><div><code>{{.ID}}</code> {{$.Label .Token}}<br><small>{{if $.Blocked .}}Доступ закрыт{{else if .Chain}}До {{date (expiry .Chain)}} UTC{{else}}Ждёт одобрения{{end}}</small>{{if and $.Active (not ($.Blocked .)) (not .Chain)}}<span class="key">{{hex .Key}}</span>{{end}}</div>
 {{if and $.Active (not ($.Blocked .))}}<form method="post" class="row">{{template "csrf" $}}<input type="hidden" name="id" value="{{.ID}}">{{if not .Chain}}<button name="op" value="approve">Одобрить</button>{{end}}<button class="warn" name="op" value="ban">Отозвать</button></form>{{end}}</div>{{else}}<p class="empty">Заявок нет</p>{{end}}</section>
+<section id="egress"><h2>Выход</h2><p>Режим этой ноды <code>{{.Egress}}</code> · Пул <code>{{.Pool}}</code> · Байты с запуска ноды</p>{{template "pages" .DPage}}
+{{range .DeviceRows}}{{if .Chain}}{{$u:= index $.Usage .ID}}<div class="device"><div><code>{{$.Address .}}</code> {{$.Label .Token}} · {{.ID}}<br><small>От устройства {{$u.Up}} · К устройству {{$u.Down}}</small></div>
+{{if $.Active}}<form method="post" class="row">{{template "csrf" $}}<input type="hidden" name="id" value="{{.ID}}"><label class="check"><input name="allow" type="checkbox" value="yes" {{if .Egress}}checked{{end}}>Интернет</label><label>кбит/с · 0 без лимита<input name="kbps" type="number" min="0" max="10000000" required value="{{.Kbps}}"></label><button name="op" value="egress">Сохранить</button></form>{{else}}{{if .Egress}}Разрешён{{else}}Закрыт{{end}} · {{.Kbps}} кбит/с{{end}}</div>{{end}}{{end}}</section>
 <section id="ca"><h2>Центр сертификации</h2><p>Корень Ed25519 · {{if .HasRoot}}ключ на ноде{{else}}ключ вне ноды{{end}}<span class="key">{{hex .Root}}</span></p><p>Подписанный список нод действует до {{date (expires .Signed)}} UTC</p>
 {{range .Members}}<p><code>{{.Name}}</code> <small>{{.ID}}</small> · промежуточный до {{date (expiry .Parent)}} UTC<span class="key">{{hex .Issuer}}</span></p>{{end}}
 {{if .Active}}<form method="post" class="row" style="margin-top:16px">{{template "csrf" .}}<input type="hidden" name="id" value="{{.ID}}"><label class="check"><input type="checkbox" name="confirm" value="yes" required>Подтверждаю изменение CA</label><button class="quiet" name="op" value="rotate">Сменить промежуточный ключ</button>{{if and .HasRoot (ne .Main .ID)}}<button class="quiet" name="op" value="main">Назначить главной</button>{{end}}</form>{{end}}</section>

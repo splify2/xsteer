@@ -1,0 +1,89 @@
+package node
+
+import (
+	"github.com/splify2/xsteer/bootstrap"
+	"github.com/splify2/xsteer/conf"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestNATRules(t *testing.T) {
+	pool := netip.MustParsePrefix("10.61.0.0/16")
+	b := natRules(pool)
+	for _, want := range []string{"create table inet xnode", "10.61.0.0/16", "iifname \"xnode0\" drop", "meta nfproto != ipv4 drop", "ct state established,related", "masquerade", "169.254.0.0/16", "100.64.0.0/10", "172.16.0.0/12"} {
+		if !strings.Contains(b, want) {
+			t.Error(want)
+		}
+	}
+	for _, raw := range []string{"127.0.0.1", "169.254.169.254", "100.100.100.200", "192.168.10.1", "10.0.0.1", "172.16.0.5", "168.63.129.16", "::1", "ff02::1"} {
+		if publicIP(netip.MustParseAddr(raw)) {
+			t.Error(raw)
+		}
+	}
+	var u usage
+	at := time.Now()
+	if !u.account(1400, 8, false, at) || u.account(1400, 8, true, at) || !u.account(1400, 8, true, at.Add(2*time.Second)) || u.Up != 1400 || u.Down != 1400 {
+		t.Fatal(u)
+	}
+}
+func TestExitPolicy(t *testing.T) {
+	cfg := config(t)
+	cfg.Pool = "10.93.0.0/24"
+	cfg.Egress = "off"
+	n, err := Open(cfg, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(t, n)
+	g := grant()
+	g.Full = true
+	g.Exit = n.id
+	link, err := n.issue(g, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, err := bootstrap.Import(t.Context(), link, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, k, err := conf.Parse(profile, conf.RoleSpoke)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Wipe()
+	if c.Addr != 0x0a5d0002 || c.AddrPlen != 24 || c.Peers[0].Allowed[0].Plen != 0 {
+		t.Fatal("адрес или маршрут")
+	}
+	n.mu.Lock()
+	d := n.data.Network.Devices[0]
+	n.mu.Unlock()
+	if !d.Egress {
+		t.Fatal("выход")
+	}
+	pkt := []byte{0x45, 0, 0, 20, 0, 0, 0, 0, 64, 1, 0, 0, 10, 93, 0, 2, 8, 8, 8, 8}
+	if n.Allow(0, pkt, false, true) {
+		t.Fatal("egress=off")
+	}
+	test := &Node{id: n.id, cfg: Config{Egress: "nat"}, traffic: map[string]usage{}}
+	n.mu.Lock()
+	test.data = n.data
+	n.mu.Unlock()
+	if !test.Allow(0, pkt, false, true) || test.Allow(1, pkt, false, true) {
+		t.Fatal("права")
+	}
+	if _, err := n.web.action("egress", "", &http.Request{PostForm: url.Values{"id": {d.ID}, "kbps": {"32"}}}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := Open(cfg, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.cfg.Egress = "nat"
+	if second.Allow(0, pkt, false, true) || second.data.Network.prefix(0) != "10.93.0.2/24" {
+		t.Fatal("изменение политики")
+	}
+}

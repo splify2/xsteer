@@ -416,6 +416,13 @@ func cmdUp(args []string) error {
 	// защиты нет вовсе, — а гарантия того, что ключ не останется в куче после остановки.
 	defer s.Wipe()
 	opt.Conf, opt.Sec = c, s
+	if runtime.GOOS == "linux" && opt.Routes && len(c.SignedNodes) > 4 && c.SignedNodes[3] == '4' {
+		for _, a := range c.Peers[0].Allowed {
+			if a.Plen == 0 {
+				opt.KillSwitch = true
+			}
+		}
+	}
 
 	// Исполнитель шифра выбирается ДО первого рукопожатия: ключи разворачиваются в нём, и менять
 	// его на живой сессии значило бы менять то, чем уже зашифрованы записи.

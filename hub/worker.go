@@ -628,8 +628,15 @@ func (w *worker) route(from *session, pt []byte) {
 		return
 	}
 	to := w.h.router.Lookup(dst, &w.rcache)
+	policy := w.h.opt.Policy
+	if policy != nil && !policy.Allow(from.peer, pt, false, to < 0) {
+		return
+	}
 	if to >= 0 && to != from.peer {
 		if d := w.h.pick(to, pt); d != nil {
+			if policy != nil && !policy.Allow(to, pt, true, false) {
+				return
+			}
 			// Пир↔пир: уменьшаем TTL (иначе петля в звезде живёт вечно) и шифруем В ТОЙ ЖЕ строке.
 			if !route.TTLDec(pt) {
 				return
@@ -651,6 +658,9 @@ func (w *worker) route(from *session, pt []byte) {
 			w.sendTo(d, w.row, len(pt))
 			return
 		}
+	}
+	if policy != nil && to >= 0 {
+		return
 	}
 	// Свой адрес или выход наружу — отдаём ядру, в СВОЮ очередь устройства.
 	if w.dev != nil {
@@ -697,7 +707,7 @@ func (w *worker) tunLoop(ctx context.Context) {
 			pkt := slab[used : used+n]
 			to := w.h.router.Lookup(binary.BigEndian.Uint32(pkt[16:20]), &rc)
 			var d *session
-			if to >= 0 {
+			if to >= 0 && (w.h.opt.Policy == nil || w.h.opt.Policy.Allow(to, pkt, true, true)) {
 				d = w.h.pick(to, pkt)
 			}
 			if d == nil {

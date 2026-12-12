@@ -14,7 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/splify2/xsteer/hub"
+
 	"github.com/splify2/xsteer/xlink"
 	"log"
 	"net/netip"
@@ -38,6 +38,7 @@ var be = binary.BigEndian
 
 type Key = [32]byte
 type Config struct {
+	Egress, Pool                         string
 	Internal4, Internal6                 string
 	Dir                                  string `json:"-"`
 	IP, Domain                           string
@@ -69,6 +70,8 @@ type Metrics struct {
 	Load, SyncRTT, RTT, Rate, Loss, Slow, Confidence int
 }
 type Grant struct {
+	Full        bool
+	Exit        string
 	SNI         string
 	NodeName    string
 	Label, Role string
@@ -85,6 +88,8 @@ type Token struct {
 	Revoked bool
 }
 type Device struct {
+	Egress    bool
+	Kbps      int
 	ID, Token string
 	Key       Key
 	Slot      int
@@ -119,6 +124,7 @@ type local struct {
 	Network                         Network
 }
 type Node struct {
+	traffic  map[string]usage
 	leaves   atomic.Pointer[serverLeaves]
 	packed   *snapshot
 	cached   provider.Trust
@@ -351,6 +357,9 @@ func (n *Node) commit(actor, action, source string, f func(*Network) error) erro
 }
 
 func Open(c Config, join, pin string) (*Node, error) {
+	if err := c.configureEgress(); err != nil {
+		return nil, err
+	}
 	if c.Domain != "" && (!provider.Domain(c.Domain) || len(c.Domain) > 246) {
 		return nil, errors.New("неверный XNODE_DOMAIN")
 	}
@@ -375,7 +384,7 @@ func Open(c Config, join, pin string) (*Node, error) {
 	if e = os.MkdirAll(filepath.Join(c.Dir, "objects"), 0700); e != nil {
 		return nil, e
 	}
-	n := &Node{cfg: c, stats: map[string]Metrics{}, lastSync: time.Now()}
+	n := &Node{traffic: map[string]usage{}, cfg: c, stats: map[string]Metrics{}, lastSync: time.Now()}
 	b, e := os.ReadFile(n.path("state.json"))
 	if errors.Is(e, os.ErrNotExist) {
 		secret := random()
@@ -396,6 +405,9 @@ func Open(c Config, join, pin string) (*Node, error) {
 				c.Domain = "local"
 			}
 			s = Network{SNI: []string{c.IP}, Pool: netip.MustParsePrefix("10.77.0.0/16"), Domain: c.Domain, Revision: 1, Root: verifyKey(k), Manager: n.id, Main: n.id, AuditKey: random()}
+			if c.Pool != "" {
+				s.Pool = netip.MustParsePrefix(c.Pool)
+			}
 			if e = s.add(n.member(), k); e != nil {
 				return nil, e
 			}
@@ -467,6 +479,9 @@ func Open(c Config, join, pin string) (*Node, error) {
 			return nil, denied
 		}
 	}
+	if c.Pool != "" && c.Pool != s.Pool.String() {
+		return nil, denied
+	}
 	if c.Domain != "" && c.Domain != s.Domain {
 		return nil, errors.New("нельзя менять домен созданной сети")
 	}
@@ -522,6 +537,18 @@ func (n *Node) issue(g Grant, pin, source string) (string, error) {
 		default:
 			return denied
 		}
+		if g.Full {
+			if g.Rights&provider.Tun == 0 {
+				return denied
+			}
+			g.Rights |= provider.DNS
+		}
+		if g.Exit != "" {
+			if !g.Full || s.member(g.Exit) == nil || len(g.Nodes) > 0 && !slices.Contains(g.Nodes, g.Exit) {
+				return denied
+			}
+			g.Nodes = []string{g.Exit}
+		}
 		if !s.validGrant(g) {
 			return denied
 		}
@@ -559,6 +586,7 @@ func (n *Node) approve(s *Network, d *Device) error {
 	chain, e := (provider.Cert{Role: role, Key: d.Key, Rights: t.Rights, Start: uint64(now() - 300), End: uint64(t.Until)}).Issue(signing(n.data.Issuer), s.member(n.id).Parent)
 	if e == nil {
 		d.Chain = chain
+		d.Egress = t.Full
 	}
 	return e
 }
@@ -571,19 +599,22 @@ func (n *Node) register(raw, key Key, source string) ([]byte, error) {
 			return denied
 		}
 		var flags byte
+		if t.Full {
+			flags |= 0x10
+		}
 		if t.Role == "config" {
 			flags = 0x80
 		} else {
 			// Сохраняем номер слота до конца срока и тайм-аута сеанса.
 			slot := len(s.Devices)
-			if slot == hub.DeviceSlots {
+			if slot == s.capacity() {
 				for i, old := range s.Devices {
 					if grant := s.token(old.Token); grant != nil && grant.Until+300 < now() {
 						slot = i
 						break
 					}
 				}
-				if slot == hub.DeviceSlots {
+				if slot == s.capacity() {
 					return denied
 				}
 			}

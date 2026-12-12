@@ -274,14 +274,23 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 		default:
 			return "", denied
 		}
-		return n.issue(Grant{SNI: f("sni"), NodeName: f("node_label"), Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
+		return n.issue(Grant{Full: f("full") == "yes", Exit: f("exit"), SNI: f("sni"), NodeName: f("node_label"), Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
 	}
-	actions := map[string]string{"revoke": "Отзыв токена", "ban": "Отзыв устройства", "approve": "Одобрение заявки", "transfer": "Передача управления", "rotate": "Ротация издателя", "main": "Назначение главной ноды", "publish": "Публикация xdown", "remove": "Удаление публикации"}
+	actions := map[string]string{"egress": "Изменение выхода", "revoke": "Отзыв токена", "ban": "Отзыв устройства", "approve": "Одобрение заявки", "transfer": "Передача управления", "rotate": "Ротация издателя", "main": "Назначение главной ноды", "publish": "Публикация xdown", "remove": "Удаление публикации"}
 	if actions[op] == "" || len(key) > 64 || strings.Trim(key, "0123456789abcdef") != "" {
 		return "", denied
 	}
 	return "", n.change("администратор", actions[op]+" · "+key, src, func(s *Network) error {
 		switch op {
+		case "egress":
+			i, ok := s.index.devices[key]
+			limit, err := strconv.ParseUint(f("kbps"), 10, 32)
+			if !ok || err != nil || limit > 10000000 || len(s.Devices[i].Chain) == 0 {
+				return denied
+			}
+			s.Devices[i].Egress = f("allow") == "yes"
+			s.Devices[i].Kbps = int(limit)
+			return nil
 		case "revoke":
 			if t := s.token(key); t != nil {
 				t.Revoked = true
@@ -358,6 +367,8 @@ func window(q url.Values, key string, count int) (pager, int, int) {
 }
 
 type view struct {
+	Egress              string
+	Usage               map[string]usage
 	TPage, DPage, APage pager
 	TokenRows           []Token
 	DeviceRows          []Device
@@ -441,6 +452,13 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 		slices.Reverse(v.TokenRows)
 		v.DPage, first, last = window(q, "devices", len(v.Devices))
 		v.DeviceRows = v.Devices[first:last]
+		v.Egress = n.cfg.Egress
+		v.Usage = map[string]usage{}
+		n.mu.Lock()
+		for _, d := range v.DeviceRows {
+			v.Usage[d.ID] = n.traffic[d.ID]
+		}
+		n.mu.Unlock()
 		v.APage, first, last = window(q, "audit", len(v.Audit))
 		for i := first; i < last; i++ {
 			v.Events = append(v.Events, v.Audit[(v.Cursor+len(v.Audit)-1-i)%len(v.Audit)])
@@ -517,3 +535,5 @@ func (p *panel) changePassword(r *http.Request, src string) bool {
 	p.mu.Unlock()
 	return true
 }
+
+func (v view) Address(d Device) string { return v.prefix(d.Slot) }
