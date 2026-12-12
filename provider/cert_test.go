@@ -12,7 +12,7 @@ func TestTrust(t *testing.T) {
 	k := [32]byte{42}
 	ca := Trust{Root: [32]byte(a)}
 	sign := func(role byte, key [32]byte, sk ed25519.PrivateKey) []byte {
-		x, e := (Cert{role, 3, 10, 20, key}).Sign(sk)
+		x, e := (Cert{"", role, 3, 10, 20, key}).Sign(sk)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -57,8 +57,44 @@ func FuzzIssue(f *testing.F) {
 	f.Fuzz(func(t *testing.T, b []byte) {
 		x := Cert{Role: Device, Rights: Tun, Start: 2, End: 7, Key: [32]byte{3}}
 		chain, e := x.Issue(priv, b)
-		if e == nil && (len(chain) != len(b)+Size || len(chain)%Size != 0 || len(chain) > Size*3 || !ed25519.Verify(pub, chain[len(b):len(b)+64], chain[len(b)+64:])) {
+		if e == nil && (len(chain) != len(b)+Size || len(chain) > MaxChain || !ed25519.Verify(pub, chain[len(b):len(b)+64], chain[len(b)+64:])) {
 			t.Fatal("неверный результат выпуска")
 		}
 	})
+}
+
+func TestNamedHub(t *testing.T) {
+	root, sk, _ := ed25519.GenerateKey(nil)
+	pub, ik, _ := ed25519.GenerateKey(nil)
+	p := Cert{Name: "example", Role: Intermediate, Key: [32]byte(pub), Rights: 31, Start: 1, End: 10}
+	mid, _ := p.Sign(sk)
+	h := Cert{Name: "aa.one.example.xst", Role: Hub, Key: [32]byte{1}, Rights: Tun, Start: 2, End: 9}
+	trust := Trust{Root: [32]byte(root), Names: map[[32]byte]string{h.Key: h.Name}}
+	b, e := h.Issue(ik, mid)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = trust.Verify(b, h.Key, true, Tun, 3); e != nil {
+		t.Fatal(e)
+	}
+	trust.Names[h.Key] = "ab.one.example.xst"
+	if _, e = trust.Verify(b, h.Key, true, Tun, 3); e == nil {
+		t.Fatal("чужое имя")
+	}
+	trust.Names[h.Key] = h.Name
+	b[len(mid)+64] ^= 1
+	if _, e = trust.Verify(b, h.Key, true, Tun, 3); e == nil {
+		t.Fatal("подмена имени")
+	}
+	for _, bad := range []string{"", "a.example", "aa.badexample.xst", "Aa.example.xst", "aa-.example.xst", "a..example.xst", "a.example.xst."} {
+		h.Name = bad
+		if _, e = h.Issue(ik, mid); e == nil {
+			t.Fatal(bad)
+		}
+		if raw, e := h.Sign(ik); e == nil {
+			if _, e = (Trust{Root: trust.Root}).Verify(append(mid, raw...), h.Key, true, Tun, 3); e == nil {
+				t.Fatal(bad)
+			}
+		}
+	}
 }

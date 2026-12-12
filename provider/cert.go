@@ -17,7 +17,8 @@ const (
 	Admin
 	Intermediate
 	Cross
-	Size = 128
+	Size     = 128
+	MaxChain = 3 * (Size + 253)
 )
 const (
 	Tun uint16 = 1 << iota
@@ -28,22 +29,24 @@ const (
 )
 
 type Trust struct {
+	Names   map[[32]byte]string
 	Root    [32]byte
 	Chain   []byte
 	Revoked [][32]byte
 }
 type Cert struct {
+	Name       string
 	Role       byte
 	Rights     uint16
 	Start, End uint64
 	Key        [32]byte
 }
 
-var ErrCert = errors.New("XSC2 — неверная подпись, роль, права, срок или отзыв")
+var ErrCert = errors.New("XSC — неверная подпись, роль, права, срок или отзыв")
 var be = binary.BigEndian
 
 func (c Cert) Sign(k ed25519.PrivateKey) ([]byte, error) {
-	if len(k) != ed25519.PrivateKeySize || c.Role < Device || c.Role > Cross || c.Start >= c.End || c.Rights == 0 || c.Key == [32]byte{} {
+	if len(k) != ed25519.PrivateKeySize || !c.validName() || c.Role < Device || c.Role > Cross || c.Start >= c.End || c.Rights == 0 || c.Key == [32]byte{} {
 		return nil, ErrCert
 	}
 	b := make([]byte, 64, Size)
@@ -54,6 +57,11 @@ func (c Cert) Sign(k ed25519.PrivateKey) ([]byte, error) {
 	be.PutUint64(b[16:], c.End)
 	rand.Read(b[24:32])
 	copy(b[32:], c.Key[:])
+	if c.Name != "" {
+		b[3] = '3'
+		b[5] = byte(len(c.Name))
+		b = append(b, c.Name...)
+	}
 	return append(b, ed25519.Sign(k, b)...), nil
 }
 
@@ -66,63 +74,92 @@ func (t Trust) Local(priv [32]byte, hub bool, need uint16, now uint64) (Cert, er
 	return t.Verify(t.Chain, [32]byte(k.PublicKey().Bytes()), hub, need, now)
 }
 
-func (t Trust) Verify(chain []byte, key [32]byte, hub bool, need uint16, now uint64) (Cert, error) {
-	var zero Cert
-	if len(chain) == 0 || len(chain)%Size != 0 || len(chain) > 3*Size || t.Root == [32]byte{} || slices.Contains(t.Revoked, t.Root) {
-		return zero, ErrCert
+// ParseChain проверяет границы элементов. Подписи проверяются отдельно.
+func ParseChain(raw []byte) ([]Cert, error) {
+	if len(raw) == 0 || len(raw) > MaxChain {
+		return nil, ErrCert
 	}
-	parent := Cert{Key: t.Root, End: ^uint64(0), Rights: 0xffff}
-	for len(chain) > 0 {
-		b := chain[:Size]
-		chain = chain[Size:]
-		c := Cert{b[4], be.Uint16(b[6:]), be.Uint64(b[8:]), be.Uint64(b[16:]), [32]byte(b[32:64])}
-		if string(b[:4]) != "XSC2" || b[5] != 0 || c.Key == [32]byte{} || slices.Contains(t.Revoked, c.Key) ||
-			c.Start < parent.Start || c.End > parent.End || now < c.Start || now >= c.End ||
-			c.Rights == 0 || c.Rights & ^parent.Rights != 0 || c.Rights&need != need ||
-			!ed25519.Verify(parent.Key[:], b[:64], b[64:]) {
-			return zero, ErrCert
+	var out []Cert
+	for len(raw) > 0 {
+		if len(raw) < Size || len(out) == 3 {
+			return nil, ErrCert
 		}
-		if len(chain) == 0 {
-			if key != c.Key || (hub && c.Role != Hub) || (!hub && c.Role != Device && c.Role != Admin) {
-				return zero, ErrCert
-			}
-			return c, nil
+		n := int(raw[5])
+		if len(raw) < Size+n || !(string(raw[:4]) == "XSC2" && n == 0 || string(raw[:4]) == "XSC3" && n > 0) {
+			return nil, ErrCert
 		}
-		if !(c.Role == Cross && parent.Role == 0 || c.Role == Intermediate && len(chain) == Size) {
-			return zero, ErrCert
+		c := Cert{Name: string(raw[64 : 64+n]), Role: raw[4], Rights: be.Uint16(raw[6:]), Start: be.Uint64(raw[8:]), End: be.Uint64(raw[16:]), Key: [32]byte(raw[32:64])}
+		if c.Role < Device || c.Role > Cross || !c.validName() || c.Key == [32]byte{} || c.Start >= c.End || c.Rights == 0 {
+			return nil, ErrCert
 		}
-		parent = c
+		out = append(out, c)
+		raw = raw[Size+n:]
 	}
-	return zero, ErrCert
+	return out, nil
+}
+func (c Cert) follows(p Cert) bool {
+	return c.Start >= p.Start && c.End <= p.End && c.Rights & ^p.Rights == 0 && c.within(p) &&
+		(p.Role == 0 || p.Role == Cross && c.Role != Cross || p.Role == Intermediate && c.Role <= Admin)
+}
+func (c Cert) signedBy(k [32]byte, b []byte) bool {
+	n := 64 + len(c.Name)
+	return ed25519.Verify(k[:], b[:n], b[n:n+64])
 }
 
-// Issue проверяет делегирование перед подписью. Ключ корня хранится
-// отдельно, поэтому первую подпись проверяет получатель с закреплённым
-// корнем. Для выдачи сверяем открытый ключ последнего издателя.
+func (t Trust) Verify(chain []byte, key [32]byte, hub bool, need uint16, now uint64) (Cert, error) {
+	certs, e := ParseChain(chain)
+	if e != nil || t.Root == [32]byte{} || slices.Contains(t.Revoked, t.Root) {
+		return Cert{}, ErrCert
+	}
+	p := Cert{Key: t.Root, End: ^uint64(0), Rights: 0xffff}
+	for _, c := range certs {
+		if !c.follows(p) || slices.Contains(t.Revoked, c.Key) || now < c.Start || now >= c.End || c.Rights&need != need || !c.signedBy(p.Key, chain) {
+			return Cert{}, ErrCert
+		}
+		chain = chain[Size+len(c.Name):]
+		p = c
+	}
+	if p.Key != key || hub && p.Role != Hub || !hub && p.Role != Device && p.Role != Admin {
+		return Cert{}, ErrCert
+	}
+	if hub && t.Names != nil {
+		if want, ok := t.Names[key]; !ok || p.Name != want {
+			return Cert{}, ErrCert
+		}
+	}
+	return p, nil
+}
+
+func (t Trust) VerifyIssuer(b []byte, now uint64) (Cert, error) {
+	a, e := ParseChain(b)
+	if e != nil || len(a) != 1 || a[0].Role != Intermediate || now < a[0].Start || now >= a[0].End || !a[0].signedBy(t.Root, b) {
+		return Cert{}, ErrCert
+	}
+	return a[0], nil
+}
+
+// Первую подпись проверяет получатель с закреплённым корнем.
 func (c Cert) Issue(k ed25519.PrivateKey, prefix []byte) ([]byte, error) {
-	if len(k) != ed25519.PrivateKeySize || len(prefix)%Size != 0 || len(prefix) > 2*Size {
+	if len(k) != ed25519.PrivateKeySize {
 		return nil, ErrCert
 	}
-	if c.Role == Cross && len(prefix) > 0 || c.Role == Intermediate && len(prefix) > Size {
-		return nil, ErrCert
-	}
-	child := c
-	for end := len(prefix); end > 0; end -= Size {
-		b := prefix[end-Size : end]
-		parent := Cert{b[4], be.Uint16(b[6:]), be.Uint64(b[8:]), be.Uint64(b[16:]), [32]byte(b[32:64])}
-		if string(b[:4]) != "XSC2" || b[5] != 0 || parent.Key == [32]byte{} ||
-			!(parent.Role == Cross && end == Size || parent.Role == Intermediate && child.Role <= Admin) ||
-			child.Start < parent.Start || child.End > parent.End || child.Rights & ^parent.Rights != 0 {
+	if len(prefix) > 0 {
+		certs, e := ParseChain(prefix)
+		if e != nil || len(certs) > 2 {
 			return nil, ErrCert
 		}
-		if end == len(prefix) {
-			if parent.Key != [32]byte(k[32:]) {
+		b := prefix
+		var parent Cert
+		for i, p := range certs {
+			if p.Role != Cross && p.Role != Intermediate || i > 0 && (!p.follows(parent) || !p.signedBy(parent.Key, b)) {
 				return nil, ErrCert
 			}
-		} else if !ed25519.Verify(parent.Key[:], prefix[end:end+64], prefix[end+64:end+Size]) {
+			parent = p
+			b = b[Size+len(p.Name):]
+		}
+		if parent.Key != [32]byte(k[32:]) || !c.follows(parent) {
 			return nil, ErrCert
 		}
-		child = parent
 	}
 	leaf, e := c.Sign(k)
 	if e != nil {

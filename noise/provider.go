@@ -20,8 +20,8 @@ const MeshMode = 4
 const ProbeMode = 5
 
 func SupportsPath(t provider.Trust) bool {
-	n := len(t.Chain)
-	return n >= provider.Size && t.Chain[n-provider.Size+7]&byte(provider.Link) != 0
+	a, e := provider.ParseChain(t.Chain)
+	return e == nil && a[len(a)-1].Rights&provider.Link != 0
 }
 
 // Mesh — xlink между двумя хабами с проверкой обеих ролей (XS_MESH в steer).

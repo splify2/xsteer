@@ -29,6 +29,7 @@ import (
 	"github.com/splify2/xsteer/hub"
 	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/noise"
+	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/wire"
 )
@@ -788,7 +789,8 @@ func cmdCheck(args []string) error {
 			if e != nil {
 				return e
 			}
-			fmt.Printf("цепочка %d, роль %d, службы 0x%04x, действует до %d Unix\n", len(c.Trust.Chain)/128, cert.Role, cert.Rights, cert.End)
+			chain, _ := provider.ParseChain(c.Trust.Chain)
+			fmt.Printf("цепочка %d, роль %d, службы 0x%04x, действует до %d Unix\n", len(chain), cert.Role, cert.Rights, cert.End)
 		}
 	}
 	fmt.Printf("%s: %s, разбор прошёл\n", path, role)

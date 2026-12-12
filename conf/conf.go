@@ -405,7 +405,7 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 				c.Provider = true
 			case ieq(key, "Certificate"):
 				b, e := hex.DecodeString(val)
-				if e != nil || len(c.Trust.Chain) != 0 || len(b) == 0 || len(b)%provider.Size != 0 || len(b) > 3*provider.Size {
+				if _, err := provider.ParseChain(b); e != nil || len(c.Trust.Chain) != 0 || err != nil {
 					return nil, nil, provider.ErrCert
 				}
 				c.Trust.Chain = b
