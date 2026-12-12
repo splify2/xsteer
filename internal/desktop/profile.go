@@ -146,6 +146,37 @@ func (p Profile) AddNodes(invite Profile) (Profile, error) {
 	if !c.Provider || !other.Provider || other.Trust.Root != c.Trust.Root {
 		return p, errors.New("у профилей разные провайдеры")
 	}
+	if c.Trust.Names != nil || other.Trust.Names != nil {
+		if c.Trust.Names == nil || other.Trust.Names == nil || !bytes.Equal(c.TLSCA, other.TLSCA) {
+			return p, errProfile
+		}
+		// Части двух подписей объединять нельзя. Новый каталог обязан
+		// подтверждать все сохранённые пары имени и ключа.
+		d, err := xlink.Verify(other.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+		if err != nil {
+			return p, errProfile
+		}
+		names := d.Names()
+		for _, node := range p.Nodes {
+			key, err := conf.KeyDecodeURL(node.Key)
+			if err != nil || names[key] != node.Endpoint || node.Endpoint == "" {
+				return p, errProfile
+			}
+		}
+		c.SignedNodes, c.Trust.Names = other.SignedNodes, names
+		if err := p.Nodes[p.Selected].apply(c); err != nil {
+			return p, err
+		}
+		next := p
+		next.Nodes = make([]Node, 0, len(d.Nodes))
+		for i, n := range d.Nodes {
+			next.Nodes = append(next.Nodes, Node{n.Name, conf.KeyEncodeURL(n.Key)})
+			if n.Key == c.Peers[0].Pub {
+				next.Selected = i
+			}
+		}
+		return next.save(c, s)
+	}
 	var nodes []Node
 	known := make(map[string][32]byte)
 	for _, list := range [][]Node{p.Nodes, invite.Nodes} {
