@@ -59,7 +59,7 @@ func Approve(dir string, key [32]byte, chain []byte, setting string) error {
 	if _, e := os.Stat(name(dir, key, ".request")); e != nil {
 		return e
 	}
-	if len(chain) < 128 || len(chain)%128 != 0 || len(chain) > 384 || [32]byte(chain[len(chain)-96:]) != key {
+	if cs, e := provider.ParseChain(chain); e != nil || cs[len(cs)-1].Key != key {
 		return provider.ErrCert
 	}
 	ip, e := netip.ParsePrefix(setting)
