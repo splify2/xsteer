@@ -49,6 +49,11 @@ Section
  File "${SOURCE}/xsteer.exe"
  File "${SOURCE}/wintun.dll"
  File "${SOURCE}/Wintun-LICENSE.txt"
+!if "${ARCH}" == "amd64"
+ File "${SOURCE}/WinDivert.dll"
+ File "${SOURCE}/WinDivert64.sys"
+ File "${SOURCE}/WinDivert-LICENSE.txt"
+!endif
  WriteUninstaller "$INSTDIR\uninstall.exe"
  WriteRegStr HKLM "${APPKEY}" "DisplayName" "xsteer"
  WriteRegStr HKLM "${APPKEY}" "DisplayVersion" "${BUILD}"
@@ -71,6 +76,11 @@ Section "Uninstall"
  Delete /REBOOTOK "$INSTDIR\xsteer.exe"
  Delete /REBOOTOK "$INSTDIR\wintun.dll"
  Delete "$INSTDIR\Wintun-LICENSE.txt"
+!if "${ARCH}" == "amd64"
+ Delete /REBOOTOK "$INSTDIR\WinDivert.dll"
+ Delete /REBOOTOK "$INSTDIR\WinDivert64.sys"
+ Delete "$INSTDIR\WinDivert-LICENSE.txt"
+!endif
  Delete "$INSTDIR\uninstall.exe"
  RMDir "$INSTDIR"
 SectionEnd

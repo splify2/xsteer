@@ -13,6 +13,21 @@ if [ ! -f "$archive" ]; then
 fi
 echo "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51  $archive" | sha256sum -c -
 python3 -m zipfile -e "$archive" build/windows
+# Официальный архив сверён с копией https://reqrypt.org/download/WinDivert-2.2.2-A.zip.
+divert=WinDivert-2.2.2-A
+zip=${WINDIVERT_ZIP:-build/windows/$divert.zip}
+if [ ! -f "$zip" ]; then
+ curl -fsSL "https://github.com/basil00/WinDivert/releases/download/v2.2.2/$divert.zip" -o "$zip.tmp"
+ mv "$zip.tmp" "$zip"
+fi
+echo "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15  $zip" | sha256sum -c -
+python3 -m zipfile -e "$zip" build/windows
+(cd "build/windows/$divert" && sha256sum -c - <<'SUMS'
+c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2  x64/WinDivert.dll
+8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2  x64/WinDivert64.sys
+14a0cb5214d536e4fdae6aa3f5696f981eeda106cd026e9794bba489ee79d628  LICENSE
+SUMS
+)
 sign() {
  if [ -n "${SIGN_EXE:-}" ]; then "$SIGN_EXE" "$1"; fi
 }
@@ -26,6 +41,10 @@ for arch in amd64 arm64; do
  for app in xsteer-gui xsteer-service xsteer; do sign "$dir/$app.exe"; done
  cp "build/windows/wintun/bin/$arch/wintun.dll" "$dir/"
  cp build/windows/wintun/LICENSE.txt "$dir/Wintun-LICENSE.txt"
+ if [ "$arch" = amd64 ]; then
+  cp "build/windows/$divert/x64/WinDivert.dll" "build/windows/$divert/x64/WinDivert64.sys" "$dir/"
+  cp "build/windows/$divert/LICENSE" "$dir/WinDivert-LICENSE.txt"
+ fi
  output="$PWD/dist/xsteer-windows-$arch-setup.exe"
  makensis -V2 "-DARCH=$arch" "-DBUILD=$build" "-DSOURCE=$dir" "-DOUTPUT=$output" packaging/windows/setup.nsi
  sign "$output"
