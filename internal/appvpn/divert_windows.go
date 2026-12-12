@@ -12,6 +12,7 @@ import (
 )
 
 const (
+	networkFilter = "outbound and !loopback and (tcp or udp or fragment)"
 	networkLayer  = 0
 	flowLayer     = 2
 	socketLayer   = 3
@@ -53,7 +54,7 @@ func load() (*driver, error) {
 	}{
 		{&d.sockets, socketLayer, sniffRecvOnly, "true"},
 		{&d.flows, flowLayer, sniffRecvOnly, "true"},
-		{&d.network, networkLayer, 0, "outbound and !loopback and (tcp or udp or fragment)"},
+		{&d.network, networkLayer, 0, networkFilter},
 	} {
 		filter, _ := windows.BytePtrFromString(cfg.filter)
 		h, _, e := d.open.Call(uintptr(unsafe.Pointer(filter)), cfg.layer, 0, cfg.flags)
