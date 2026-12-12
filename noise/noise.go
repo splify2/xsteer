@@ -154,6 +154,7 @@ func (hs *HS) random(n int) ([]byte, error) {
 // Wipe обнуляет состояние. Обязательно после Split: в нём лежат ck и ключ шага, из которых
 // выводятся транспортные ключи.
 func (hs *HS) Wipe() {
+	hs.k.Close()
 	*hs = HS{}
 }
 
@@ -175,6 +176,8 @@ func (hs *HS) mixHash(data ...[]byte) {
 func (hs *HS) mixKey(ikm []byte) error {
 	prk := hkdf.Extract(sha256.New, ikm, hs.ck[:])
 	var out [64]byte
+	defer clear(out[:])
+	defer clear(prk)
 	if _, err := io.ReadFull(hkdf.Expand(sha256.New, prk, nil), out[:]); err != nil {
 		return ErrCrypto
 	}
@@ -186,6 +189,7 @@ func (hs *HS) mixKey(ikm []byte) error {
 	if err != nil {
 		return err
 	}
+	hs.k.Close()
 	hs.k = k
 	return nil
 }
@@ -229,6 +233,8 @@ func (hs *HS) split() (i2r, r2i *Keys, err error) {
 	// эпохи ничего не знают, продолжают считать в точности прежние ключи — совместимость на
 	// проводе не тронута.
 	var out [152]byte
+	defer clear(out[:])
+	defer clear(prk)
 	if _, err := io.ReadFull(hkdf.Expand(sha256.New, prk, []byte("xsteer split")), out[:]); err != nil {
 		return nil, nil, ErrCrypto
 	}
@@ -236,11 +242,13 @@ func (hs *HS) split() (i2r, r2i *Keys, err error) {
 		return nil, nil, err
 	}
 	if r2i, err = newKeys(hs.aead, out[44:76], out[76:88]); err != nil {
+		i2r.Close()
 		return nil, nil, err
 	}
 	copy(i2r.root[:], out[88:120])
 	copy(r2i.root[:], out[120:152])
 	// Ключ шага больше не нужен: Split — его последнее применение.
+	hs.k.Close()
 	hs.k = nil
 	return i2r, r2i, nil
 }
@@ -253,6 +261,8 @@ func (hs *HS) split() (i2r, r2i *Keys, err error) {
 func (hs *HS) authKey() (*Keys, error) {
 	prk := hkdf.Extract(sha256.New, nil, hs.ck[:])
 	var out [44]byte
+	defer clear(out[:])
+	defer clear(prk)
 	if _, err := io.ReadFull(hkdf.Expand(sha256.New, prk, []byte("xsteer auth")), out[:]); err != nil {
 		return nil, ErrCrypto
 	}
@@ -397,6 +407,7 @@ func (hs *HS) ClientHello(priv, hubPub [32]byte, sni string, mtu, connID int,
 			inner = err
 			return err
 		}
+		defer ak.Close()
 		var plain [sidPlain]byte
 		if err := pay.pack(plain[:], hs.rnd); err != nil {
 			inner = err
@@ -666,6 +677,7 @@ func (hs *HS) ServerRead(priv [32]byte, rec []byte, rnd io.Reader) error {
 	if err != nil {
 		return err
 	}
+	defer ak.Close()
 	sid := make([]byte, 32)
 	copy(sid, rec[ref.SIDOff:ref.SIDOff+32])
 	plain, err := ak.Open(sid, aad, 0)

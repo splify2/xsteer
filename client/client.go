@@ -869,8 +869,9 @@ type sess struct {
 	// reasm принадлежит горутине приёма. batchMax и coolUntil пишет и горутина приёма (потеря у
 	// хаба), и горутина времени (рост), а читает отправка, поэтому они атомарные: на обычных
 	// int это гонка данных, и «схлопни немедленно» могло потеряться под растущим batchMax.
-	reasm     wire.Reasm
-	lastDrops uint64
+	reasm         wire.Reasm
+	receivedDrops atomic.Uint64
+	lastDrops     uint64
 	// batchMax — сколько кадров класть в одну запись СЕЙЧАС. Не постоянная: разрезанная запись
 	// гибнет целиком при потере любого сегмента, поэтому на рваном пути пачка обязана схлопываться
 	// до одного кадра. Растёт по чистой обратной связи, падает мгновенно.
@@ -1289,6 +1290,7 @@ func (c *Client) inSeg(s *sess, id int, buf []byte, isn uint32, dev tun.Device, 
 		}
 		c.onFrame(s, id, pt, dev)
 	})
+	s.receivedDrops.Store(s.reasm.Dropped)
 	return true
 }
 
@@ -1456,7 +1458,7 @@ func (c *Client) timeLoop(ctx context.Context, id int, s *sess, dev tun.Device, 
 		// Обратная связь по сборке: если у НАС не собираются записи, надо сказать об этом той
 		// стороне — она одна может уменьшить пачку. Молча терпеть значило бы, что на рваном пути
 		// пачки делают хуже, а не лучше, и никто об этом не узнает.
-		if drops := s.reasm.Dropped; drops > s.lastDrops && now-s.lastReport >= reasmReportMS {
+		if drops := s.receivedDrops.Load(); drops > s.lastDrops && now-s.lastReport >= reasmReportMS {
 			frame := make([]byte, wire.HdrRoom+8+wire.Tag)
 			if n := wire.LossBuild(frame[wire.HdrRoom:wire.HdrRoom+8], int(drops-s.lastDrops)); n > 0 {
 				if c.sendFrame(s, frame, n) == nil {

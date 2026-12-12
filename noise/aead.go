@@ -263,6 +263,9 @@ func (k *Keys) Close() {
 	if k == nil {
 		return
 	}
+	clear(k.root[:])
+	clear(k.iv[:])
+	clear(k.prevIV[:])
 	if k.aead != nil {
 		k.aead.close()
 		k.aead = nil
