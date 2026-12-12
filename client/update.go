@@ -14,6 +14,7 @@ import (
 
 func (c *Client) updates(ctx context.Context) {
 	cfg := c.opt.Conf
+	saved := cfg
 	var revision uint64
 	timer := time.NewTicker(time.Minute)
 	defer timer.Stop()
@@ -32,6 +33,15 @@ func (c *Client) updates(ctx context.Context) {
 			next, rev, e := c.acceptUpdate(cfg, data, revision)
 			if e == nil {
 				cfg, revision = next, rev
+				if c.opt.Credentials != nil && (!bytes.Equal(saved.SignedNodes, cfg.SignedNodes) || !bytes.Equal(saved.Trust.Chain, cfg.Trust.Chain)) {
+					proof, _, _, _, _ := xlink.DecodeUpdate(data)
+					u := conf.Credentials{Cross: bytes.Clone(proof), Chain: cfg.Trust.Chain, Nodes: cfg.SignedNodes}
+					if err := c.opt.Credentials(u); err == nil {
+						saved = cfg
+					} else {
+						c.logf("профиль xlink применён в памяти, повторю сохранение через минуту: %v", err)
+					}
+				}
 			} else {
 				c.logf("xlink отклонил обновление профиля: %v", e)
 			}
@@ -91,7 +101,10 @@ func (c *Client) acceptUpdate(cfg *conf.Conf, data []byte, revision uint64) (*co
 		return nil, 0, e
 	}
 	u := conf.Credentials{Cross: bytes.Clone(cross), Chain: bytes.Clone(chain), Nodes: bytes.Clone(nodes)}
-	next, e := cfg.WithCredentials(u, c.opt.Sec.Priv)
+	current, _ := c.trust.Snapshot()
+	base := *cfg
+	base.Trust = current
+	next, e := base.WithCredentials(u, c.opt.Sec.Priv)
 	if e != nil {
 		return nil, 0, e
 	}
@@ -102,14 +115,10 @@ func (c *Client) acceptUpdate(cfg *conf.Conf, data []byte, revision uint64) (*co
 		return nil, 0, provider.ErrCert
 	}
 	next.Trust = r.Apply(next.Trust, now)
+	c.updatedProfile.Store(next)
 	c.trust.Publish(next.Trust)
 	if !c.opt.FixedEndpoint && !c.opt.KillSwitch && next.Peers[0].Endpoint == cfg.Peers[0].Endpoint {
 		c.updatedPort.Store(uint32(next.Peers[0].EndpointPort))
-	}
-	if c.opt.Credentials != nil && (!bytes.Equal(cfg.SignedNodes, nodes) || !bytes.Equal(cfg.Trust.Chain, chain)) {
-		if err := c.opt.Credentials(u); err != nil {
-			return nil, 0, err
-		}
 	}
 	return next, r.Revision, nil
 }

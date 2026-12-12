@@ -50,7 +50,8 @@ type Options struct {
 	Sec         *conf.Secrets
 	// Device — имя устройства. Пустое означает «выбери сам» (xs0).
 	Device string
-	// Conns — сколько соединений открыть к хабу. Ноль означает «по одному на ядро, но не больше
+	// Conns задаёт число соединений для прежнего протокола. В xsteer 2 числом управляет scale.
+	// Ноль означает «по одному на ядро, но не больше
 	// wire.ConnsMax».
 	Conns int
 	// AESPreferred — есть ли у процессора аппаратный AES. Решает, какой шифр будет согласован;
@@ -151,6 +152,7 @@ type Client struct {
 	receiveMu            sync.Mutex
 	updating             atomic.Bool
 	updatedPort          atomic.Uint32
+	updatedProfile       atomic.Pointer[conf.Conf]
 	trust                *conf.TrustStore
 	carrier              transport.Client
 	paths                xlink.Book

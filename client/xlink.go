@@ -71,7 +71,11 @@ func (c *Client) startMonitor(p *prepared, home xlink.Path, id int) *monitor {
 		return nil
 	}
 	m := &monitor{current: p, home: home, id: id, requests: make(chan search, 1)}
-	m.list, _ = xlink.Verify(c.opt.Conf.SignedNodes, c.opt.Conf.Trust, uint64(time.Now().Unix()))
+	cfg := c.updatedProfile.Load()
+	if cfg == nil {
+		cfg = c.opt.Conf
+	}
+	m.list, _ = xlink.Verify(cfg.SignedNodes, cfg.Trust, uint64(time.Now().Unix()))
 	r := &xlink.Report{Capacity: xlink.Capacity{CPU: noise.CipherKbps(p.tx.Kind()), Limit: c.opt.Conf.LinkKbps},
 		EntryIP: binary.BigEndian.Uint32(p.path.Addr.Addr().AsSlice()), Port: uint32(p.path.Addr.Port()), Transport: uint32(p.path.Transport),
 		Action: p.action, Result: p.result, Shelf: p.shelf}

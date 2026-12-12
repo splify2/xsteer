@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/hex"
 	"os"
 	"path/filepath"
+	"regexp"
 
 	"github.com/splify2/xsteer/conf"
 )
@@ -35,16 +38,21 @@ func persistCredentials(path string, sec *conf.Secrets) func(conf.Credentials) e
 		if e != nil {
 			return e
 		}
-		text, e := conf.Render(c, k)
+		text := credentialLines(prior, c)
+		checked, key, e := conf.Parse(text, conf.RoleSpoke)
 		if e != nil {
 			return e
+		}
+		defer key.Wipe()
+		if key.Priv != k.Priv || checked.Trust.Root != c.Trust.Root || !bytes.Equal(checked.Trust.Chain, c.Trust.Chain) || !bytes.Equal(checked.SignedNodes, c.SignedNodes) {
+			return os.ErrInvalid
 		}
 		f, e := os.CreateTemp(filepath.Dir(path), ".xsteer-")
 		if e != nil {
 			return e
 		}
 		defer os.Remove(f.Name())
-		if _, e = f.WriteString(text); e == nil {
+		if _, e = f.Write(text); e == nil {
 			e = f.Sync()
 		}
 		if err := f.Close(); e == nil {
@@ -54,8 +62,28 @@ func persistCredentials(path string, sec *conf.Secrets) func(conf.Credentials) e
 			e = os.Rename(f.Name(), path)
 		}
 		if e == nil {
-			original = []byte(text)
+			original = text
 		}
 		return e
 	}
+}
+
+// Меняются только значения трёх подписанных полей. Строки с параметрами
+// интерфейса, переносы, комментарии и закрытый ключ сохраняются дословно.
+var profileLines = regexp.MustCompile(`(?i)(^|[\r\n])([ \t]*(ProviderRoot|Certificate)[ \t]*=[ \t]*|# XNodes64 )[^ \t\r\n]+`)
+
+func credentialLines(old []byte, c *conf.Conf) []byte {
+	return profileLines.ReplaceAllFunc(old, func(b []byte) []byte {
+		match := profileLines.FindSubmatch(b)
+		var value string
+		switch {
+		case bytes.EqualFold(match[3], []byte("ProviderRoot")):
+			value = conf.KeyEncode(c.Trust.Root)
+		case bytes.EqualFold(match[3], []byte("Certificate")):
+			value = hex.EncodeToString(c.Trust.Chain)
+		default:
+			value = base64.StdEncoding.EncodeToString(c.SignedNodes)
+		}
+		return append(bytes.Clone(b[:len(match[1])+len(match[2])]), value...)
+	})
 }
