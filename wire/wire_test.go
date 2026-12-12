@@ -546,9 +546,12 @@ func TestПачкаКадров(t *testing.T) {
 		t.Errorf("из предельной пачки доставлено %d кадров, а клали %d", delivered, BatchFramesMax)
 	}
 	nover := BatchBuild(dst, over)
-	if nover == 0 {
-		t.Fatal("контейнер с лишним кадром не собрался")
+	if nover != 0 {
+		t.Fatal("собран контейнер с лишним кадром")
 	}
+	// Собираем ошибочный ввод вручную, чтобы проверить независимо и приёмник.
+	copy(dst[nlim:], []byte{0, 1, 1})
+	nover = nlim + 3
 	delivered = 0
 	if BatchIter(dst[:nover], count) {
 		t.Errorf("контейнер из %d кадров принят при пределе %d", len(over), BatchFramesMax)

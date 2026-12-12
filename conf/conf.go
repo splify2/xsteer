@@ -1,11 +1,13 @@
 package conf
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
 	"github.com/splify2/xsteer/provider"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -98,20 +100,8 @@ type Secrets struct {
 
 // Wipe затирает приватный ключ.
 //
-// В Go нет volatile, и компилятор вправе выбросить запись в память, которая больше не
-// читается. Поэтому затирание идёт через функцию, которая память ещё и ЧИТАЕТ (в глобальную
-// переменную-приёмник): выбросить такую запись он уже не может. Приём тот же, что в C с
-// volatile-указателем, и по той же причине — обещание «ключ не останется в памяти процесса»
-// не должно зависеть от настроения оптимизатора.
-func (s *Secrets) Wipe() {
-	for i := range s.Priv {
-		s.Priv[i] = 0
-	}
-	wipeSink += int(s.Priv[0]) | int(s.Priv[31])
-	s.HasPriv = false
-}
-
-var wipeSink int
+// Разным соединениям не нужна общая переменная для затирания.
+func (s *Secrets) Wipe() { clear(s.Priv[:]); s.HasPriv = false; runtime.KeepAlive(s) }
 
 // Ключи wg, поведение которых мы не реализуем. Отвергаются НАЗЫВАЯ замену: человек,
 // скопировавший конфигурацию из wg-quick, обязан узнать, что его PostUp не выполнится, —
@@ -219,6 +209,9 @@ func parsePfx(s string) (Allowed, bool) {
 // процесса — поэтому её и проверяет тест литералами. Это единственное место, куда в клиент
 // попадает текст, написанный человеком руками.
 func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
+	if bytes.IndexByte(text, 0) >= 0 {
+		return nil, nil, fmt.Errorf("нулевой байт в конфигурации")
+	}
 	c := &Conf{}
 	s := &Secrets{}
 	if len(text) > ConfMax {

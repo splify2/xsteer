@@ -72,7 +72,7 @@ func ParseLink(s string, role Role) (*Conf, *Secrets, string, error) {
 	}
 	u, err := url.Parse(s)
 	if err != nil {
-		return nil, nil, "", fmt.Errorf("ссылка не разобралась: %w", err)
+		return nil, nil, "", fmt.Errorf("ссылка не разобралась")
 	}
 	if !strings.EqualFold(u.Scheme, LinkScheme) {
 		return nil, nil, "", fmt.Errorf("ссылка не xs:// (схема %q)", u.Scheme)
@@ -144,6 +144,9 @@ func ParseLink(s string, role Role) (*Conf, *Secrets, string, error) {
 				"верное, ссылка не говорит", lk, prev, k)
 		}
 		seen[lk] = k
+		if strings.ContainsAny(vs[0], "\x00\r\n") {
+			return nil, nil, "", fmt.Errorf("недопустимый символ в параметре ссылки")
+		}
 		v := strings.TrimSpace(vs[0])
 		if v == "" {
 			return nil, nil, "", fmt.Errorf("у параметра %s нет значения", k)

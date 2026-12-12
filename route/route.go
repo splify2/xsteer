@@ -217,8 +217,8 @@ func MSSClamp(ip []byte, mtu int) bool {
 	if total < hl+20 || total > n {
 		return false
 	}
-	// Фрагмент, кроме первого, заголовка TCP не несёт вовсе.
-	if (int(ip[6])<<8|int(ip[7]))&0x1FFF != 0 {
+	// Не меняем и первый фрагмент, если за ним следуют другие.
+	if (int(ip[6])<<8|int(ip[7]))&0x3FFF != 0 {
 		return false
 	}
 	tcp := ip[hl:total]
@@ -289,7 +289,7 @@ func FlowHash(ip []byte) uint32 {
 	// (ICMP, фрагменты) поток определяется адресами, и это верно — фрагменты одного пакета
 	// обязаны уйти по одному пути.
 	if (ip[9] == 6 || ip[9] == 17) && hl >= 20 && n >= hl+4 &&
-		(int(ip[6])<<8|int(ip[7]))&0x1FFF == 0 {
+		(int(ip[6])<<8|int(ip[7]))&0x3FFF == 0 {
 		for i := hl; i < hl+4; i++ {
 			h ^= uint32(ip[i])
 			h *= 16777619

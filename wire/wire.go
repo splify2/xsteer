@@ -197,7 +197,7 @@ func RecParse(seg []byte) ([]byte, error) {
 	// РОВНО остаток сегмента, а не «не больше». Одна датаграмма — одна запись, и запись,
 	// заявившая меньше, чем лежит в сегменте, означала бы поток: там, где потока нет, это либо
 	// чужой пакет, либо попытка спрятать за концом записи что-то ещё.
-	if n != len(seg)-RecHdr || n < Tag {
+	if n != len(seg)-RecHdr || n < Tag || n > MaxRecord {
 		return nil, ErrLength
 	}
 	return seg[RecHdr:], nil
@@ -274,10 +274,11 @@ const WinRing = 256
 
 // Window — окно приёма одного направления одного соединения.
 type Window struct {
-	max  uint32 // самое дальнее принятое смещение
-	ring [WinRing]uint32
-	n    int // сколько заполнено, пока кольцо не обернулось
-	head int // куда писать следующее
+	floor uint32 // наибольшее из вытесненных смещений
+	max   uint32 // самое дальнее принятое смещение
+	ring  [WinRing]uint32
+	n     int // сколько заполнено, пока кольцо не обернулось
+	head  int // куда писать следующее
 }
 
 // Reset возвращает окно в исходное состояние: нужно при подъёме соединения заново.
@@ -301,13 +302,8 @@ func (w *Window) Check(rel uint32) bool {
 	if int32(rel-w.max) > 0 {
 		return true
 	}
-	if w.n == WinRing {
-		// Кольцо обернулось: старейшее помнимое лежит там, куда сейчас писать. Всё, что старше
-		// него, отвергаем — не потому, что это точно повтор, а потому, что проверить нечем, а
-		// пропустить непроверенное здесь нельзя.
-		if int32(rel-w.ring[w.head]) < 0 {
-			return false
-		}
+	if w.n == WinRing && w.floor != 0 && int32(rel-w.floor) <= 0 {
+		return false
 	}
 	for i := 0; i < w.n; i++ {
 		if w.ring[i] == rel {
@@ -319,6 +315,12 @@ func (w *Window) Check(rel uint32) bool {
 
 // Commit запоминает принятое смещение. Только после сошедшегося тега — см. Check.
 func (w *Window) Commit(rel uint32) {
+	if w.n == WinRing {
+		old := w.ring[w.head]
+		if w.floor == 0 || int32(old-w.floor) > 0 {
+			w.floor = old
+		}
+	}
 	w.ring[w.head] = rel
 	w.head = (w.head + 1) % WinRing
 	if w.n < WinRing {
@@ -392,26 +394,45 @@ type Reasm struct {
 // случается. Поэтому вызывающий обязан звать Feed в цикле, пока нагрузка не кончится (см. FeedAll),
 // а не один раз на сегмент.
 func (r *Reasm) Feed(seq uint32, isnRX uint32, payload []byte) (body, hdr []byte, rel uint32, ok bool, used int) {
-	if r.active && seq == r.nextSeq {
-		// Берём РОВНО недостающий хвост записи, а не всю нагрузку: за концом записи в той же
-		// нагрузке может лежать следующая — её разберёт следующий круг цикла.
-		want := RecHdr + r.need - len(r.buf)
-		if want > len(payload) {
-			r.buf = append(r.buf, payload...)
-			r.nextSeq = seq + uint32(len(payload))
-			return nil, nil, 0, false, len(payload)
-		}
-		r.buf = append(r.buf, payload[:want]...)
-		r.active = false
-		return r.buf[RecHdr:], r.buf[:RecHdr], r.rel0, true, want
-	}
-	if r.active {
-		// Продолжение не пришло: сегмент потерялся или приехал не по порядку. Незаконченное
-		// выбрасываем — держать его дольше значило бы склеить чужие байты с нашими.
+	if r.active && seq != r.nextSeq {
 		r.active = false
 		r.Dropped++
 	}
-	if len(payload) < RecMin {
+	if len(payload) == 0 {
+		return nil, nil, 0, false, 0
+	}
+	if r.active {
+		if len(r.buf) < RecHdr {
+			used = min(RecHdr-len(r.buf), len(payload))
+			r.buf = append(r.buf, payload[:used]...)
+			r.nextSeq += uint32(used)
+			if len(r.buf) < RecHdr {
+				return nil, nil, 0, false, used
+			}
+			r.need = int(r.buf[3])<<8 | int(r.buf[4])
+			if r.buf[0] != recType || r.buf[1] != recV0 || r.buf[2] != recV1 || r.need < Tag || r.need > MaxRecord {
+				r.active = false
+				r.Dropped++
+				return nil, nil, 0, false, len(payload)
+			}
+		}
+		take := min(RecHdr+r.need-len(r.buf), len(payload)-used)
+		r.buf = append(r.buf, payload[used:used+take]...)
+		r.nextSeq += uint32(take)
+		used += take
+		if len(r.buf) < RecHdr+r.need {
+			return nil, nil, 0, false, used
+		}
+		r.active = false
+		return r.buf[RecHdr:], r.buf[:RecHdr], r.rel0, true, used
+	}
+	if len(payload) < RecHdr {
+		if payload[0] == recType && (len(payload) < 2 || payload[1] == recV0) && (len(payload) < 3 || payload[2] == recV1) {
+			r.buf = append(r.buf[:0], payload...)
+			r.active = true
+			r.nextSeq = seq + uint32(len(payload))
+			r.rel0 = Rel(seq, isnRX)
+		}
 		return nil, nil, 0, false, len(payload)
 	}
 	if payload[0] != recType || payload[1] != recV0 || payload[2] != recV1 {
@@ -499,11 +520,14 @@ const BatchHdr = 1
 // Один кадр в пачку НЕ кладётся: он едет как есть, без контейнера, потому что так дешевле на байт
 // и потому что подавляющее большинство записей — одиночные (интерактивный трафик).
 func BatchBuild(dst []byte, frames [][]byte) int {
-	if len(frames) < 2 {
+	if len(frames) < 2 || len(frames) > BatchFramesMax {
 		return 0
 	}
 	need := BatchHdr
 	for _, f := range frames {
+		if len(f) == 0 || len(f) > MaxPlain {
+			return 0
+		}
 		need += 2 + len(f)
 	}
 	// Предел ОТКРЫТОГО текста, а не ёмкости буфера: буфер держит MaxRecord+Tag и пропустил бы
@@ -539,7 +563,7 @@ func BatchBuild(dst []byte, frames [][]byte) int {
 // hub: batchMax выше неё не растёт), и в реализации на C, а сама константа равна восьми с первого
 // дня формата, поэтому предел не отвергнет пачку, собранную уже установленными версиями.
 func BatchIter(pt []byte, fn func(frame []byte)) bool {
-	if len(pt) < BatchHdr || pt[0] != CtlBatch {
+	if len(pt) <= BatchHdr || len(pt) > MaxPlain || pt[0] != CtlBatch {
 		return false
 	}
 	frames := 0

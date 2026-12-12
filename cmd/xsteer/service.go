@@ -70,7 +70,7 @@ func cmdService(a []string) error {
 		fmt.Println("Ключ заявки", conf.KeyEncode(pub))
 	}
 	hub := cfg.Peers[0]
-	addr := fmt.Sprintf("%s:%d", hub.Endpoint, hub.EndpointPort)
+	addr := net.JoinHostPort(hub.Endpoint, fmt.Sprint(hub.EndpointPort))
 	var nc net.Conn
 	if cfg.Transport != "tcp" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
