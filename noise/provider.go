@@ -46,11 +46,16 @@ var ErrChannel = errors.New("xsteer 2 — недопустимая служба 
 
 func sendInner(s *wire.Stream, k *Keys, n uint64, b []byte) error {
 	r := make([]byte, wire.RecHdr+len(b)+wire.Tag)
-	if err := wire.RecBuild(r, len(b)+wire.Tag); err != nil {
+	copy(r[wire.RecHdr:], b)
+	return sealRecord(s, k, n, r)
+}
+func sealRecord(s *wire.Stream, k *Keys, n uint64, r []byte) error {
+	size := len(r) - wire.RecHdr
+	if err := wire.RecBuild(r, size); err != nil {
 		return err
 	}
-	copy(r[wire.RecHdr:], b)
-	if _, err := k.Seal(r[wire.RecHdr:], len(b), r[:wire.RecHdr], n); err != nil {
+	if _, err := k.Seal(r[wire.RecHdr:], size-wire.Tag, r[:wire.RecHdr], n); err != nil {
+		clear(r)
 		return err
 	}
 	return s.WriteRaw(r)

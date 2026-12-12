@@ -15,6 +15,7 @@ type Session struct {
 	Tx, Rx  *Keys
 	Channel Channel
 	Service byte
+	row     []byte
 }
 
 func (s *Session) Close() { s.Tx.Close(); s.Rx.Close() }
@@ -26,16 +27,22 @@ func NewSession(st *wire.Stream, tx, rx *Keys, ch Channel) *Session {
 	for id <= 16 && 1<<(id-1) != ch.Mask {
 		id++
 	}
-	return &Session{st, tx, rx, ch, id}
+	return &Session{S: st, Tx: tx, Rx: rx, Channel: ch, Service: id}
 }
 func (s *Session) Write(op byte, id uint32, b []byte) error {
 	if !s.Channel.Valid() || len(b) > wire.MaxPlain-wire.ChannelHeader || op == 0 {
 		return ErrChannel
 	}
-	r := make([]byte, wire.ChannelHeader+len(b))
+	// Буфер принадлежит единственному писателю до возврата WriteRaw.
+	if s.row == nil {
+		s.row = make([]byte, wire.RecHdr+wire.MaxRecord)
+	}
+	n := wire.ChannelHeader + len(b)
+	record := s.row[:wire.RecHdr+n+wire.Tag]
+	r := record[wire.RecHdr : wire.RecHdr+n]
 	(wire.Frame{Service: s.Service, Op: op, ID: id}).Put(r)
 	copy(r[wire.ChannelHeader:], b)
-	return sendInner(s.S, s.Tx, s.S.TxNext(), r)
+	return sealRecord(s.S, s.Tx, s.S.TxNext(), record)
 }
 func (s *Session) Read() (wire.Frame, []byte, error) {
 	b, h, off, e := s.S.ReadRecord()
