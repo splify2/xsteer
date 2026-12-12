@@ -27,6 +27,7 @@ import (
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/hub"
 	"github.com/splify2/xsteer/noise"
+	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/wire"
 )
 
@@ -85,9 +86,8 @@ func usage() {
                       невозможен без драйвера); цена — TCP внутри TCP
     --no-stream       выключить режим потока там, где он включён по умолчанию
     --stream-port <N> порт хаба для режима потока (по умолчанию порт из Endpoint)
-    --kill-switch     не возвращать маршрут по умолчанию, если туннель перестал нести трафик.
-                      Без ключа сеть возвращается физическому интерфейсу (связь важнее);
-                      с ключом трафик не пойдёт вовсе, но и наружу открытым не выйдет
+    --kill-switch     блокировать выход вне туннеля с запуска до остановки (Windows/Linux).
+                      Требует поток, маршруты, 0.0.0.0/0 и DNS IPv4 в [Interface]
 
 Ключи для hub:
     --dev <имя>       имя устройства (по умолчанию %s)
@@ -727,6 +727,23 @@ func cmdCheck(args []string) error {
 		path = "xs://"
 	}
 	if c.Provider {
+		store, err := c.OpenTrust()
+		if err != nil {
+			return err
+		}
+		c.Trust, _ = store.Snapshot()
+		if c.TLSCertFile != "" {
+			if _, err := transport.NewServer(c.TLSCertFile, c.TLSKeyFile); err != nil {
+				return err
+			}
+			fmt.Println("внешний TLS 1.3: сертификат и ключ хаба загружены")
+		}
+		if c.TLSName != "" {
+			if _, err := transport.NewClient(c.TLSName, c.TLSCAFile); err != nil {
+				return err
+			}
+			fmt.Printf("внешний TLS 1.3: проверка %s при подключении\n", c.TLSName)
+		}
 		fmt.Printf("xsteer 2, корень %s, отзывов %d\n", conf.KeyFP(c.Trust.Root), len(c.Trust.Revoked))
 		if len(c.Trust.Chain) == 0 {
 			fmt.Println("без сертификата доступны заявка xlink и публичный xdown")

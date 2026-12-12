@@ -77,6 +77,17 @@ func identities(t *testing.T, expired byte) (identity, identity) {
 	}
 	return makeID(provider.Hub), makeID(provider.Device)
 }
+
+// Экспорт C ещё не содержит полей внешнего TLS. Совместимость включаем
+// только при импорте на стенде, а не для обычных профилей xsteer 2.
+func readLegacyOutput(path string) (*conf.Conf, *conf.Secrets, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conf.Parse(bytes.Replace(b, []byte("[Interface]"), []byte("[Interface]\nTLSMode = legacy"), 1), conf.RoleSpoke)
+}
+
 func TestInterop(t *testing.T) {
 	bin := os.Getenv("XSTEER_C")
 	if bin == "" {
@@ -376,13 +387,13 @@ func TestInterop(t *testing.T) {
 						}
 					}
 					if fault == "list" && side == "client" {
-						got, _, _, err := conf.LoadAny(output, conf.RoleSpoke)
+						got, _, err := readLegacyOutput(output)
 						if err != nil || len(got.Trust.Revoked) != 1 || got.Trust.Revoked[0] != revoked {
 							t.Fatal("список не обновлён", err)
 						}
 					}
 					if fault == "link" && side == "client" {
-						got, _, _, err := conf.LoadAny(output, conf.RoleSpoke)
+						got, _, err := readLegacyOutput(output)
 						if err != nil || !bytes.Equal(got.Trust.Chain, d.trust.Chain) || got.Addr != 0x0a4d0007 {
 							t.Fatal("настройки не совпали", err)
 						}

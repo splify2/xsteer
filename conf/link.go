@@ -345,6 +345,18 @@ func render(c *Conf, s *Secrets) (string, error) {
 		if c.Transport != "" {
 			fmt.Fprintf(&b, "Transport = %s\n", c.Transport)
 		}
+		if c.TLSMode != "" {
+			fmt.Fprintf(&b, "TLSMode = %s\n", c.TLSMode)
+		}
+		if c.RevokedFile != "" {
+			fmt.Fprintf(&b, "RevokedFile = %s\n", c.RevokedFile)
+		}
+		if c.TLSName != "" {
+			fmt.Fprintf(&b, "TLSName = %s\n", c.TLSName)
+		}
+		if c.TLSCAFile != "" {
+			fmt.Fprintf(&b, "TLSCAFile = %s\n", c.TLSCAFile)
+		}
 		if c.BrutalBPS > 0 {
 			fmt.Fprintf(&b, "BrutalBPS = %d\n", c.BrutalBPS)
 		}

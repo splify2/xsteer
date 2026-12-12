@@ -1,0 +1,7 @@
+[Unit]
+Description=Renew xsteer TLS certificate %i
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/certbot renew --non-interactive --cert-name %i

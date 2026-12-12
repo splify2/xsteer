@@ -76,6 +76,12 @@ type Conf struct {
 	ResolverPort int
 	ServiceDir   string
 	Transport    string
+	TLSMode      string // пусто и required требуют TLS; legacy — только явная совместимость
+	RevokedFile  string
+	TLSName      string // имя хаба в сертификате внешнего TLS; не SNI внутреннего Hello
+	TLSCAFile    string // отдельные корни X.509 клиента (PEM)
+	TLSCertFile  string // цепочка X.509 хаба (PEM)
+	TLSKeyFile   string // путь к ключу TLS хаба
 	BrutalBPS    uint64
 	Trust        provider.Trust
 	Provider     bool
@@ -124,6 +130,7 @@ var refused = []struct{ key, why string }{
 // чтения документации.
 var known = []string{
 	"PrivateKey", "Address", "MTU", "ListenPort", "SNI", "DNS",
+	"Transport", "TLSMode", "TLSName", "TLSCAFile", "TLSCertFile", "TLSKeyFile", "RevokedFile",
 	"PublicKey", "AllowedIPs", "Endpoint", "PersistentKeepalive",
 }
 
@@ -323,6 +330,36 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 					return nil, nil, fmt.Errorf("Transport требует tcp, quic или auto")
 				}
 				c.Transport = val
+			case ieq(key, "TLSMode"):
+				if c.TLSMode != "" || val != "legacy" && val != "required" {
+					return nil, nil, fmt.Errorf("TLSMode требует required или legacy один раз")
+				}
+				c.TLSMode = val
+			case ieq(key, "RevokedFile"):
+				if c.RevokedFile != "" {
+					return nil, nil, fmt.Errorf("RevokedFile допускается один раз")
+				}
+				c.RevokedFile = val
+			case ieq(key, "TLSName"):
+				if role != RoleSpoke || c.TLSName != "" || len(val) > 253 || strings.ContainsAny(val, " \t/*") {
+					return nil, nil, fmt.Errorf("строка %d: TLSName требует одно имя хаба у клиента", lineNo)
+				}
+				c.TLSName = val
+			case ieq(key, "TLSCAFile"):
+				if role != RoleSpoke || c.TLSCAFile != "" {
+					return nil, nil, fmt.Errorf("TLSCAFile допускается один раз у клиента")
+				}
+				c.TLSCAFile = val
+			case ieq(key, "TLSCertFile"):
+				if role != RoleHub || c.TLSCertFile != "" {
+					return nil, nil, fmt.Errorf("TLSCertFile допускается один раз у хаба")
+				}
+				c.TLSCertFile = val
+			case ieq(key, "TLSKeyFile"):
+				if role != RoleHub || c.TLSKeyFile != "" {
+					return nil, nil, fmt.Errorf("TLSKeyFile допускается один раз у хаба")
+				}
+				c.TLSKeyFile = val
 			case ieq(key, "BrutalBPS"):
 				rate, e := strconv.ParseUint(val, 10, 32)
 				if e != nil || rate < 1024 {
@@ -473,6 +510,9 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 	}
 
 	// ---- проверки целого файла ----
+	if err := c.ValidateTLS(role); err != nil {
+		return nil, nil, err
+	}
 	if !c.Provider && (c.LosslessPort != 0 || c.ResolverPort != 0 || c.ServiceDir != "" || c.Transport != "" || c.BrutalBPS != 0 || len(c.Trust.Chain) > 0 || len(c.Trust.Revoked) > 0) || c.Provider && role == RoleHub && len(c.Trust.Chain) == 0 {
 		return nil, nil, provider.ErrCert
 	}

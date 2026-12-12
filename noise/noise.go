@@ -119,11 +119,12 @@ func (p Payload) CanSplit() bool { return p.Flags&FlagSplit != 0 }
 
 // HS — состояние рукопожатия. Живёт от начала до Split и обнуляется сразу после.
 type HS struct {
-	Provider bool
-	h        [32]byte // транскрипт
-	ck       [32]byte // цепочка ключей
-	k        *Keys    // ключ текущего шага
-	aead     AEAD
+	Provider     bool
+	TunDatagrams bool
+	h            [32]byte // транскрипт
+	ck           [32]byte // цепочка ключей
+	k            *Keys    // ключ текущего шага
+	aead         AEAD
 
 	ePriv, ePub [32]byte
 	// sPriv — наш СТАТИЧЕСКИЙ приватный: он нужен на шаге se, то есть уже после сборки Hello.
@@ -270,7 +271,7 @@ func (hs *HS) authKey() (*Keys, error) {
 }
 
 func (hs *HS) begin(a AEAD, rs [32]byte, rnd io.Reader) {
-	*hs = HS{aead: a, rs: rs, rnd: rnd, Provider: hs.Provider}
+	*hs = HS{aead: a, rs: rs, rnd: rnd, Provider: hs.Provider, TunDatagrams: hs.TunDatagrams}
 	if hs.rnd == nil {
 		hs.rnd = rand.Reader
 	}
@@ -349,7 +350,7 @@ func (hs *HS) ClientHello(priv, hubPub [32]byte, sni string, mtu, connID int,
 
 	pay := Payload{
 		Ver:   ProtoVer,
-		Flags: byte(connID&0x07) | FlagSplit | hs.providerFlag(),
+		Flags: byte(connID&0x07) | FlagSplit | hs.providerFlag() | hs.datagramFlag(),
 		MTU:   uint16(mtu),
 		Stamp: uint64(time.Now().Unix()),
 	}
@@ -782,7 +783,7 @@ func (hs *HS) ServerWrite(mtu int) (out []byte, tx, rx *Keys, err error) {
 	body := sidPlain + wire.Tag + pad
 	out = append(out, 0x17, 0x03, 0x03, byte(body>>8), byte(body))
 	var plain [sidPlain]byte
-	mine := Payload{Ver: ProtoVer, Flags: FlagSplit | hs.providerFlag(), MTU: uint16(mtu), Stamp: uint64(time.Now().Unix())}
+	mine := Payload{Ver: ProtoVer, Flags: FlagSplit | hs.providerFlag() | (hs.datagramFlag() & hs.Peer.Flags), MTU: uint16(mtu), Stamp: uint64(time.Now().Unix())}
 	if err := mine.pack(plain[:], hs.rnd); err != nil {
 		return nil, nil, nil, err
 	}

@@ -82,7 +82,7 @@ func TestInteropRun(t *testing.T) {
 			p := interopPacket()
 			p[11], p[15] = 0x33, 3
 			dev := &devicePair{in: [][]byte{interopPacket(), p}, out: make(chan []byte, 1)}
-			cf := &conf.Conf{Provider: true, Trust: d.trust, Transport: "auto", SNI: "localhost", Peers: []conf.Peer{{Pub: h.pub, Endpoint: "127.0.0.1", EndpointPort: port}}}
+			cf := &conf.Conf{Provider: true, TLSMode: "legacy", Trust: d.trust, Transport: "auto", SNI: "localhost", Peers: []conf.Peer{{Pub: h.pub, Endpoint: "127.0.0.1", EndpointPort: port}}}
 			opt := client.Options{Managed: true, NoNetWatch: true, Conns: 1, Devs: []tun.Device{dev}, Conf: cf, Sec: &conf.Secrets{Priv: d.priv, HasPriv: true}}
 			cctx, stop := context.WithCancel(ctx)
 			defer stop()

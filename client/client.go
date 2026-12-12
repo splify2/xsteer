@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/netip"
 	"os"
 	"runtime"
 	"strings"
@@ -36,6 +37,7 @@ import (
 	"github.com/splify2/xsteer/link"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/route"
+	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
 )
@@ -126,6 +128,8 @@ type Options struct {
 
 // Client — поднятый туннель.
 type Client struct {
+	trust    *conf.TrustStore
+	carrier  transport.Client
 	retryUDP [wire.ConnsMax]time.Time
 	opt      Options
 	hub      hubInfo
@@ -345,8 +349,16 @@ func Run(ctx context.Context, opt Options) error {
 	if opt.Conf == nil || opt.Sec == nil || !opt.Sec.HasPriv {
 		return errors.New("нет конфигурации или приватного ключа")
 	}
+	if err := opt.Conf.ValidateTLS(conf.RoleSpoke); err != nil {
+		return err
+	}
+	store, err := opt.Conf.OpenTrust()
+	if err != nil {
+		return err
+	}
 	if opt.Conf.Provider {
-		if _, err := opt.Conf.Trust.Local(opt.Sec.Priv, false, 1, uint64(time.Now().Unix())); err != nil {
+		trust, _ := store.Snapshot()
+		if _, err := trust.Local(opt.Sec.Priv, false, 1, uint64(time.Now().Unix())); err != nil {
 			return err
 		}
 		opt.Stream = true
@@ -354,7 +366,11 @@ func Run(ctx context.Context, opt Options) error {
 	if len(opt.Conf.Peers) != 1 {
 		return errors.New("у пира ровно один хаб")
 	}
-	c := &Client{opt: opt}
+	carrier, err := transport.NewClient(opt.Conf.TLSName, opt.Conf.TLSCAFile)
+	if err != nil {
+		return err
+	}
+	c := &Client{opt: opt, carrier: carrier, trust: store}
 	p := &opt.Conf.Peers[0]
 	ip, err := parseIP4(p.Endpoint)
 	if err != nil {
@@ -362,6 +378,11 @@ func Run(ctx context.Context, opt Options) error {
 	}
 	c.hub = hubInfo{addr: ip, port: p.EndpointPort, pub: p.Pub,
 		str: fmt.Sprintf("%s:%d", p.Endpoint, p.EndpointPort)}
+	if opt.KillSwitch {
+		if err := c.validateLock(); err != nil {
+			return err
+		}
+	}
 
 	dev := opt.Device
 	if dev == "" {
@@ -391,7 +412,25 @@ func Run(ctx context.Context, opt Options) error {
 		}
 	}
 	c.devs = devs
+	started := false
+	defer func() {
+		if ownDevs && !started {
+			c.closeDevs()
+		}
+	}()
 	name := devs[0].Name()
+	if opt.KillSwitch {
+		endpoint := netip.AddrPortFrom(netip.AddrFrom4(ip), uint16(c.streamPort()))
+		unlock, err := tun.LockNetwork(name, endpoint)
+		if err != nil {
+			return fmt.Errorf("Kill Switch не установлен: %w", err)
+		}
+		defer func() {
+			if err := unlock(); err != nil {
+				c.logf("не удалось снять Kill Switch: %v", err)
+			}
+		}()
+	}
 	// ЧИСЛО СОЕДИНЕНИЙ ЗАЖИМАЕТСЯ ЧИСЛОМ УСТРОЙСТВ ТОЛЬКО ТОГДА, КОГДА УСТРОЙСТВА ОТКРЫЛИ МЫ.
 	//
 	// В нашем случае len(devs) — это столько очередей, сколько дало ядро на IFF_MULTI_QUEUE, и
@@ -448,7 +487,11 @@ func Run(ctx context.Context, opt Options) error {
 		}
 		c.logf("%s: адрес %s, MTU %d (накладные %d)", name, cidr, mtu, wire.Overhead)
 		c.logf("%s: %s", name, offloadLine(devs[0]))
-		if len(opt.Conf.DNS) > 0 {
+		if opt.KillSwitch {
+			if err := tun.LockDNS(name, opt.Conf.DNS); err != nil {
+				return fmt.Errorf("Kill Switch: не установлен DNS туннеля: %w", err)
+			}
+		} else if len(opt.Conf.DNS) > 0 {
 			if err := tun.SetDNS(name, opt.Conf.DNS); err != nil {
 				c.logf("серверы имён не заданы (%v) — запросы пойдут прежним резолвером", err)
 			} else {
@@ -468,13 +511,28 @@ func Run(ctx context.Context, opt Options) error {
 			// Читать физический интерфейс надо ДО того, как встанут маршруты туннеля: после они
 			// накрывают адрес хаба и «лучшим» окажется сам туннель.
 			var bypass []string
-			if ctl, idx, err := tun.DialControl(name); err == nil {
-				c.dialControl = ctl
+			if _, idx, err := tun.DialControl(name); opt.Stream && err == nil {
+				// Переезд меняет и индекс интерфейса. Запрашиваем его для каждого нового сокета.
+				c.dialControl = func(network, address string, raw syscall.RawConn) error {
+					ctl, _, err := tun.DialControl(name)
+					if err != nil {
+						return err
+					}
+					if opt.KillSwitch {
+						if err := tun.MarkTunnel(raw); err != nil {
+							return err
+						}
+					}
+					return ctl(network, address, raw)
+				}
 				c.logf("своё соединение к хабу привязано к интерфейсу %d — трафик к %s остаётся "+
 					"в туннеле", idx, p.Endpoint)
 			} else {
 				// Привязать не удалось: возвращаемся к маршруту-обходу. Он хуже — выносит из
 				// туннеля весь трафик к адресу хаба, — но лучше туннеля, который не поднимется.
+				if opt.KillSwitch {
+					return fmt.Errorf("Kill Switch: привязка сокета не удалась: %w", err)
+				}
 				bypass = []string{p.Endpoint}
 				c.logf("сокет привязать не удалось (%v) — ставлю обход /32 к %s; учтите, что "+
 					"весь трафик к этому адресу пойдёт мимо туннеля", err, p.Endpoint)
@@ -482,6 +540,10 @@ func Run(ctx context.Context, opt Options) error {
 			// Снимаем маршруты при выходе тем же TeardownRoutes: обход живёт на физическом
 			// интерфейсе и сам не исчезнет.
 			full, err := tun.SetupRoutes(name, cidrs, bypass)
+			defer tun.TeardownRoutes(name)
+			if opt.KillSwitch && err != nil {
+				return fmt.Errorf("Kill Switch: маршруты: %w", err)
+			}
 			if err != nil {
 				// ВНИМАНИЕ, а не просто сообщение: недоставший маршрут означает, что часть
 				// адресов ходит мимо туннеля, и заметить это по поведению трудно — интернет
@@ -490,10 +552,13 @@ func Run(ctx context.Context, opt Options) error {
 			} else {
 				c.logf("%s: в туннель направлено префиксов %d", name, len(cidrs))
 			}
-			defer tun.TeardownRoutes(name)
 			// Полный туннель забирает маршрут по умолчанию не здесь, а после доказательства
 			// работоспособности — этим занят сторож.
-			if full {
+			if opt.KillSwitch {
+				if err := tun.DefaultRouteUp(name); err != nil {
+					return fmt.Errorf("Kill Switch: маршрут по умолчанию: %w", err)
+				}
+			} else if full {
 				c.wg.Add(1)
 				go func() {
 					defer c.wg.Done()
@@ -507,6 +572,7 @@ func Run(ctx context.Context, opt Options) error {
 		}
 	}
 	c.mtuNow.Store(int64(mtu))
+	started = true
 
 	// Правило против RST собственного ядра нужно только поддельному TCP: в режиме потока сессию
 	// ведёт сам стек, и гасить его же RST не надо — он их и не порождает.
@@ -530,6 +596,9 @@ func Run(ctx context.Context, opt Options) error {
 			defer c.wg.Done()
 			c.watchNet(ctx)
 		}()
+	}
+	if opt.Conf.RevokedFile != "" {
+		c.wg.Go(func() { store.Watch(ctx, c.logf) })
 	}
 	if opt.Ready != nil {
 		opt.Ready(c)
@@ -571,7 +640,28 @@ func Run(ctx context.Context, opt Options) error {
 	return ctx.Err()
 }
 
-// closeDevs закрывает очереди устройства. Зовётся ТОЛЬКО из drainThenClose и только после того,
+func (c *Client) validateLock() error {
+	o := c.opt
+	full := false
+	for _, a := range o.Conf.Peers[0].Allowed {
+		full = full || a.Plen == 0
+	}
+	if o.Managed || !o.Routes || !full || !o.Stream || c.streamPort() < 1 || c.streamPort() > 65535 {
+		return errors.New("--kill-switch требует поток, управление маршрутами и AllowedIPs = 0.0.0.0/0")
+	}
+	if len(o.Conf.DNS) == 0 {
+		return errors.New("--kill-switch требует DNS в [Interface]")
+	}
+	for _, server := range o.Conf.DNS {
+		a, err := netip.ParseAddr(server)
+		if err != nil || !a.Is4() || !a.IsGlobalUnicast() {
+			return fmt.Errorf("--kill-switch: нужен IPv4 DNS через туннель, получен %q", server)
+		}
+	}
+	return nil
+}
+
+// closeDevs закрывает очереди устройства при ошибке запуска или после того,
 // как воркеры ушли: закрытый номер дескриптора немедленно достаётся следующему, кто откроет
 // что-нибудь, — а этим следующим в момент завершения оказывается труба к nft или ip.
 // offloadLine — строка про разгрузку сегментации устройства. Печатается ВСЕГДА: разница в скорости
@@ -813,7 +903,7 @@ func (c *Client) worker(ctx context.Context, id int, dev tun.Device, devName str
 		began := time.Now()
 		var err error
 		if c.opt.Stream {
-			err = c.streamSession(ctx, id, dev)
+			err = c.streamAttempt(ctx, id, dev, changed)
 		} else {
 			err = c.session(ctx, id, dev, devName)
 		}
@@ -830,6 +920,7 @@ func (c *Client) worker(ctx context.Context, id int, dev tun.Device, devName str
 		case <-ctx.Done():
 			return
 		case <-changed:
+			c.retryUDP[id] = time.Time{}
 			wait = redialMin
 		case <-time.After(wait):
 			if wait *= 2; wait > redialMax {

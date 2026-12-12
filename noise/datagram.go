@@ -22,15 +22,16 @@ type DatagramConn interface {
 // к датаграммам даже на первом пакете.
 type Datagrams struct {
 	ch             Channel
+	service        byte
 	tx, rx         *Keys
 	seq, top, seen uint64
 }
 
 func (d *Datagrams) Close() { d.tx.Close(); d.rx.Close() }
-func datagramKey(k *Keys) (*Keys, error) {
+func datagramKey(k *Keys, label string) (*Keys, error) {
 	var buf [44]byte
 	defer clear(buf[:])
-	if _, e := io.ReadFull(hkdf.Expand(sha256.New, k.root[:], []byte("xsteer/2 xlossless")), buf[:]); e != nil {
+	if _, e := io.ReadFull(hkdf.Expand(sha256.New, k.root[:], []byte(label)), buf[:]); e != nil {
 		return nil, e
 	}
 	return newKeys(k.kind, buf[:32], buf[32:])
@@ -39,16 +40,20 @@ func (s *Session) Datagrams() (*Datagrams, error) {
 	if s.Channel.Mask != provider.Lossless || s.Channel.Mode != 0 {
 		return nil, ErrChannel
 	}
-	a, e := datagramKey(s.Tx)
+	return deriveDatagrams(s.Tx, s.Rx, s.Channel, 5, "xsteer/2 xlossless")
+}
+
+func deriveDatagrams(tx, rx *Keys, ch Channel, service byte, label string) (*Datagrams, error) {
+	a, e := datagramKey(tx, label)
 	if e != nil {
 		return nil, e
 	}
-	b, e := datagramKey(s.Rx)
+	b, e := datagramKey(rx, label)
 	if e != nil {
 		a.Close()
 		return nil, e
 	}
-	return &Datagrams{ch: s.Channel, tx: a, rx: b}, nil
+	return &Datagrams{ch: ch, service: service, tx: a, rx: b}, nil
 }
 func (d *Datagrams) Seal(p []byte) ([]byte, error) {
 	if len(p) == 0 || len(p) > DatagramMax || !d.ch.Valid() || d.seq == ^uint64(0) {
@@ -57,7 +62,7 @@ func (d *Datagrams) Seal(p []byte) ([]byte, error) {
 	d.seq++
 	r := make([]byte, len(p)+32)
 	binary.BigEndian.PutUint64(r, d.seq)
-	(wire.Frame{Service: 5, Op: 1}).Put(r[8:])
+	(wire.Frame{Service: d.service, Op: 1}).Put(r[8:])
 	copy(r[16:], p)
 	if _, e := d.tx.Seal(r[8:], 8+len(p), r[:8], d.seq); e != nil {
 		return nil, e
@@ -76,7 +81,7 @@ func (d *Datagrams) Open(b []byte) ([]byte, error) {
 	if e != nil {
 		return nil, e
 	}
-	f, p, e := wire.ParseFrame(plain, 5)
+	f, p, e := wire.ParseFrame(plain, d.service)
 	if e != nil || f.Op != 1 || f.ID != 0 {
 		return nil, ErrChannel
 	}

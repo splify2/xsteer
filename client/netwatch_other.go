@@ -10,7 +10,7 @@ import (
 // netQuiet и netPoll — те же сроки, что на Linux; смысл в комментарии netwatch_linux.go.
 const (
 	netQuiet = 250 * time.Millisecond
-	netPoll  = 5 * time.Second
+	netPoll  = time.Second
 )
 
 // watchNet на прочих системах работает ОПРОСОМ, без подписки на события.
@@ -22,7 +22,7 @@ const (
 func (c *Client) watchNet(ctx context.Context) {
 	var have [4]byte
 	var had bool
-	if a, err := linkEgress(c.hub.addr); err == nil {
+	if a, err := c.pathAddr(); err == nil {
 		have, had = a, true
 	}
 	t := time.NewTicker(netPoll)
@@ -33,7 +33,7 @@ func (c *Client) watchNet(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		a, err := linkEgress(c.hub.addr)
+		a, err := c.pathAddr()
 		now, ok := a, err == nil
 		if ok == had && now == have {
 			continue

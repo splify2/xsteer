@@ -5,13 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/splify2/xsteer/link"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/route"
-	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
 )
@@ -55,7 +55,8 @@ const streamWatchMS = 200
 // Отдельно от c.stats.lastRx, и это не дублирование: тот общий на все соединения клиента, и живое
 // соседнее соединение скрывало бы мёртвое.
 type streamLive struct {
-	tx, rx atomic.Int64
+	tx, rx  atomic.Int64
+	packets *noise.TunPackets
 }
 
 // streamJudge — решение «путь мёртв» для потока: мы отправили ПОСЛЕ последнего приёма, и тишина
@@ -85,9 +86,46 @@ func (j *streamJudge) dead(now, tx, rx int64) bool {
 
 // streamSession поднимает соединение в режиме потока и работает до его обрыва.
 func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) error {
-	// Подписка на смену сети — ДО набора номера, как и в worker: смена, случившаяся во время
-	// подключения или рукопожатия, тоже означает, что этот сокет открыт в прежней сети.
-	netCh := c.netChanged()
+	return c.streamAttempt(ctx, id, dev, c.netChanged())
+}
+
+func (c *Client) pathAddr() ([4]byte, error) {
+	if c.dialControl == nil {
+		return linkEgress(c.hub.addr)
+	}
+	// Проверяем тот же физический интерфейс, а не адрес собственного TUN.
+	d := net.Dialer{Control: c.dialControl, Timeout: time.Second}
+	addr := net.JoinHostPort(c.opt.Conf.Peers[0].Endpoint, fmt.Sprint(c.streamPort()))
+	nc, err := d.Dial("udp4", addr)
+	if err != nil {
+		return [4]byte{}, err
+	}
+	defer nc.Close()
+	return [4]byte(nc.LocalAddr().(*net.UDPAddr).IP.To4()), nil
+}
+
+// Одна подписка покрывает набор, TLS, IK и передачу.
+func (c *Client) streamAttempt(parent context.Context, id int, dev tun.Device, changed <-chan struct{}) error {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-changed:
+			cancel()
+		}
+	}()
+	err := c.streamPath(ctx, id, dev)
+	select {
+	case <-changed:
+		c.retryUDP[id] = time.Time{}
+		return errors.New("сеть изменилась — поднимаю соединение заново")
+	default:
+		return err
+	}
+}
+
+func (c *Client) streamPath(ctx context.Context, id int, dev tun.Device) error {
 	addr := net.JoinHostPort(c.opt.Conf.Peers[0].Endpoint, fmt.Sprint(c.streamPort()))
 	// Control привязывает СВОЙ сокет к физическому интерфейсу, чтобы соединение к хабу не ушло в
 	// туннель (см. tun/pin_windows.go). Там же объяснено, почему это лучше маршрута-обхода: чужой
@@ -98,22 +136,29 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 	cfg := c.opt.Conf
 	if cfg.Provider && cfg.Transport != "tcp" && (cfg.Transport == "quic" || time.Now().After(c.retryUDP[id])) {
 		probe, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-		nc, err = transport.Dial(probe, addr, c.dialControl, cfg.BrutalBPS)
+		nc, err = c.carrier.DialQUIC(probe, addr, c.dialControl, cfg.BrutalBPS)
 		cancel()
-		if cfg.Transport != "quic" {
-			c.retryUDP[id] = time.Now().Add(time.Minute)
-			if err != nil {
-				c.logf("QUIC недоступен, пробую TCP — %v", err)
-			}
+		if cfg.Transport != "quic" && err != nil && ctx.Err() == nil {
+			c.retryUDP[id] = time.Now().Add(15 * time.Second)
+			c.logf("QUIC недоступен, пробую TCP — %v", err)
 		}
 	}
-	if nc == nil && cfg.Transport != "quic" {
-		nc, err = d.DialContext(ctx, "tcp", addr)
+	quicPath := nc != nil
+	if !quicPath && cfg.Transport != "quic" {
+		nc, err = c.carrier.DialTCP(ctx, &d, addr)
+		if err != nil {
+			c.retryUDP[id] = time.Time{}
+		}
 	}
 	if err != nil {
 		return err
 	}
 	defer nc.Close()
+	stopDial := context.AfterFunc(ctx, func() { nc.Close() })
+	defer stopDial()
+	if quicPath && cfg.Transport != "quic" {
+		c.retryUDP[id] = time.Now().Add(30 * time.Second)
+	}
 	if tc, ok := nc.(*net.TCPConn); ok {
 		// Без задержки Нейгла: мелкий кадр (внутреннее подтверждение, проба, keepalive) не должен
 		// ждать, пока наберётся сегмент. Задержка здесь стоила бы кругов внутреннему TCP.
@@ -124,7 +169,7 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 	c.logf("соединение %d: поток к %s открыт", id, addr)
 
 	st := wire.NewStream(nc)
-	hs := &noise.HS{Provider: c.opt.Conf.Provider}
+	hs := &noise.HS{Provider: cfg.Provider, TunDatagrams: noise.CanDatagram(nc)}
 	defer hs.Wipe()
 
 	mtuSay := wire.MTUDefault
@@ -141,21 +186,35 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 		return err
 	}
 	tx, rx := hres.tx, hres.rx
+	defer func() { tx.Close(); rx.Close() }()
+	live := &streamLive{}
 	if hs.Provider {
 		ch := noise.Channel{Mask: 1}
-		tx, rx, err = hs.Upgrade(st, tx, rx, c.opt.Conf.Trust, false, &ch)
+		trust, generation := c.trust.Snapshot()
+		stopRevoked := context.AfterFunc(generation, func() { nc.Close() })
+		defer stopRevoked()
+		tx, rx, err = hs.Upgrade(st, tx, rx, trust, false, &ch)
 		if err != nil {
 			return err
 		}
 		st.Until = ch.Until
+		live.packets, err = hs.NewTunPackets(nc, tx, rx, ch, func() { c.stats.dropped.Add(1) })
+		if err != nil {
+			return err
+		}
+		if live.packets != nil {
+			defer live.packets.Close()
+			c.logf("соединение %d: xtun QUIC DATAGRAM до %d байт", id, noise.DatagramMax)
+		}
 	}
 	hs.Wipe()
+	if quicPath {
+		c.retryUDP[id] = time.Time{}
+	}
 	_ = nc.SetDeadline(time.Time{})
 	// Отсчёт тишины — от рукопожатия: ответ хаба на него и есть последний приём. Так же в C
 	// (stream_rx = handshake_at).
-	live := &streamLive{}
 	live.rx.Store(nowMS())
-	defer func() { tx.Close(); rx.Close() }()
 
 	// Согласование MTU: первая ступень та же — минимум пределов сторон. Второй (проб пути) в
 	// потоке нет: сегментацией распоряжается ядро.
@@ -191,17 +250,13 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 
 	sctx, stop := context.WithCancel(ctx)
 	defer stop()
-	go func() {
-		<-sctx.Done()
-		nc.Close() // разбудить чтение: у потока нет опроса с таймаутом
-	}()
-
 	done := make(chan error, 3)
 	go func() { done <- c.streamIn(sctx, id, st, rx, dev, live) }()
 	go func() { done <- c.streamOut(sctx, id, st, tx, dev, mtu, live) }()
-	go func() { done <- c.streamWatch(sctx, netCh, live) }()
+	go func() { done <- c.streamWatch(sctx, live) }()
 	err = <-done
 	stop()
+	nc.Close() // разбудить чтение и запись до ожидания остальных горутин
 	<-done
 	<-done
 	return err
@@ -217,10 +272,8 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 // пока ядро не сдастся по повторам — при tcp_retries2 = 15 это около пятнадцати минут. Сигнал о
 // смене был (NetChanged с платформы, netlink на Linux), но до потока он не доходил.
 //
-// Обрыв делается возвратом отсюда: streamSession отменяет контекст сессии, и горутина-будильник
-// закрывает сокет — это единственное, что разблокирует ReadRecord и застрявшую запись. Причина
-// уходит в done ПЕРВОЙ (раньше ошибок чтения на закрытом сокете), поэтому в журнал попадает она,
-// а не «use of closed network connection».
+// streamAttempt отменяет контекст даже во время подключения и рукопожатия.
+// Закрытие сокета разблокирует ReadRecord и застрявшую запись.
 //
 // МЁРТВЫЙ ХАБ (I-134). Сам поток TCP о смерти хаба узнаёт через минуты: пока ядро не исчерпало
 // повторы, соединение для него живо. У реализации на C правило «шлём, а в ответ тишина дольше
@@ -228,7 +281,7 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 // (link.Conn.Tick). Решение — streamJudge, порог тот же link.DeadMS. Проверка живёт ЗДЕСЬ, а не в
 // streamOut, потому что к мёртвому хабу запись застревает: буфер сокета полон, WriteRecord
 // блокирует, и цикл отправки не дошёл бы до проверки никогда.
-func (c *Client) streamWatch(ctx context.Context, netCh <-chan struct{}, live *streamLive) error {
+func (c *Client) streamWatch(ctx context.Context, live *streamLive) error {
 	t := time.NewTicker(streamWatchMS * time.Millisecond)
 	defer t.Stop()
 	var j streamJudge
@@ -236,8 +289,6 @@ func (c *Client) streamWatch(ctx context.Context, netCh <-chan struct{}, live *s
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-netCh:
-			return errors.New("сеть изменилась — поднимаю соединение заново")
 		case <-t.C:
 		}
 		if j.dead(nowMS(), live.tx.Load(), live.rx.Load()) {
@@ -306,7 +357,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 		// настроил совместимость с хабом, который пачек не понимает, и ищет причину где угодно,
 		// только не в нём.
 		maxFrames := wire.BatchFramesMax
-		if c.opt.NoBatch {
+		if c.opt.NoBatch || live.packets != nil {
 			maxFrames = 1
 		}
 		for len(frames) < maxFrames {
@@ -346,8 +397,10 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 				continue
 			}
 		}
-		if err := c.streamSend(st, tx, row, pn); err != nil {
-			return err
+		if !live.packets.Send(row[wire.HdrRoom : wire.HdrRoom+pn]) {
+			if err := c.streamSend(st, tx, row, pn); err != nil {
+				return err
+			}
 		}
 		last = nowMS()
 		live.tx.Store(last)
@@ -376,6 +429,16 @@ func (c *Client) streamSend(st *wire.Stream, tx *noise.Keys, row []byte, n int) 
 func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *noise.Keys,
 	dev tun.Device, live *streamLive) error {
 	s := &sess{} // нужен onFrame: в потоке из него используется только запись в устройство
+	var mu sync.Mutex
+	if live.packets != nil {
+		live.packets.Start(ctx, func(pt []byte) {
+			mu.Lock()
+			defer mu.Unlock()
+			live.rx.Store(nowMS())
+			c.onFrame(s, id, pt, dev)
+			_ = dev.Flush()
+		})
+	}
 	for ctx.Err() == nil {
 		body, hdr, rel, err := st.ReadRecord()
 		if err != nil {
@@ -393,6 +456,7 @@ func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *nois
 			return err
 		}
 		live.rx.Store(nowMS())
+		mu.Lock()
 		if len(pt) > 0 && pt[0] == wire.CtlBatch {
 			if !wire.BatchIter(pt, func(f []byte) { c.onFrame(s, id, f, dev) }) {
 				c.stats.dropped.Add(1)
@@ -411,6 +475,7 @@ func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *nois
 		//
 		// Там, где Flush ничего не делает, вызов ничего и не стоит.
 		_ = dev.Flush()
+		mu.Unlock()
 	}
 	return ctx.Err()
 }

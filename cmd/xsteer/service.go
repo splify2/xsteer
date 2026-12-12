@@ -142,23 +142,34 @@ func cmdService(a []string) error {
 }
 
 func serviceConnect(cfg *conf.Conf, sec *conf.Secrets, ch noise.Channel) (net.Conn, *noise.Session, error) {
-	var e error
+	if err := cfg.ValidateTLS(conf.RoleSpoke); err != nil {
+		return nil, nil, err
+	}
+	store, err := cfg.OpenTrust()
+	if err != nil {
+		return nil, nil, err
+	}
+	trust, _ := store.Snapshot()
+	carrier, e := transport.NewClient(cfg.TLSName, cfg.TLSCAFile)
+	if e != nil {
+		return nil, nil, e
+	}
 	hub := cfg.Peers[0]
 	addr := net.JoinHostPort(hub.Endpoint, fmt.Sprint(hub.EndpointPort))
 	var nc net.Conn
 	if cfg.Transport != "tcp" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		nc, e = transport.Dial(ctx, addr, nil, cfg.BrutalBPS)
+		nc, e = carrier.DialQUIC(ctx, addr, nil, cfg.BrutalBPS)
 		cancel()
 	}
 	if nc == nil && cfg.Transport != "quic" {
-		nc, e = net.DialTimeout("tcp", addr, 5*time.Second)
+		nc, e = carrier.DialTCP(context.Background(), &net.Dialer{Timeout: 5 * time.Second}, addr)
 	}
 	if e != nil {
 		return nil, nil, e
 	}
 
-	s, e := noise.Connect(nc, sec.Priv, hub.Pub, cfg.SNI, cfg.Trust, ch)
+	s, e := noise.Connect(nc, sec.Priv, hub.Pub, cfg.SNI, trust, ch)
 	if e != nil {
 		nc.Close()
 		return nil, nil, e

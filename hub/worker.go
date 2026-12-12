@@ -783,10 +783,11 @@ func (w *worker) sendTo(d *session, row []byte, plen int) {
 		// wire.Stream), поэтому ни закрывать поток, ни менять ключи по объёму не нужно. Ветка
 		// поддельного TCP ниже ретайрится по-прежнему, и там это неизбежно: nonce берётся из
 		// относительного номера последовательности TCP, а он 32-битный по своей природе.
-		err := d.tx.WriteTun(d.st, row, plen)
-		if err != nil {
-			w.h.stats.dropped.Add(1)
-			return
+		if !d.packets.Send(row[wire.HdrRoom : wire.HdrRoom+plen]) {
+			if err := d.tx.WriteTun(d.st, row, plen); err != nil {
+				w.h.stats.dropped.Add(1)
+				return
+			}
 		}
 		d.downPkts++
 		w.h.stats.txPkts.Add(1)

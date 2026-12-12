@@ -1,0 +1,115 @@
+package noise
+
+import (
+	"context"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/wire"
+)
+
+const flagTunDatagram = 0x20
+
+func CanDatagram(nc net.Conn) bool {
+	d, ok := nc.(interface {
+		DatagramConn
+		SupportsDatagrams() bool
+	})
+	return ok && d.SupportsDatagrams()
+}
+
+func (hs *HS) datagramFlag() byte {
+	if hs.Provider && hs.TunDatagrams {
+		return flagTunDatagram
+	}
+	return 0
+}
+
+type queuedPacket struct {
+	sealed []byte
+	at     time.Time
+}
+
+// Одна очередь на направление передачи. Запись в QUIC может блокироваться:
+// она выполняется вне замков сессии и не удерживает отправителя другого пира.
+type TunPackets struct {
+	nc   net.Conn
+	keys *Datagrams
+	out  chan queuedPacket
+	drop func()
+	wg   sync.WaitGroup
+}
+
+func (hs *HS) NewTunPackets(nc net.Conn, tx, rx *Keys, ch Channel, drop func()) (*TunPackets, error) {
+	if hs.Peer.Flags&hs.datagramFlag() == 0 {
+		return nil, nil
+	}
+	if ch.Mask != provider.Tun || ch.Mode != 0 || !ch.Valid() || !CanDatagram(nc) {
+		return nil, ErrChannel
+	}
+	keys, err := deriveDatagrams(tx, rx, ch, 1, "xsteer/2 xtun datagram")
+	if err != nil {
+		return nil, err
+	}
+	return &TunPackets{nc: nc, keys: keys, out: make(chan queuedPacket, 32), drop: drop}, nil
+}
+
+// Send возвращает false для записей, которые нужно везти потоком. Один
+// отправитель (на хабе сериализован замком сессии), как и у WriteTun.
+func (p *TunPackets) Send(b []byte) bool {
+	if p == nil || len(b) > DatagramMax || wire.FrameKind(b) != wire.KindIPv4 {
+		return false
+	}
+	sealed, err := p.keys.Seal(b)
+	if err == nil {
+		select {
+		case p.out <- queuedPacket{sealed, time.Now()}:
+			return true
+		default:
+		}
+	}
+	p.drop()
+	return true
+}
+
+// Start запускается после проверки обоих Finished. Доставка использует тот
+// же обработчик IP и те же проверки адресов, что и поток.
+func (p *TunPackets) Start(ctx context.Context, deliver func([]byte)) {
+	conn := p.nc.(DatagramConn)
+	p.wg.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case q := <-p.out:
+				if time.Since(q.at) > 100*time.Millisecond || !p.keys.ch.Valid() || conn.SendDatagram(q.sealed) != nil {
+					p.drop()
+				}
+			}
+		}
+	})
+	p.wg.Go(func() {
+		for ctx.Err() == nil {
+			b, err := conn.ReceiveDatagram(ctx)
+			if err != nil {
+				p.nc.Close()
+				return
+			}
+			packet, err := p.keys.Open(b)
+			if err != nil || wire.FrameKind(packet) != wire.KindIPv4 {
+				p.drop()
+				continue
+			}
+			deliver(packet)
+		}
+	})
+}
+
+// Вызывается после отмены контекста и остановки отправителей.
+func (p *TunPackets) Close() {
+	p.nc.Close()
+	p.wg.Wait()
+	p.keys.Close()
+}

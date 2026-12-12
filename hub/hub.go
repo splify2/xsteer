@@ -45,6 +45,7 @@ import (
 	"github.com/splify2/xsteer/link"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/route"
+	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
 )
@@ -223,10 +224,12 @@ type Options struct {
 
 // Hub — поднятый хаб.
 type Hub struct {
-	opt    Options
-	router *route.Router
-	dev    []tun.Device
-	guard  *link.Guard
+	trust   *conf.TrustStore
+	carrier transport.Server
+	opt     Options
+	router  *route.Router
+	dev     []tun.Device
+	guard   *link.Guard
 
 	// peerSess — сессии пира: по одной на каждое его соединение. Номер соединения пир называет в
 	// ПОДПИСАННОЙ части рукопожатия, поэтому место в наборе определяет он, а не порядок прихода —
@@ -259,6 +262,9 @@ type Hub struct {
 	// (streamMax) обязателен по той же причине, что и decoyMax: горутина и буферы занимаются до
 	// рукопожатия, то есть кем угодно, кто постучался на публичный порт.
 	streamLive atomic.Int64
+	// Общий предел незавершённых рукопожатий TCP и QUIC. Установившиеся
+	// сессии учитываются только в streamLive.
+	handshakes atomic.Int64
 
 	// Ограничители частоты слушателя потока. Читаются и пишутся только из streamServe, то есть
 	// из одной горутины: замок им не нужен, как и остальным RateLog в этом движке.
@@ -396,7 +402,8 @@ type session struct {
 	up netConn
 	// st — поток, если сессия ведётся по НАСТОЯЩЕМУ TCP. Nil у сессий поддельного TCP; отправка
 	// смотрит на это поле и выбирает путь.
-	st *wire.Stream
+	st      *wire.Stream
+	packets *noise.TunPackets
 	// nc — то же соединение, но как net.Conn: нужен, чтобы ЗАКРЫТЬ поток при смене ключей.
 	// Закрытие — единственный способ сказать пиру «поднимай заново»: читающая горутина получит
 	// ошибку и уберёт сессию, а пир переподключится с новым рукопожатием.
@@ -518,8 +525,16 @@ func Run(ctx context.Context, opt Options) error {
 	if opt.Conf == nil || opt.Sec == nil || !opt.Sec.HasPriv {
 		return errors.New("нет конфигурации или приватного ключа")
 	}
+	if err := opt.Conf.ValidateTLS(conf.RoleHub); err != nil {
+		return err
+	}
+	store, err := opt.Conf.OpenTrust()
+	if err != nil {
+		return err
+	}
 	if opt.Conf.Provider {
-		if _, err := opt.Conf.Trust.Local(opt.Sec.Priv, true, 0, uint64(time.Now().Unix())); err != nil {
+		trust, _ := store.Snapshot()
+		if _, err := trust.Local(opt.Sec.Priv, true, 0, uint64(time.Now().Unix())); err != nil {
 			return err
 		}
 		opt.StreamOnly = true
@@ -530,7 +545,16 @@ func Run(ctx context.Context, opt Options) error {
 	if opt.Conf.ListenPort == 0 {
 		return errors.New("хабу нужен ListenPort")
 	}
-	h := &Hub{opt: opt, router: route.NewRouter(opt.Conf.Peers)}
+	if opt.Conf.TLSCertFile != "" {
+		if opt.Decoy.Mode != "" || opt.Decoy.Dest != "" || opt.Decoy.FollowSNI {
+			return errors.New("внешний TLS несовместим с --decoy: расшифрованные записи не пересылаются")
+		}
+	}
+	carrier, err := transport.NewServer(opt.Conf.TLSCertFile, opt.Conf.TLSKeyFile)
+	if err != nil {
+		return err
+	}
+	h := &Hub{opt: opt, router: route.NewRouter(opt.Conf.Peers), carrier: carrier, trust: store}
 
 	n := workerCount(opt)
 	if opt.StreamOnly {
@@ -664,6 +688,12 @@ func Run(ctx context.Context, opt Options) error {
 
 	if opt.StreamOnly && len(h.dev) == 0 && !opt.NoTUN {
 		return errors.New("устройство не поднялось, а потокам оно нужно для выхода наружу")
+	}
+	if opt.Conf.RevokedFile != "" {
+		h.wg.Go(func() { store.Watch(ctx, h.logf) })
+	}
+	if opt.Conf.TLSCertFile != "" {
+		h.wg.Go(func() { carrier.Watch(ctx, opt.Conf.TLSCertFile, opt.Conf.TLSKeyFile, h.logf) })
 	}
 	if opt.Conf.Provider && opt.Conf.Transport != "tcp" {
 		h.wg.Add(1)

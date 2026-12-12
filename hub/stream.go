@@ -12,7 +12,6 @@ import (
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
-	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/wire"
 )
 
@@ -49,6 +48,18 @@ var streamIdle = time.Duration(IdleMS) * time.Millisecond
 // Переменная, а не константа, только затем, чтобы стенду не требовалось 256 соединений.
 var streamMax int64 = SessTotal
 
+const pendingMax = 48
+
+// На QUIC резервируем место ещё до ожидания первого потока. Возвращаем
+// слот сразу после аутентификации, не дожидаясь конца службы или туннеля.
+func (h *Hub) reserveHandshake() (func(), bool) {
+	if h.handshakes.Add(1) > pendingMax {
+		h.handshakes.Add(-1)
+		return nil, false
+	}
+	return sync.OnceFunc(func() { h.handshakes.Add(-1) }), true
+}
+
 // streamAcceptPause — пауза после НЕУДАЧНОГО accept. Нужна, чтобы цикл не крутился на полной
 // скорости, пока причина не пройдёт: кончившиеся дескрипторы освобождаются не мгновенно.
 var streamAcceptPause = 20 * time.Millisecond
@@ -60,7 +71,7 @@ func (h *Hub) streamListen(ctx context.Context, port int) error {
 		return fmt.Errorf("слушатель потока на :%d: %w", port, err)
 	}
 	h.logf("слушаю настоящий TCP :%d (режим потока)", port)
-	return h.streamServe(ctx, ln)
+	return h.streamServe(ctx, h.carrier.WrapTCP(ln))
 }
 
 // streamServe принимает соединения с готового слушателя. Отдельно от streamListen затем, чтобы
@@ -132,6 +143,10 @@ func (h *Hub) streamServe(ctx context.Context, ln net.Listener) error {
 // «присланного у нас нет», и тогда проксировать нечего.
 func (h *Hub) streamStranger(nc net.Conn, hello []byte) {
 	h.stats.strangers.Add(1)
+	if h.opt.Conf.TLSCertFile != "" {
+		// Это уже расшифрованный поток: закрываем, ничего не пересылая.
+		return
+	}
 	switch h.opt.Decoy.Mode {
 	case "silent":
 		// Не отвечать вовсе: закрытие даст FIN, и это всё, что прибор увидит.
@@ -246,7 +261,19 @@ const decoyIdle = 30 * time.Second
 
 // streamConn обслуживает одно соединение: рукопожатие, потом данные.
 func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
+	release, ok := h.reserveHandshake()
+	if !ok {
+		nc.Close()
+		return
+	}
+	h.serveStream(ctx, nc, release)
+}
+
+func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func()) {
+	defer release()
 	defer nc.Close()
+	stopConn := context.AfterFunc(ctx, func() { nc.Close() })
+	defer stopConn()
 	if tc, ok := nc.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 		// Буферы, как и у пира, оставлены автоподстройке — см. шапку wire/stream.go: пришпиленный
@@ -280,7 +307,7 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 		return
 	}
 
-	hs := &noise.HS{Provider: h.opt.Conf.Provider}
+	hs := &noise.HS{Provider: h.opt.Conf.Provider, TunDatagrams: noise.CanDatagram(nc)}
 	defer hs.Wipe()
 	if err := hs.ServerRead(h.opt.Sec.Priv, rec, nil); err != nil {
 		h.streamStranger(nc, rec)
@@ -338,9 +365,8 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 		h.logf("поток с %s: подтверждение не сошлось", peerAddr)
 		return
 	}
+	var packets *noise.TunPackets
 	if hs.Provider {
-		stop := context.AfterFunc(ctx, func() { nc.Close() })
-		defer stop()
 		ch := noise.Channel{}
 		if _, ok := nc.(noise.DatagramConn); ok && found >= 0 && h.opt.Conf.LosslessPort != 0 {
 			ch.Mask |= provider.Lossless
@@ -354,11 +380,19 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 		if services {
 			ch.Mask |= provider.Link | provider.Down
 		}
-		tx, rx, err = hs.Upgrade(st, tx, rx, h.opt.Conf.Trust, true, &ch)
+		trust := h.opt.Conf.Trust
+		if h.trust != nil {
+			var generation context.Context
+			trust, generation = h.trust.Snapshot()
+			stopRevoked := context.AfterFunc(generation, func() { nc.Close() })
+			defer stopRevoked()
+		}
+		tx, rx, err = hs.Upgrade(st, tx, rx, trust, true, &ch)
 		if err != nil {
 			h.logf("проверка провайдера с %s — %v", peerAddr, err)
 			return
 		}
+		release()
 		if ch.Mask != provider.Tun {
 			key := hs.PeerStatic
 			hs.Wipe()
@@ -372,13 +406,21 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 				service.ServeDNS(sess, h.opt.Conf.ResolverPort)
 				return
 			}
-			if err = service.Serve(sess, h.opt.Conf.ServiceDir, key, h.opt.Conf.Trust.Revoked); err != nil {
+			if err = service.Serve(sess, h.opt.Conf.ServiceDir, key, trust.Revoked); err != nil {
 				h.logf("отказ службы %d — %v", sess.Service, err)
 			}
 			return
 		}
 		st.Until = ch.Until
+		packets, err = hs.NewTunPackets(nc, tx, rx, ch, func() { h.stats.dropped.Add(1) })
+		if err != nil {
+			return
+		}
+		if packets != nil {
+			defer packets.Close()
+		}
 	}
+	release()
 	connID := hs.Peer.ConnID()
 	if connID >= wire.ConnsMax {
 		connID = 0
@@ -390,9 +432,12 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 
 	s := &session{
 		st: st, nc: nc, tx: tx, rx: rx, phase: phEst, peer: found, connID: connID,
-		handshakeAt: time.Now(),
+		handshakeAt: time.Now(), packets: packets,
 	}
 	s.batchMax.Store(wire.BatchFramesMax)
+	if packets != nil {
+		s.batchMax.Store(1)
+	}
 	if peerMTU > 0 {
 		// Своим пределом зажимается и здесь: число приехало из провода, а по s.mtu считается
 		// подрезка MSS для трафика пир↔пир. Тот же потолок, что в worker.onCtl.
@@ -405,7 +450,10 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 	rx.EnableEpochs()
 	defer func() { s.mu.Lock(); s.phase = phFree; s.mu.Unlock() }()
 	h.commitStamp(found, stamp)
-	h.peerSess[found][connID].Store(s)
+	previous := h.peerSess[found][connID].Swap(s)
+	if previous != nil && previous.nc != nil {
+		previous.nc.Close()
+	}
 	defer h.peerSess[found][connID].CompareAndSwap(s, nil)
 
 	kind := "ChaCha20-Poly1305"
@@ -433,6 +481,17 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 	// же место сделано так же: client/stream.go, sctx/stop.
 	cctx, stop := context.WithCancel(ctx)
 	defer stop()
+	var receive sync.Mutex
+	if packets != nil {
+		packets.Start(cctx, func(pt []byte) {
+			receive.Lock()
+			defer receive.Unlock()
+			w.onFrame(s, pt)
+			if w.dev != nil && w.dev.Flush() != nil {
+				h.stats.dropped.Add(1)
+			}
+		})
+	}
 	go func() {
 		<-cctx.Done()
 		nc.Close()
@@ -465,6 +524,7 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 		if err != nil {
 			return
 		}
+		receive.Lock()
 		if len(pt) > 0 && pt[0] == wire.CtlBatch {
 			if !wire.BatchIter(pt, func(f []byte) { w.onFrame(s, f) }) {
 				h.stats.dropped.Add(1)
@@ -485,11 +545,12 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 				h.stats.dropped.Add(1)
 			}
 		}
+		receive.Unlock()
 	}
 }
 
 func (h *Hub) quicListen(ctx context.Context, port int) error {
-	l, e := transport.Listen(fmt.Sprintf(":%d", port), h.opt.Conf.BrutalBPS)
+	l, e := h.carrier.ListenQUIC(fmt.Sprintf(":%d", port), h.opt.Conf.BrutalBPS)
 	if e != nil {
 		return e
 	}
@@ -500,7 +561,11 @@ func (h *Hub) quicListen(ctx context.Context, port int) error {
 		if e != nil {
 			return e
 		}
-		if h.streamLive.Add(1) > streamMax {
+		release, ok := h.reserveHandshake()
+		if h.streamLive.Add(1) > streamMax || !ok {
+			if ok {
+				release()
+			}
 			h.streamLive.Add(-1)
 			dead, stop := context.WithCancel(ctx)
 			stop()
@@ -515,7 +580,9 @@ func (h *Hub) quicListen(ctx context.Context, port int) error {
 			defer h.streamLive.Add(-1)
 			nc, e := accept(ctx)
 			if e == nil {
-				h.streamConn(ctx, nc)
+				h.serveStream(ctx, nc, release)
+			} else {
+				release()
 			}
 		}()
 	}

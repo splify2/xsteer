@@ -1,5 +1,5 @@
-// Package transport переносит упорядоченные записи xsteer 2 через поток
-// QUIC. Удостоверение узла обязательно выполняет вложенное рукопожатие IK.
+// Package transport переносит записи xsteer через TCP или QUIC.
+// Удостоверение узла обязательно выполняет вложенное рукопожатие IK.
 package transport
 
 import (
@@ -52,6 +52,10 @@ func congestion(q *quic.Conn, bps uint64) {
 	}
 }
 func Dial(ctx context.Context, addr string, control func(string, string, syscall.RawConn) error, bps uint64) (net.Conn, error) {
+	return Client{}.DialQUIC(ctx, addr, control, bps)
+}
+
+func (c Client) DialQUIC(ctx context.Context, addr string, control func(string, string, syscall.RawConn) error, bps uint64) (net.Conn, error) {
 	a, e := net.ResolveUDPAddr("udp4", addr)
 	if e != nil {
 		return nil, e
@@ -61,9 +65,13 @@ func Dial(ctx context.Context, addr string, control func(string, string, syscall
 	if e != nil {
 		return nil, e
 	}
-	// TLS защищает только носитель. Закреплённые ключ хаба и корень
-	// проверяет xsteer до любой записи службы, в том числе у xdown.
-	q, e := quic.Dial(ctx, socket, a, &tls.Config{NextProtos: []string{alpn}, InsecureSkipVerify: true, MinVersion: tls.VersionTLS13}, config())
+	cfg := c.cfg
+	if cfg == nil {
+		// Только старый профиль без TLSName: сертификат временный,
+		// закреплённые ключ хаба и корень проверяет сам xsteer.
+		cfg = &tls.Config{NextProtos: []string{alpn}, InsecureSkipVerify: true, MinVersion: tls.VersionTLS13}
+	}
+	q, e := quic.Dial(ctx, socket, a, cfg, config())
 	if e != nil {
 		socket.Close()
 		return nil, e
@@ -84,6 +92,26 @@ type Listener struct {
 }
 
 func Listen(addr string, bps uint64) (*Listener, error) {
+	return Server{}.ListenQUIC(addr, bps)
+}
+
+func (s Server) ListenQUIC(addr string, bps uint64) (*Listener, error) {
+	cfg := s.cfg
+	if cfg == nil {
+		var err error
+		cfg, err = temporaryTLS()
+		if err != nil {
+			return nil, err
+		}
+	}
+	l, err := quic.ListenAddr(addr, cfg, config())
+	if err != nil {
+		return nil, err
+	}
+	return &Listener{l, bps}, nil
+}
+
+func temporaryTLS() (*tls.Config, error) {
 	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if e != nil {
 		return nil, e
@@ -93,11 +121,7 @@ func Listen(addr string, bps uint64) (*Listener, error) {
 	if e != nil {
 		return nil, e
 	}
-	l, e := quic.ListenAddr(addr, &tls.Config{NextProtos: []string{alpn}, MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}, config())
-	if e != nil {
-		return nil, e
-	}
-	return &Listener{l, bps}, nil
+	return &tls.Config{NextProtos: []string{alpn}, MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}, nil
 }
 func (l *Listener) Addr() net.Addr { return l.l.Addr() }
 func (l *Listener) Close() error   { return l.l.Close() }
@@ -124,3 +148,8 @@ func (l *Listener) Accept(ctx context.Context) (func(context.Context) (net.Conn,
 
 func (c *conn) SendDatagram(p []byte) error                         { return c.q.SendDatagram(p) }
 func (c *conn) ReceiveDatagram(ctx context.Context) ([]byte, error) { return c.q.ReceiveDatagram(ctx) }
+
+func (c *conn) SupportsDatagrams() bool {
+	d := c.q.ConnectionState().SupportsDatagrams
+	return d.Local && d.Remote
+}
