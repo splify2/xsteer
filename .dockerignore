@@ -24,3 +24,5 @@
 **/*.key
 **/*.pem
 **/testdata/
+!third_party/
+!third_party/twemoji-flags/

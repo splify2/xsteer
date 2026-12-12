@@ -6,7 +6,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -198,5 +200,22 @@ func TestPrimaryAndDetails(t *testing.T) {
 	}
 	if _, err = replica.certificate(&tls.ClientHelloInfo{}); err == nil {
 		t.Fatal("реплика предъявляет лист для IP")
+	}
+}
+
+func TestNamesPanelHTML(t *testing.T) {
+	n, err := Open(config(t), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = n.web.action("details", "", &http.Request{PostForm: url.Values{"id": {n.id}, "country": {"FI"}, "display_name": {"Хельсинки"}}}); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	n.web.render(w, true, "csrf", "", "", url.Values{"edit": {n.id}})
+	for _, want := range []string{"data:font/woff2;base64,d09GMg", "unicode-range:U+1F1E6-1F1FF", "🇫🇮 Хельсинки", "🇫🇮 Финляндия", `value="FI" selected`, "Адрес для первого подключения", "Имена для работы", "CC BY 4.0", "</html>"} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Error(want)
+		}
 	}
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/skip2/go-qrcode"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
+	flags "github.com/splify2/xsteer/third_party/twemoji-flags"
 	"github.com/splify2/xsteer/xlink"
 )
 
@@ -104,7 +105,7 @@ func value(r *http.Request, name string) string {
 func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "same-origin")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	src, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if !p.limit(src, 120) {
@@ -243,7 +244,14 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	dest := "/"
+	switch op {
+	case "sni", "primary":
+		dest = "/#settings"
+	case "details":
+		dest = "/#nodes"
+	}
+	http.Redirect(w, r, dest, http.StatusSeeOther)
 }
 func number(s string) int { n, _ := strconv.Atoi(s); return n }
 func (p *panel) action(op, src string, r *http.Request) (string, error) {
@@ -395,6 +403,7 @@ func window(q url.Values, key string, count int) (pager, int, int) {
 }
 
 type view struct {
+	Edit                string
 	Pending             int
 	InitialIP           string
 	ForwardBlocked      bool
@@ -413,7 +422,21 @@ type view struct {
 	Objects                                  []string
 }
 
+var flagCSS = template.CSS(`@font-face{font-family:TwemojiFlags;src:url(data:font/woff2;base64,` + base64.StdEncoding.EncodeToString(flags.WOFF2) + `) format("woff2");unicode-range:U+1F1E6-1F1FF}`)
+
+func (m Member) Title() string {
+	title := m.DisplayName
+	if title == "" {
+		title = m.Name
+	}
+	if flag := xlink.Flag(m.Country); flag != "" {
+		return flag + " " + title
+	}
+	return title
+}
+
 var page = template.Must(template.New("panel").Funcs(template.FuncMap{
+	"fontCSS":   func() template.CSS { return flagCSS },
 	"flag":      xlink.Flag,
 	"countries": func() any { return xlink.Countries },
 	"role": func(role string) string {
@@ -473,12 +496,13 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 		n.mu.Lock()
 		v.Network = n.data.Network
 		v.ID = n.id
+		v.Edit = q.Get("edit")
 		v.Pending = n.pending(&v.Network)
 		v.InitialIP = v.member(v.Main).Address.Addr().String()
 		v.Active = v.Manager == n.id
 		v.Offline = !v.Active && time.Since(n.lastSync) > time.Minute
 		v.Controller = v.member(v.Manager).Panel.String()
-		v.ControllerName = v.member(v.Manager).Name
+		v.ControllerName = v.member(v.Manager).Title()
 		v.Stats = map[string]Metrics{}
 		for k, m := range n.stats {
 			v.Stats[k] = m
@@ -529,7 +553,7 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 }
 func (v view) NodeName(k string) string {
 	if m := v.member(k); m != nil {
-		return m.Name
+		return m.Title()
 	}
 	return k
 }
