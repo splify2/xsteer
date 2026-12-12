@@ -11,7 +11,9 @@ import (
 	"github.com/splify2/xsteer/bootstrap"
 	"github.com/splify2/xsteer/client"
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/tun"
+	"github.com/splify2/xsteer/xlink"
 )
 
 // Память заменяет только устройство ОС. Хаб и оба транспорта работают на петле.
@@ -152,7 +154,10 @@ func TestMeshTwoClients(t *testing.T) {
 }
 
 func TestLiveDirectory(t *testing.T) {
-	n, err := Open(config(t), "", "")
+	cfg := config(t)
+	legacy, _, root := oldVolume(t, cfg)
+	cfg.SNI = "new.test"
+	n, err := Open(cfg, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,6 +170,7 @@ func TestLiveDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	raw = legacyProfile(t, raw, legacy, cfg.IP)
 	path := t.TempDir() + "/client.conf"
 	if err = os.WriteFile(path, append(raw, []byte("# локальная пометка\n")...), 0600); err != nil {
 		t.Fatal(err)
@@ -174,15 +180,10 @@ func TestLiveDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer k.Wipe()
-	if err = n.change("тест", "Смена имени", "", func(s *Network) error {
-		names := []string{"new.test"}
-		if err := s.retire(names, 7); err != nil {
-			return err
-		}
-		return n.refreshTLS(s, names)
-	}); err != nil {
-		t.Fatal(err)
+	if c.SNI != xlink.DefaultSNI(root) || c.TLSName != c.SNI || dial(raw, provider.Link) != nil {
+		t.Fatal("профиль XSN4 не перешёл на временное имя")
 	}
+	checkHello(t, c)
 	ctx, cancel := context.WithCancel(t.Context())
 	d := &testDevice{make(chan []byte, 1), make(chan []byte, 1)}
 	done := make(chan error, 1)

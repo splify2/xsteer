@@ -46,7 +46,12 @@ func (c *Conf) WithDirectory(raw []byte, trust provider.Trust) (*Conf, xlink.Dir
 // UpdateDirectoryFile меняет только две строки профиля. При смене ключа,
 // провайдера или выборе другой ноды файл оставляем владельцу.
 func UpdateDirectoryFile(path string, original *Conf, priv [32]byte, raw []byte) error {
-	c, s, err := Load(path, RoleSpoke)
+	source, err := readProfile(path)
+	if err != nil {
+		return err
+	}
+	defer clear(source)
+	c, s, err := Parse(source, RoleSpoke)
 	if err != nil {
 		return err
 	}
@@ -58,11 +63,6 @@ func UpdateDirectoryFile(path string, original *Conf, priv [32]byte, raw []byte)
 	if err != nil {
 		return err
 	}
-	source, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	defer clear(source)
 	lines := strings.SplitAfter(string(source), "\n")
 	for i, line := range lines {
 		v := strings.TrimSpace(line)
@@ -96,7 +96,7 @@ func UpdateDirectoryFile(path string, original *Conf, priv [32]byte, raw []byte)
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	current, err := os.ReadFile(path)
+	current, err := readProfile(path)
 	defer clear(current)
 	if err != nil || !bytes.Equal(current, source) {
 		return errors.New("профиль изменён во время обновления")

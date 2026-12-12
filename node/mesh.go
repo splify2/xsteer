@@ -383,7 +383,7 @@ func (n *Node) syncOnce(ctx context.Context) error {
 		return denied
 	}
 	if len(data) > 0 {
-		if next.Pool != s.Pool || next.Domain != s.Domain || !bytes.Equal(next.TLSCA, s.TLSCA) || next.Root != s.Root || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
+		if next.Pool != s.Pool || next.Domain != s.Domain || !bytes.Equal(next.TLSCA, s.TLSCA) || next.Root != s.Root || next.Serial < s.Serial || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
 			return denied
 		}
 		if e = n.save(next); e != nil {
@@ -655,16 +655,22 @@ func (n *Node) load(slot, delta int) {
 
 // Отчёт xlink имеет ту же раскладку, что xp_encode в steer. Решение
 // о замедлении принимает отправитель. Хаб показывает последний замер.
-func (n *Node) Observe(key Key, r xlink.Report, serial uint64) {
+func (n *Node) Observe(key Key, r xlink.Report, serial uint64) []byte {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	s := &n.data.Network
 	d := s.device(key)
 	if d == nil || d.Revoked || !s.allows(s.token(d.Token), n.id) || s.token(d.Token).Rights&provider.Link == 0 {
-		return
+		return nil
 	}
 	n.receipt(d, serial)
 	n.recordReport(r)
+	// Снимок неизменяем. Передаём очередную часть на каждом отчёте
+	// до получения номера принятой версии, без повторной подписи.
+	if serial < s.Serial {
+		return s.Signed
+	}
+	return nil
 }
 
 func (n *Node) recordReport(r xlink.Report) {

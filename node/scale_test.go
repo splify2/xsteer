@@ -179,7 +179,7 @@ func TestScale(t *testing.T) {
 		n.web.render(w, true, "csrf", "", "", nil)
 		rendered += time.Since(before)
 		page = w.Body.String()
-		if !strings.Contains(page, "Всего 65536") || !strings.Contains(page, "Журнал аудита") || !strings.Contains(page, "</html>") {
+		if !strings.Contains(page, "Всего 65536") || !strings.Contains(page, `<section id="audit"`) || !strings.Contains(page, "</html>") {
 			t.Fatal("неполная страница", len(page))
 		}
 	}

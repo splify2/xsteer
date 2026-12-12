@@ -292,8 +292,9 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 	if now.Sub(m.Last()) < time.Second {
 		return nil
 	}
+	var update []byte
 	if h.opt.Policy != nil {
-		h.opt.Policy.Observe(key, req, serial)
+		update = h.opt.Policy.Observe(key, req, serial)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -314,7 +315,9 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 	r.Class, r.Confidence, r.Shelf = m.Push(xlink.Sample{Rate: r.Rate, RTT: max(r.RTT, req.RTT), Loss: max(r.Loss, req.Loss)}, r.Capacity, req.Capacity)
 	h.paths.local.Update(now, xlink.ID{Key: key, Conn: s.connID}, 0, r)
 	b := r.Encode()
-	if id%15 == 1 {
+	if len(update) != 0 {
+		b = append(b, xlink.Fragment(update, id-1)...)
+	} else if h.opt.Policy == nil && id%15 == 1 {
 		_, list := h.directory(h.pathTrust())
 		b = append(b, xlink.Fragment(xlink.UpdateDirectory(list, h.paths.links.Snapshot()), (id-1)/15)...)
 	}

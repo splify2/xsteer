@@ -191,7 +191,7 @@ type Policy interface {
 	Link(*noise.Session, [32]byte)
 	Mesh(context.Context, net.Conn, *noise.Session, [32]byte, byte, []byte)
 	Directory() (provider.Trust, []byte)
-	Observe([32]byte, xlink.Report, uint64)
+	Observe([32]byte, xlink.Report, uint64) []byte
 	Track(int) func()
 	Relay(int, []byte)
 	Receiver(func(int, []byte))
