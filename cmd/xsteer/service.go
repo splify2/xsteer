@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"time"
 
 	"github.com/splify2/xsteer/conf"
@@ -38,6 +39,9 @@ func cmdService(a []string) error {
 			fmt.Printf("%x\n", id)
 		}
 		return e
+	}
+	if a[0] == "dns" && len(a) == 3 {
+		return dnsProxy(a[1], a[2])
 	}
 	if !(a[0] == "enroll" && len(a) == 3 || a[0] == "fetch" && len(a) == 4) {
 		return usage
@@ -69,25 +73,11 @@ func cmdService(a []string) error {
 	if ch.Mode == 1 {
 		fmt.Println("Ключ заявки", conf.KeyEncode(pub))
 	}
-	hub := cfg.Peers[0]
-	addr := net.JoinHostPort(hub.Endpoint, fmt.Sprint(hub.EndpointPort))
-	var nc net.Conn
-	if cfg.Transport != "tcp" {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		nc, e = transport.Dial(ctx, addr, nil, cfg.BrutalBPS)
-		cancel()
-	}
-	if nc == nil && cfg.Transport != "quic" {
-		nc, e = net.DialTimeout("tcp", addr, 5*time.Second)
-	}
+	nc, s, e := serviceConnect(cfg, sec, ch)
 	if e != nil {
 		return e
 	}
 	defer nc.Close()
-	s, e := noise.Connect(nc, sec.Priv, hub.Pub, cfg.SNI, cfg.Trust, ch)
-	if e != nil {
-		return e
-	}
 	defer s.Close()
 	nc.SetDeadline(time.Now().Add(2 * time.Minute))
 	if ch.Mode == 2 {
@@ -110,4 +100,94 @@ func cmdService(a []string) error {
 		return e
 	}
 	return exclusive(a[2], []byte(out))
+}
+
+func serviceConnect(cfg *conf.Conf, sec *conf.Secrets, ch noise.Channel) (net.Conn, *noise.Session, error) {
+	var e error
+	hub := cfg.Peers[0]
+	addr := net.JoinHostPort(hub.Endpoint, fmt.Sprint(hub.EndpointPort))
+	var nc net.Conn
+	if cfg.Transport != "tcp" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		nc, e = transport.Dial(ctx, addr, nil, cfg.BrutalBPS)
+		cancel()
+	}
+	if nc == nil && cfg.Transport != "quic" {
+		nc, e = net.DialTimeout("tcp", addr, 5*time.Second)
+	}
+	if e != nil {
+		return nil, nil, e
+	}
+
+	s, e := noise.Connect(nc, sec.Priv, hub.Pub, cfg.SNI, cfg.Trust, ch)
+	if e != nil {
+		nc.Close()
+		return nil, nil, e
+	}
+	return nc, s, nil
+}
+
+// dnsProxy слушает только петлю. Ошибка канала никогда не переводит
+// запрос на системный резолвер.
+func dnsProxy(path, port string) error {
+	n, e := strconv.ParseUint(port, 10, 16)
+	if e != nil || n == 0 {
+		return errors.New("нужен порт DNS")
+	}
+	cfg, sec, _, e := conf.LoadAny(path, conf.RoleSpoke)
+	if e != nil {
+		return e
+	}
+	defer sec.Wipe()
+	if !cfg.Provider || len(cfg.Trust.Chain) == 0 {
+		return provider.ErrCert
+	}
+	sock, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(n)})
+	if e != nil {
+		return e
+	}
+	defer sock.Close()
+	var nc net.Conn
+	var s *noise.Session
+	stop := func() {
+		if s != nil {
+			nc.Close()
+			s.Close()
+			s = nil
+		}
+	}
+	defer stop()
+	var buf [4097]byte
+	cache := service.Cache{}
+	for {
+		size, from, e := sock.ReadFromUDP(buf[:])
+		if e != nil {
+			return e
+		}
+		q := buf[:size]
+		if service.Question(q) == 0 {
+			continue
+		}
+		if r := cache.Lookup(q, time.Now()); r != nil && s != nil && s.Channel.Valid() {
+			sock.WriteToUDP(r, from)
+			continue
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			if s == nil {
+				nc, s, e = serviceConnect(cfg, sec, noise.Channel{Mask: provider.DNS})
+				if e != nil {
+					break
+				}
+			}
+			nc.SetDeadline(time.Now().Add(3 * time.Second))
+			r, err := service.Query(s, q)
+			if err != nil {
+				stop()
+				continue
+			}
+			cache.Remember(q, r, time.Now())
+			sock.WriteToUDP(r, from)
+			break
+		}
+	}
 }

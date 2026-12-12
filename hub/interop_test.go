@@ -66,8 +66,8 @@ func TestInterop(t *testing.T) {
 	}
 	for _, proto := range []string{"tcp", "quic"} {
 		for _, side := range []string{"hub", "client"} {
-			for _, fault := range []string{"ok", "link", "pending", "down", "foreign", "revoke", "intermediate", "expired"} {
-				if proto == "quic" && fault != "ok" && fault != "down" && fault != "link" {
+			for _, fault := range []string{"ok", "dns", "link", "pending", "down", "foreign", "revoke", "intermediate", "expired"} {
+				if proto == "quic" && fault != "ok" && fault != "down" && fault != "link" && fault != "dns" {
 					continue
 				}
 				t.Run(proto+"/"+side+"/"+fault, func(t *testing.T) {
@@ -121,6 +121,28 @@ func TestInterop(t *testing.T) {
 							}
 						}
 					}
+					resolverPort := 0
+					if fault == "dns" {
+						ch = noise.Channel{Mask: provider.DNS}
+						args = []string{"dns", output}
+						l, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer l.Close()
+						resolverPort = l.LocalAddr().(*net.UDPAddr).Port
+						go func() {
+							var b [4096]byte
+							n, addr, e := l.ReadFromUDP(b[:])
+							if e != nil || n != 19 {
+								return
+							}
+							b[2] = 0x81
+							b[3] = 0x80
+							b[7] = 1
+							l.WriteToUDP(append(b[:n], 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4, 127, 0, 0, 7), addr)
+						}()
+					}
 					cfg := fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = 10.77.0.2/24\nProviderRoot = %s\nCertificate = %x\n", conf.KeyEncode(local.priv), conf.KeyEncode(local.trust.Root), local.trust.Chain)
 					switch fault {
 					case "foreign":
@@ -136,6 +158,9 @@ func TestInterop(t *testing.T) {
 					}
 					if side == "hub" {
 						cfg += "ListenPort = 12345\n"
+						if resolverPort != 0 {
+							cfg += fmt.Sprintf("ResolverPort = %d\n", resolverPort)
+						}
 						if dir != "" {
 							cfg += "ServiceDir = " + dir + "\n"
 						}
@@ -201,7 +226,13 @@ func TestInterop(t *testing.T) {
 						if e == nil {
 							defer s.Close()
 							nc.SetDeadline(time.Now().Add(4 * time.Second))
-							if fault == "down" {
+							if fault == "dns" {
+								q := []byte{12, 34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'a', 0, 0, 1, 0, 1}
+								reply, err := service.Query(s, q)
+								if err != nil || len(reply) != 35 || reply[34] != 7 {
+									t.Fatal("ответ xdns", err)
+								}
+							} else if fault == "down" {
 								e = service.Download(s, id, output)
 							} else if ch.Mode == 1 {
 								var chain []byte
@@ -231,7 +262,7 @@ func TestInterop(t *testing.T) {
 						if e != nil {
 							t.Fatal(e)
 						}
-						hub := Hub{opt: Options{Conf: &conf.Conf{Provider: true, Trust: remote.trust, Peers: []conf.Peer{{Pub: local.pub}}}, Sec: &conf.Secrets{Priv: remote.priv, HasPriv: true}}}
+						hub := Hub{opt: Options{Conf: &conf.Conf{Provider: true, ResolverPort: resolverPort, Trust: remote.trust, Peers: []conf.Peer{{Pub: local.pub}}}, Sec: &conf.Secrets{Priv: remote.priv, HasPriv: true}}}
 						if dir != "" {
 							hub.opt.Conf.ServiceDir = dir
 							hub.opt.Conf.Peers = nil
@@ -258,7 +289,7 @@ func TestInterop(t *testing.T) {
 							t.Fatal("заявка не дошла", err)
 						}
 					}
-					ok := fault == "ok" || dir != ""
+					ok := fault == "ok" || dir != "" || fault == "dns"
 					if ctx.Err() != nil || ok && (e != nil || runErr != nil) || !ok && e == nil {
 						t.Fatalf("C %v Go %v срок %v", e, runErr, ctx.Err())
 					}

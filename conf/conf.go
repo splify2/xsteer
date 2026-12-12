@@ -72,16 +72,17 @@ type Peer struct {
 
 // Conf — всё, что можно печатать. Секретов здесь нет ни одного.
 type Conf struct {
-	ServiceDir string
-	Transport  string
-	BrutalBPS  uint64
-	Trust      provider.Trust
-	Provider   bool
-	Addr       uint32 // адрес внутри туннеля, хостовый порядок
-	AddrPlen   int
-	MTU        int // 0 — вывести из MTU канала
-	ListenPort int // 0 — не слушать (пир)
-	SNI        string
+	ResolverPort int
+	ServiceDir   string
+	Transport    string
+	BrutalBPS    uint64
+	Trust        provider.Trust
+	Provider     bool
+	Addr         uint32 // адрес внутри туннеля, хостовый порядок
+	AddrPlen     int
+	MTU          int // 0 — вывести из MTU канала
+	ListenPort   int // 0 — не слушать (пир)
+	SNI          string
 	// DNS — серверы имён, которые встают на устройство туннеля. Пусто — не трогать резолвер.
 	//
 	// Нужны полному туннелю: без них запросы уходят серверу физического интерфейса (обычно это
@@ -299,6 +300,12 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 
 		if inPeer == sectIface {
 			switch {
+			case ieq(key, "ResolverPort"):
+				port, e := strconv.ParseUint(val, 10, 16)
+				if role != RoleHub || e != nil || port == 0 || c.ResolverPort != 0 {
+					return nil, nil, fmt.Errorf("ResolverPort требует порт местного резолвера хаба")
+				}
+				c.ResolverPort = int(port)
 			case ieq(key, "ServiceDir"):
 				if role != RoleHub || c.ServiceDir != "" {
 					return nil, nil, fmt.Errorf("ServiceDir допускается один раз у хаба")
@@ -459,7 +466,7 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 	}
 
 	// ---- проверки целого файла ----
-	if !c.Provider && (c.ServiceDir != "" || c.Transport != "" || c.BrutalBPS != 0 || len(c.Trust.Chain) > 0 || len(c.Trust.Revoked) > 0) || c.Provider && role == RoleHub && len(c.Trust.Chain) == 0 {
+	if !c.Provider && (c.ResolverPort != 0 || c.ServiceDir != "" || c.Transport != "" || c.BrutalBPS != 0 || len(c.Trust.Chain) > 0 || len(c.Trust.Revoked) > 0) || c.Provider && role == RoleHub && len(c.Trust.Chain) == 0 {
 		return nil, nil, provider.ErrCert
 	}
 	if !s.HasPriv {

@@ -340,8 +340,11 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 	}
 	if hs.Provider {
 		ch := noise.Channel{}
+		if h.opt.Conf.ResolverPort > 0 && found >= 0 {
+			ch.Mask |= provider.DNS
+		}
 		if found >= 0 {
-			ch.Mask = provider.Tun
+			ch.Mask |= provider.Tun
 		}
 		if services {
 			ch.Mask |= provider.Link | provider.Down
@@ -356,6 +359,10 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 			hs.Wipe()
 			_ = nc.SetDeadline(time.Now().Add(2 * time.Minute))
 			sess := noise.NewSession(st, tx, rx, ch)
+			if ch.Mask == provider.DNS {
+				service.ServeDNS(sess, h.opt.Conf.ResolverPort)
+				return
+			}
 			if err = service.Serve(sess, h.opt.Conf.ServiceDir, key); err != nil {
 				h.logf("отказ службы %d — %v", sess.Service, err)
 			}
