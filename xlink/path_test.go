@@ -197,3 +197,25 @@ func TestLiveQuality(t *testing.T) {
 		t.Fatal("изменённый адрес")
 	}
 }
+
+func TestNamedDirectory(t *testing.T) {
+	root, sk, _ := ed25519.GenerateKey(nil)
+	tr := provider.Trust{Root: [32]byte(root)}
+	d := Directory{Start: 1, End: 4}
+	for i := range MaxNodes {
+		d.Nodes = append(d.Nodes, Node{Name: string([]byte{'a' + byte(i/26), 'a' + byte(i%26)}) + ".net.xst", Key: [32]byte{1, byte(i)}, Addr: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(i+1)), Modes: 3, IPv4: netip.MustParseAddr("10.0.0.1"), IPv6: netip.MustParseAddr("fd00::1"), Tunnel: netip.MustParseAddr("10.0.0.2")})
+	}
+	b, e := d.Sign(sk)
+	list, err := Verify(b, tr, 2)
+	if e != nil || err != nil || len(list.Nodes) != MaxNodes || list.Nodes[255] != d.Nodes[255] {
+		t.Fatal(e, err, len(list.Nodes))
+	}
+	d.Nodes[1].Name = d.Nodes[0].Name
+	if _, e = d.Sign(sk); e == nil {
+		t.Fatal("дубль")
+	}
+	b[74] ^= 1
+	if _, e = Verify(b, tr, 2); e == nil {
+		t.Fatal("подмена")
+	}
+}

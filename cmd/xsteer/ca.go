@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/splify2/xsteer/conf"
@@ -26,14 +27,24 @@ func cmdCA(a []string) error {
 	if len(a) > 0 && a[0] == "nodes" {
 		return signNodes(a[1:])
 	}
-	usage := errors.New("ca init ФАЙЛ | ca {intermediate|rotate|device|hub|admin} ФАЙЛ КЛЮЧ МАСКА СРОК [ЦЕПОЧКА_HEX] | ca revoke КЛЮЧ | ca nodes КЛЮЧ_CA ФАЙЛ СРОК ЗАПИСЬ...")
-	if len(a) == 2 && a[0] == "init" {
+	usage := errors.New("ca init ФАЙЛ [ДОМЕН] | ca {intermediate|rotate|device|hub|admin} ФАЙЛ КЛЮЧ МАСКА СРОК [ИМЯ] [ЦЕПОЧКА_HEX] | ca revoke КЛЮЧ | ca nodes КЛЮЧ_CA ФАЙЛ СРОК ЗАПИСЬ...")
+	if (len(a) == 2 || len(a) == 3) && a[0] == "init" {
+		domain := os.Getenv("XNODE_DOMAIN")
+		if len(a) == 3 {
+			domain = a[2]
+			if domain == "" {
+				return usage
+			}
+		}
+		if domain != "" && !provider.Domain(domain) {
+			return usage
+		}
 		pub, priv, e := ed25519.GenerateKey(nil)
 		if e != nil {
 			return e
 		}
 		defer clear(priv)
-		if e = exclusive(a[1], priv.Seed()); e != nil {
+		if e = exclusive(a[1], append(priv.Seed(), domain...)); e != nil {
 			return e
 		}
 		fmt.Println(conf.KeyEncode([32]byte(pub)))
@@ -47,7 +58,7 @@ func cmdCA(a []string) error {
 		fmt.Println("Revoked = " + conf.KeyEncode(k))
 		return nil
 	}
-	if len(a) != 5 && len(a) != 6 {
+	if len(a) < 5 || len(a) > 7 {
 		return usage
 	}
 	role := map[string]byte{"intermediate": provider.Intermediate, "rotate": provider.Cross, "device": provider.Device, "hub": provider.Hub, "admin": provider.Admin}[a[0]]
@@ -68,18 +79,49 @@ func cmdCA(a []string) error {
 		return e
 	}
 	defer clear(seed)
-	if len(seed) != ed25519.SeedSize {
-		return errors.New("нужен 32-байтовый ключ CA")
+	if len(seed) < 32 {
+		return usage
 	}
-	sk := ed25519.NewKeyFromSeed(seed)
+	domain := string(seed[32:])
+	if domain != "" && !provider.Domain(domain) {
+		return usage
+	}
+	sk := ed25519.NewKeyFromSeed(seed[:32])
 	defer clear(sk)
 	now := uint64(time.Now().Unix())
 	c := provider.Cert{Role: role, Key: key, Rights: uint16(rights), Start: now, End: now + uint64(ttl/time.Second)}
 	var parent []byte
-	if len(a) == 6 {
-		parent, e = hex.DecodeString(a[5])
+	for _, v := range a[5:] {
+		if strings.Contains(v, ".") {
+			if c.Name != "" {
+				return usage
+			}
+			c.Name = v
+			continue
+		}
+		if len(parent) > 0 {
+			return usage
+		}
+		parent, e = hex.DecodeString(v)
 		if e != nil || len(parent) == 0 {
 			return provider.ErrCert
+		}
+	}
+	if domain != "" {
+		zone := domain + ".xst"
+		switch role {
+		case provider.Hub:
+			_, d, ok := provider.SplitName(c.Name)
+			if !ok || d != domain && !strings.HasSuffix(d, "."+domain) {
+				return provider.ErrCert
+			}
+		case provider.Intermediate, provider.Cross:
+			if c.Name == "" {
+				c.Name = zone
+			}
+			if c.Name != zone && !strings.HasSuffix(c.Name, "."+zone) {
+				return provider.ErrCert
+			}
 		}
 	}
 	b, e := c.Issue(sk, parent)

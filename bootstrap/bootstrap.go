@@ -5,13 +5,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
+	"github.com/splify2/xsteer/xlink"
 	"io"
 	"net"
 	"net/http"
@@ -32,27 +32,25 @@ var ErrAccess = errors.New("нет доступа к ноде, проверьт�
 var be = binary.BigEndian
 
 type Entry struct {
+	Name    string
 	Key     [32]byte
 	Address netip.AddrPort
 	Modes   byte
 }
 
 func Verify(root [32]byte, b []byte, now uint64) ([]Entry, error) {
-	if len(b) < 132 || len(b) > 468 || (len(b)-84)%48 != 0 || string(b[:4]) != "XSN2" || now < be.Uint64(b[4:]) || now >= be.Uint64(b[12:]) || !ed25519.Verify(root[:], b[:len(b)-64], b[len(b)-64:]) {
+	d, e := xlink.Verify(b, provider.Trust{Root: root}, now)
+	if e != nil {
 		return nil, ErrAccess
 	}
-	var out []Entry
-	for p := b[20 : len(b)-64]; len(p) > 0; p = p[48:] {
-		addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte(p[32:])), be.Uint16(p[36:]))
-		if addr.Port() == 0 || addr.Addr().IsUnspecified() || addr.Addr().IsMulticast() || p[38] == 0 || p[38] > 3 || p[39] > 100 || [32]byte(p) == [32]byte{} {
+	out := make([]Entry, len(d.Nodes))
+	seen := map[[32]byte]bool{}
+	for i, v := range d.Nodes {
+		if seen[v.Key] {
 			return nil, ErrAccess
 		}
-		for _, v := range out {
-			if v.Address == addr || v.Key == [32]byte(p) {
-				return nil, ErrAccess
-			}
-		}
-		out = append(out, Entry{[32]byte(p), addr, p[38]})
+		seen[v.Key] = true
+		out[i] = Entry{v.Name, v.Key, v.Addr, v.Modes}
 	}
 	return out, nil
 }
