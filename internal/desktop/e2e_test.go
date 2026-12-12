@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/splify2/xsteer/client"
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/hub"
+	"github.com/splify2/xsteer/internal/appvpn"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
 	"github.com/splify2/xsteer/tun"
@@ -466,4 +468,54 @@ func TestДваКлиентаЧерезХаб(t *testing.T) {
 			t.Fatal(l.Snapshot(), r.Snapshot())
 		}
 	}
+
+	t.Run("NAT выбранного приложения", func(t *testing.T) {
+		receive := func(d *memoryDevice) []byte {
+			t.Helper()
+			select {
+			case b := <-d.out:
+				return b
+			case <-time.After(2 * time.Second):
+				t.Fatal("нет пакета от хаба")
+				return nil
+			}
+		}
+		addr := netip.MustParseAddr("10.77.0.7")
+		table := appvpn.NewTable(addr)
+		nic := appvpn.Interface{Index: 7, Sub: 1}
+		for _, proto := range []byte{appvpn.UDP, appvpn.TCP} {
+			frame := make([]byte, 1200)
+			copy(frame, []byte{0x45, 0, 4, 176, 0, 0, 0, 0, 64, proto, 0, 0, 192, 168, 0, 3, 10, 77, 0, 8, 0xc0, 1, 1, 0xbb, 4, 156})
+			if proto == appvpn.TCP {
+				frame[32] = 0x50
+			}
+			orig, ok := appvpn.Parse(frame)
+			if !ok {
+				t.Fatal("разбор исходного пакета")
+			}
+			table.Observe(appvpn.Event{Key: orig, PID: 42, Endpoint: 80}, appvpn.Tunnel, time.Now())
+			if table.Outbound(frame, orig, nic, 0, 1400, time.Now()) != appvpn.Tunnel {
+				t.Fatal("передача в xtun")
+			}
+			left.in <- frame
+			reply := receive(right)
+			sent, ok := appvpn.Parse(reply)
+			if !ok || sent.Local.Addr() != addr || sent.Remote != orig.Remote {
+				t.Fatal(sent)
+			}
+			for i := range 4 {
+				reply[12+i], reply[16+i] = reply[16+i], reply[12+i]
+			}
+			for i := range 2 {
+				reply[20+i], reply[22+i] = reply[22+i], reply[20+i]
+			}
+			right.in <- reply
+			response := receive(left)
+			got, ok := table.Inbound(response, time.Now())
+			restored, parsed := appvpn.Parse(response)
+			if !ok || !parsed || got != nic || restored.Local != orig.Remote || restored.Remote != orig.Local {
+				t.Fatal(got, restored)
+			}
+		}
+	})
 }
