@@ -71,6 +71,8 @@ type Member struct {
 	Address, Panel     netip.AddrPort
 }
 type Metrics struct {
+	PanelPin                                         Key
+	HubUntil                                         uint64
 	LinkKbps                                         uint32
 	Probed                                           int64
 	Connections                                      int
@@ -110,6 +112,8 @@ type Event struct {
 	Source        []byte
 }
 type Network struct {
+	// Приложение к ответу pull. На диск и в bootstrap не попадает.
+	Revocations   []byte `json:",omitempty"`
 	Previous      Key
 	Cross         []byte
 	RootUntil     uint64
@@ -559,7 +563,7 @@ func Open(c Config, join, pin string) (*Node, error) {
 		return nil, err
 	}
 	n.leaves.Store(set)
-	if s.RootUntil == 0 && s.Main == n.id && s.Manager == n.id {
+	if s.RootUntil == 0 && s.Manager == n.id {
 		s.RootUntil = provider.RootEnd(time.Now())
 		s.Revision++
 		upgrade = true
@@ -628,7 +632,22 @@ func (n *Node) issue(g Grant, pin, source string) (string, error) {
 		}
 		s.Tokens = append(s.Tokens, t)
 		var e error
-		link, e = (invite.Target{Name: s.member(n.id).Name, Address: n.cfg.address(n.cfg.HTTPS), Token: raw, Root: s.Root, Pin: n.tls.pin()}).Link(kind, pin)
+		target := invite.Target{Name: s.member(n.id).Name, Address: n.cfg.address(n.cfg.HTTPS), Token: raw, Root: s.Root, Pin: n.tls.pin()}
+		if s.member(n.id).Disabled {
+			// В приглашении остаётся имя из публичного каталога. Видимая
+			// реплика передаст запрос управляющей по служебному xlink.
+			target.Pin = Key{}
+			for _, m := range s.Members {
+				if v := n.stats[m.ID]; !m.Disabled && now()-v.Seen < 12 && v.PanelPin != (Key{}) {
+					target.Name, target.Address, target.Pin = m.Name, m.Panel, v.PanelPin
+					break
+				}
+			}
+			if target.Pin == (Key{}) {
+				return denied
+			}
+		}
+		link, e = target.Link(kind, pin)
 		return e
 	})
 	return link, e

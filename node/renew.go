@@ -35,7 +35,7 @@ func (s *Network) renewable(d *Device, deadline uint64) bool {
 		return false
 	}
 	end := leafEnd(d.Chain)
-	return end != 0 && end <= deadline && end < uint64(t.Until)
+	return end != 0 && end <= deadline && end < uint64(t.Until) && end < be.Uint64(s.member(s.Manager).Parent[16:])
 }
 func (n *Node) renewDevices(s *Network, all bool) error {
 	deadline := uint64(time.Now().Add(provider.DeviceRenew).Unix())

@@ -141,20 +141,41 @@ func (n *Node) trust(s *Network) provider.Trust {
 	if len(parent) < provider.Size {
 		return provider.Trust{}
 	}
-	end := min(be.Uint64(parent[16:]), uint64(time.Now().Add(provider.HubTTL).Unix()))
-	start := max(be.Uint64(parent[8:]), uint64(now()-300))
-	leaf, e := (provider.Cert{Name: m.Name, Role: provider.Hub, Rights: 31, Key: m.Key, Start: start, End: end}).Issue(signing(n.data.Issuer), parent)
-	if e != nil {
-		return provider.Trust{}
-	}
-	t := provider.Trust{Root: s.Root, Chain: leaf, Names: s.index.names, Blocked: s.index.blocked}
-	n.renewAt = int64(end) - int64(provider.HubRenew/time.Second)
+	t := provider.Trust{Root: s.Root, Names: s.index.names, Blocked: s.index.blocked}
 	if cross != nil {
 		t.Previous = s.Previous
 		t.PreviousUntil = be.Uint64(cross[16:])
-		t.Chain = append(slices.Clone(cross), leaf...)
-		n.renewAt = int64(end)
 	}
+	at := uint64(now())
+	limit := be.Uint64(parent[16:])
+	// Перезапуск, новый снимок каталога и изменение нагрузки не должны
+	// сдвигать срок сертификата. На диске только открытая цепочка.
+	path := n.path("hub.xsc")
+	raw, _ := os.ReadFile(path)
+	cert, err := t.Verify(raw, m.Key, true, 31, at)
+	prefix := append(slices.Clone(cross), parent...)
+	early := uint64(provider.HubRenew / time.Second)
+	if err != nil || !bytes.HasPrefix(raw, prefix) || cert.End <= at+early && cert.End < limit {
+		end := min(limit, at+uint64(provider.HubTTL/time.Second))
+		start := max(be.Uint64(parent[8:]), at-300)
+		leaf, e := (provider.Cert{Name: m.Name, Role: provider.Hub, Rights: 31, Key: m.Key, Start: start, End: end}).Issue(signing(n.data.Issuer), parent)
+		if e != nil || end <= at {
+			return provider.Trust{}
+		}
+		raw = append(slices.Clone(cross), leaf...)
+		if err := write(path, raw); err != nil {
+			log.Printf("не удалось сохранить открытую цепочку ноды: %v", err)
+		}
+		cert.End = end
+	}
+	t.Chain = raw
+	n.renewAt = int64(cert.End)
+	if cert.End < limit {
+		n.renewAt -= int64(early)
+	}
+	v := n.stats[n.id]
+	v.HubUntil = cert.End
+	n.stats[n.id] = v
 	n.cached = t
 	return t
 }
@@ -270,13 +291,30 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 		}
 		return
 	}
-	if op == refresh || op == signMember || op == signTLS || op == signDirectory {
+	if op == refresh || op == signMember || op == signTLS || op == signDirectory || op == rotateNetwork {
 		n.mu.Lock()
 		s := n.data.Network
 		m := s.member(s.Manager)
 		ok := m != nil && m.Key == key && s.Manager != n.id
 		n.mu.Unlock()
 		if !ok {
+			return
+		}
+		if op == rotateNetwork {
+			if len(p) != 8 || be.Uint64(p) != s.Revision {
+				return
+			}
+			n.mu.Lock()
+			if n.data.Network.Revision != s.Revision {
+				n.mu.Unlock()
+				return
+			}
+			r, e := n.stage(s)
+			n.mu.Unlock()
+			if e == nil {
+				data, _ := json.Marshal(r)
+				sendParts(x, data)
+			}
 			return
 		}
 		if op == signDirectory {
@@ -310,6 +348,7 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 		return
 	}
 	req.Metrics.Seen = now()
+	req.Metrics.HubUntil = x.Channel.Peer.End
 	n.stats[m.ID] = req.Metrics
 	if req.Revision == s.Revision {
 		if req.WantCRL && s.Manager == n.id {
@@ -328,6 +367,9 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 		n.packed = &snapshot{}
 	}
 	packed, network := n.packed, *s
+	if s.Manager == n.id {
+		network.Revocations = n.revocations(s)
+	}
 	n.mu.Unlock()
 	b, e := packed.encode(network)
 	if e == nil {
@@ -346,6 +388,7 @@ func (n *Node) syncOnce(ctx context.Context) error {
 	}
 	m := *s.member(s.Manager)
 	req := heartbeat{WantCRL: len(n.crl) < 22 || be.Uint64(n.crl[4:])+60 <= uint64(now()), Revision: s.Revision, Metrics: n.stats[n.id]}
+	req.Metrics.PanelPin = n.tls.pin()
 	trust, priv, ca := n.trust(s), n.data.Private, s.TLSCA
 	n.mu.Unlock()
 	start := time.Now()
@@ -396,8 +439,16 @@ func (n *Node) syncOnce(ctx context.Context) error {
 		if next.Pool != s.Pool || next.Domain != s.Domain || !bytes.Equal(next.TLSCA, s.TLSCA) || !s.acceptRoot(&next) || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
 			return denied
 		}
+		// В новом снимке уже может быть другой корень или издатель.
+		// Старый кэш сжатого снимка может содержать устаревший XSR2.
+		// Тогда запрашиваем свежий при следующей сверке.
+		crl := next.Revocations
+		next.Revocations = nil
 		if e = n.save(next); e != nil {
 			return e
+		}
+		if validList(&next, crl) {
+			n.crl = crl
 		}
 	}
 	n.lastSync = time.Now()

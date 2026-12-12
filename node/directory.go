@@ -51,11 +51,12 @@ func (n *Node) measure(ctx context.Context) {
 	}
 	var peak uint32
 	// Начинаем с соседа по кольцу, чтобы все пробы не сходились на главной.
-	for i := 1; i <= min(3, len(s.Members)-1); i++ {
+	for i, tried := 1, 0; i < len(s.Members) && tried < 3; i++ {
 		m := s.Members[(s.index.members[n.id]+i)%len(s.Members)]
 		if m.Disabled {
 			continue
 		}
+		tried++
 		carrier, e := transport.NewClientWithCA(m.ServerName, "", s.TLSCA)
 		if e != nil {
 			continue
@@ -87,7 +88,7 @@ func (s *Network) refreshDirectory(k Key) error {
 		if len(m.Parent) < provider.Size {
 			return denied
 		}
-		if be.Uint64(m.Parent[16:]) <= uint64(time.Now().Add(provider.HubTTL).Unix()) {
+		if be.Uint64(m.Parent[16:]) != s.RootUntil && be.Uint64(m.Parent[16:]) <= uint64(time.Now().Add(provider.HubTTL).Unix()) {
 			if err := s.provision(k, m); err != nil {
 				return err
 			}
@@ -155,7 +156,7 @@ func (n *Node) publishDirectory(s *Network) error {
 	return s.validate()
 }
 func (n *Node) updateDirectory(s *Network, at time.Time) bool {
-	due := be.Uint64(s.Signed[12:]) <= uint64(at.Add(provider.DirectoryRenew).Unix()) || be.Uint64(s.Signed[12:])-be.Uint64(s.Signed[4:]) > uint64(provider.DirectoryTTL/time.Second)
+	due := be.Uint64(s.Signed[12:]) != s.RootUntil && be.Uint64(s.Signed[12:]) <= uint64(at.Add(provider.DirectoryRenew).Unix()) || be.Uint64(s.Signed[12:])-be.Uint64(s.Signed[4:]) > uint64(provider.DirectoryTTL/time.Second)
 	for i := range s.Members {
 		m := &s.Members[i]
 		v := n.stats[m.ID]
@@ -167,7 +168,7 @@ func (n *Node) updateDirectory(s *Network, at time.Time) bool {
 			m.Load = byte(v.Load)
 			due = true
 		}
-		if be.Uint64(m.Parent[16:]) <= uint64(at.Add(provider.HubTTL).Unix()) {
+		if be.Uint64(m.Parent[16:]) != s.RootUntil && be.Uint64(m.Parent[16:]) <= uint64(at.Add(provider.HubTTL).Unix()) {
 			due = true
 		}
 	}
@@ -198,6 +199,7 @@ func (n *Node) maintain(ctx context.Context) {
 func (n *Node) maintenance() {
 	n.mu.Lock()
 	s := n.data.Network
+	n.trust(&s)
 	if n.id != s.Manager {
 		n.mu.Unlock()
 		return

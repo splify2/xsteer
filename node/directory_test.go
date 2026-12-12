@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/splify2/xsteer/bootstrap"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/xlink"
 )
@@ -71,5 +72,40 @@ func TestPublishDirectory(t *testing.T) {
 	a.updateDirectory(&s, time.Now())
 	if a.updateDirectory(&s, time.Now().Add(22*provider.Day)) || !a.updateDirectory(&s, time.Now().Add(23*provider.Day)) {
 		t.Fatal("срок переподписи")
+	}
+}
+
+func TestHiddenManagerInvitation(t *testing.T) {
+	a, e := Open(config(t), "", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	start(t, a)
+	g := grant()
+	g.Role = "join"
+	link, e := a.issue(g, "", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	b, e := Open(config(t), link, "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	start(t, b)
+	if _, e = a.web.action("directory", "", &http.Request{PostForm: url.Values{"id": {a.id}, "port": {"4545"}, "link": {"0"}, "disabled": {"yes"}}}); e != nil {
+		t.Fatal(e)
+	}
+	if e = b.syncOnce(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	link, e = a.issue(grant(), "", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = b.syncOnce(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = bootstrap.Import(t.Context(), link, "", nil); e != nil {
+		t.Fatal(e)
 	}
 }

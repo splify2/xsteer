@@ -32,7 +32,7 @@ func (c *Conf) WithCredentials(u Credentials, priv [32]byte) (*Conf, error) {
 	t := &next.Trust
 	if len(u.Cross) > 0 {
 		proof, e := provider.ParseChain(u.Cross)
-		if e != nil || len(proof) != 1 {
+		if e != nil || len(proof) != 1 || proof[0].Role != provider.Cross || proof[0].Name != domain || proof[0].Rights != 31 || proof[0].Start > now || now >= proof[0].End || proof[0].End-proof[0].Start > uint64(provider.Overlap/time.Second) {
 			return nil, provider.ErrCert
 		}
 		if proof[0].Key != t.Root {
@@ -40,6 +40,7 @@ func (c *Conf) WithCredentials(u Credentials, priv [32]byte) (*Conf, error) {
 			if e != nil {
 				return nil, e
 			}
+			t.Previous, t.PreviousUntil = t.Root, cross.End
 			t.Root = cross.Key
 		}
 	}
