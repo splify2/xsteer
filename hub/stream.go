@@ -406,7 +406,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		if _, ok := nc.(noise.DatagramConn); ok && found >= 0 && h.opt.Conf.LosslessPort != 0 {
 			ch.Mask |= provider.Lossless
 		}
-		if h.opt.Conf.ResolverPort > 0 && found >= 0 {
+		if (h.opt.Conf.ResolverPort > 0 || services) && found >= 0 {
 			ch.Mask |= provider.DNS
 		}
 		if found >= 0 {
@@ -469,7 +469,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 				return
 			}
 			if ch.Mask == provider.DNS {
-				service.ServeDNS(sess, h.opt.Conf.ResolverPort)
+				service.ServeZone(sess, h.opt.Conf.ResolverPort, func() xlink.Directory { d, _ := h.directory(h.pathTrust()); return d })
 				return
 			}
 			if err = service.Serve(sess, h.opt.Conf.ServiceDir, key, trust.Revoked); err != nil {

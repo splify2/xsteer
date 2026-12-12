@@ -456,7 +456,7 @@ func LoadConfig(dir string) (Config, error) {
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return c, e
 	}
-	for name, v := range map[string]*string{"IP": &c.IP, "DOMAIN": &c.Domain, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
+	for name, v := range map[string]*string{"IP": &c.IP, "DOMAIN": &c.Domain, "INTERNAL4": &c.Internal4, "INTERNAL6": &c.Internal6, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
 		if b := os.Getenv("XNODE_" + name); b != "" {
 			*v = b
 		}

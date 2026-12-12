@@ -37,6 +37,7 @@ var be = binary.BigEndian
 
 type Key = [32]byte
 type Config struct {
+	Internal4, Internal6                 string
 	Dir                                  string `json:"-"`
 	IP, Domain                           string
 	HTTPS, Hub, HTTP, Resolver, Lossless int
@@ -49,6 +50,8 @@ func (c Config) address(port int) netip.AddrPort {
 }
 
 type Member struct {
+	IPv4           [4]byte
+	IPv6           [16]byte
 	HasTunnel      bool
 	Name           string
 	Tunnel         [4]byte
@@ -167,7 +170,7 @@ func (s *Network) sign(k Key) error {
 		if !s.checkName(m) {
 			return denied
 		}
-		d.Nodes = append(d.Nodes, xlink.Node{Key: m.Key, Addr: m.Address, Modes: 3, Name: m.Name, Tunnel: m.Tunnel})
+		d.Nodes = append(d.Nodes, xlink.Node{Key: m.Key, Addr: m.Address, Modes: 3, Name: m.Name, Tunnel: m.Tunnel, IPv4: m.IPv4, IPv6: m.IPv6})
 	}
 	b, e := d.Sign(signing(k))
 	if e != nil {
@@ -194,7 +197,7 @@ func (s *Network) validate() error {
 	for i, v := range list {
 		m := s.Members[i]
 		ca, err := (provider.Trust{Root: s.Root}).VerifyIssuer(m.Parent, uint64(now()))
-		if err != nil || ca.Key != m.Issuer || ca.Name != s.Domain || !s.checkName(m) || v.Name != m.Name || v.Tunnel != m.Tunnel || m.verifyTLS(roots) != nil || v.Key != m.Key || v.Addr != m.Address || m.ID != id(v.Key) {
+		if err != nil || ca.Key != m.Issuer || ca.Name != s.Domain || !s.checkName(m) || v.Name != m.Name || v.Tunnel != m.Tunnel || v.IPv4 != m.IPv4 || v.IPv6 != m.IPv6 || m.verifyTLS(roots) != nil || v.Key != m.Key || v.Addr != m.Address || m.ID != id(v.Key) {
 			return denied
 		}
 	}
@@ -208,7 +211,17 @@ func (n *Node) root() (k Key, e error) {
 	return Key(b), nil
 }
 func (n *Node) member() Member {
-	return Member{HasTunnel: n.cfg.TUN, ID: n.id, Key: pub(n.data.Private), Issuer: verifyKey(n.data.Issuer), TLSPublic: verifyKey(n.data.TLSPrivate), Address: n.cfg.address(n.cfg.Hub), Panel: n.cfg.address(n.cfg.HTTPS)}
+	var v4 [4]byte
+	var v6 [16]byte
+	if n.cfg.Internal4 != "" {
+		v4 = netip.MustParseAddr(n.cfg.Internal4).As4()
+	} else if ip := n.cfg.address(n.cfg.Hub).Addr(); ip.IsPrivate() || ip.IsLoopback() {
+		v4 = ip.As4()
+	}
+	if n.cfg.Internal6 != "" {
+		v6 = netip.MustParseAddr(n.cfg.Internal6).As16()
+	}
+	return Member{IPv4: v4, IPv6: v6, HasTunnel: n.cfg.TUN, ID: n.id, Key: pub(n.data.Private), Issuer: verifyKey(n.data.Issuer), TLSPublic: verifyKey(n.data.TLSPrivate), Address: n.cfg.address(n.cfg.Hub), Panel: n.cfg.address(n.cfg.HTTPS)}
 }
 func (s *Network) reserved(k Key) bool {
 	if k == (Key{}) || k == s.Root || s.member(id(k)) != nil {
@@ -323,6 +336,15 @@ func (n *Node) commit(actor, action, source string, f func(*Network) error) erro
 func Open(c Config, join, pin string) (*Node, error) {
 	if c.Domain != "" && (!provider.Domain(c.Domain) || len(c.Domain) > 246) {
 		return nil, errors.New("неверный XNODE_DOMAIN")
+	}
+	for i, raw := range []string{c.Internal4, c.Internal6} {
+		if raw == "" {
+			continue
+		}
+		a, err := netip.ParseAddr(raw)
+		if err != nil || a.Is4() != (i == 0) || a.Zone() != "" || a.IsMulticast() || a.IsUnspecified() || a.Is4In6() {
+			return nil, errors.New("неверный адрес xdns")
+		}
 	}
 	ip, e := netip.ParseAddr(c.IP)
 	if e != nil || !ip.Is4() || ip.IsUnspecified() || ip.IsMulticast() {
