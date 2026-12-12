@@ -249,14 +249,7 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 	if op == "sni" {
 		names := strings.Fields(strings.ToLower(f("names")))
 		return "", n.change("администратор", "Обновление SNI", src, func(s *Network) error {
-			if s.Main != n.id || len(s.Members) > 1 && !slices.Contains(names, s.SNI[0]) {
-				return denied
-			}
-			k, err := n.root()
-			if err != nil {
-				return err
-			}
-			return s.reissue(k, names)
+			return n.refreshTLS(s, names)
 		})
 	}
 	if op == "issue" {

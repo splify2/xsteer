@@ -192,7 +192,8 @@ func (s *Network) sign(k Key) error {
 	s.Signed = b
 	return s.reindex()
 }
-func (s *Network) validate() error {
+func (s *Network) validate() error { return s.validateSnapshot(false) }
+func (s *Network) validateSnapshot(local bool) error {
 	if s.reindex() != nil {
 		return denied
 	}
@@ -210,7 +211,7 @@ func (s *Network) validate() error {
 	for i, v := range list {
 		m := s.Members[i]
 		ca, err := (provider.Trust{Root: s.Root}).VerifyIssuer(m.Parent, uint64(now()))
-		if err != nil || ca.Key != m.Issuer || ca.Name != s.Domain || !s.checkName(m) || v.Name != m.Name || v.Tunnel != m.Tunnel || v.IPv4 != m.IPv4 || v.IPv6 != m.IPv6 || m.verifyTLS(roots, s.SNI) != nil || v.Key != m.Key || v.Addr != m.Address || m.ID != id(v.Key) {
+		if err != nil || ca.Key != m.Issuer || ca.Name != s.Domain || !s.checkName(m) || v.Name != m.Name || v.Tunnel != m.Tunnel || v.IPv4 != m.IPv4 || v.IPv6 != m.IPv6 || m.verifyTLS(roots, s.SNI, local) != nil || v.Key != m.Key || v.Addr != m.Address || m.ID != id(v.Key) {
 			return denied
 		}
 	}
@@ -486,7 +487,7 @@ func Open(c Config, join, pin string) (*Node, error) {
 	if c.Domain != "" && c.Domain != s.Domain {
 		return nil, errors.New("нельзя менять домен созданной сети")
 	}
-	if m == nil || s.validate() != nil || m.Issuer != verifyKey(n.data.Issuer) || m.Address != n.member().Address || m.Panel != n.member().Panel || n.data.Password == (Key{}) {
+	if m == nil || s.validateSnapshot(true) != nil || m.Issuer != verifyKey(n.data.Issuer) || m.Address != n.member().Address || m.Panel != n.member().Panel || n.data.Password == (Key{}) {
 		return nil, errors.New("состояние или адрес ноды не совпадает с подписанным списком")
 	}
 	if n.tls, e = certificates(c); e != nil {

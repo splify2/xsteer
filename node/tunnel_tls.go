@@ -10,13 +10,15 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"github.com/splify2/xsteer/xlink"
+	"encoding/json"
 	"math/big"
 	"net"
 	"net/netip"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/splify2/xsteer/xlink"
 )
 
 // CA внешнего TLS независим от сертификатов панели. Ключ CA выводится
@@ -73,7 +75,7 @@ func (s *Network) issueTLS(root Key, m *Member) error {
 	return err
 }
 
-func (m Member) verifyTLS(roots *x509.CertPool, names []string) error {
+func (m Member) verifyTLS(roots *x509.CertPool, names []string, local bool) error {
 	cert, err := x509.ParseCertificate(m.TLSCert)
 	if err != nil {
 		return err
@@ -98,7 +100,13 @@ func (m Member) verifyTLS(roots *x509.CertPool, names []string) error {
 			return denied
 		}
 	}
-	_, err = cert.Verify(x509.VerifyOptions{Roots: roots})
+	opts := x509.VerifyOptions{Roots: roots}
+	// Снимок на диске после долгого простоя нужен для получения нового
+	// издателя. Просроченный ключ никогда не используется в рукопожатии.
+	if local && time.Now().After(cert.NotAfter) {
+		opts.CurrentTime = cert.NotAfter.Add(-time.Second)
+	}
+	_, err = cert.Verify(opts)
 	return err
 }
 
@@ -122,6 +130,9 @@ func (n *Node) prepareTLS(s *Network) (*serverLeaves, error) {
 		return nil, err
 	}
 	set := &serverLeaves{issuer: m.TLSCert, leaves: make(map[string]*tls.Certificate), renew: now.Add(16 * time.Hour)}
+	if !issuer.NotAfter.After(now) {
+		return set, nil
+	}
 	var ips []net.IP
 	for _, name := range s.SNI {
 		if ip := net.ParseIP(name); ip != nil {
@@ -184,12 +195,70 @@ func (s *Network) reissue(k Key, names []string) error {
 			return err
 		}
 	}
+	s.selectDefaults(names)
+	return s.sign(k)
+}
+func (s *Network) selectDefaults(names []string) {
 	for i, t := range s.Tokens {
 		if !slices.Contains(names, t.SNI) {
 			s.Tokens[i].SNI = names[0]
 		}
 	}
-	return s.sign(k)
+}
+
+// Управляющая нода получает только открытые сертификаты и каталог.
+// Главная использует уже проверенные ключи участников своего снимка.
+type tlsUpdate struct {
+	Certs  [][]byte
+	Signed []byte
+}
+
+func (n *Node) signTLSRequest(s Network, msg []byte) []byte {
+	var names []string
+	if s.Main != n.id || json.Unmarshal(msg, &names) != nil || !slices.Contains(names, s.SNI[0]) {
+		return nil
+	}
+	n.mu.Lock()
+	k, err := n.root()
+	n.mu.Unlock()
+	if err != nil {
+		return nil
+	}
+	s = s.clone()
+	if s.reissue(k, names) != nil {
+		return nil
+	}
+	out := tlsUpdate{Signed: s.Signed}
+	for _, m := range s.Members {
+		out.Certs = append(out.Certs, m.TLSCert)
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
+func (n *Node) refreshTLS(s *Network, names []string) error {
+	if !xlink.ValidSNI(names) || len(s.Members) > 1 && !slices.Contains(names, s.SNI[0]) {
+		return denied
+	}
+	if s.Main == n.id {
+		k, err := n.root()
+		if err != nil {
+			return err
+		}
+		return s.reissue(k, names)
+	}
+	msg, _ := json.Marshal(names)
+	b, err := meshRPC(*s.member(s.Main), s.TLSCA, n.data.Private, n.trust(s), signTLS, msg)
+	var update tlsUpdate
+	if err != nil || json.Unmarshal(b, &update) != nil || len(update.Certs) != len(s.Members) {
+		return denied
+	}
+	s.SNI, s.Signed = names, update.Signed
+	for i, der := range update.Certs {
+		s.Members[i].TLSCert = der
+		s.Members[i].ServerName = names[0]
+	}
+	s.selectDefaults(names)
+	return s.validate()
 }
 func (n *Node) renewTLS(ctx context.Context) {
 	timer := time.NewTicker(time.Hour)
@@ -197,20 +266,23 @@ func (n *Node) renewTLS(ctx context.Context) {
 	for {
 		n.mu.Lock()
 		s := &n.data.Network
-		m := s.member(n.id)
-		issuer, err := x509.ParseCertificate(m.TLSCert)
-		refresh := err == nil && time.Until(issuer.NotAfter) < 7*24*time.Hour && s.Manager == n.id && s.Main == n.id
+		refresh := false
+		if s.Manager == n.id {
+			for _, m := range s.Members {
+				issuer, err := x509.ParseCertificate(m.TLSCert)
+				if err == nil && time.Until(issuer.NotAfter) < 7*24*time.Hour {
+					refresh = true
+					break
+				}
+			}
+		}
 		if set, err := n.prepareTLS(s); err == nil {
 			n.leaves.Store(set)
 		}
 		n.mu.Unlock()
 		if refresh {
 			n.change("система", "Продление TLS", "", func(s *Network) error {
-				k, err := n.root()
-				if err != nil {
-					return err
-				}
-				return s.reissue(k, s.SNI)
+				return n.refreshTLS(s, s.SNI)
 			})
 		}
 		select {

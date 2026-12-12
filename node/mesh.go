@@ -205,6 +205,7 @@ const (
 	refresh
 	signMember
 	forward
+	signTLS
 )
 
 type heartbeat struct {
@@ -244,13 +245,19 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 		}
 		return
 	}
-	if op == refresh || op == signMember {
+	if op == refresh || op == signMember || op == signTLS {
 		n.mu.Lock()
 		s := n.data.Network
 		m := s.member(s.Manager)
 		ok := m != nil && m.Key == key && s.Manager != n.id
 		n.mu.Unlock()
 		if !ok {
+			return
+		}
+		if op == signTLS {
+			if data := n.signTLSRequest(s, p); data != nil {
+				sendParts(x, data)
+			}
 			return
 		}
 		if op == signMember {

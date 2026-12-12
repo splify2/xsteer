@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -357,6 +358,15 @@ func TestJoin(t *testing.T) {
 	}
 	if _, e = b.web.action("rotate", "", &http.Request{PostForm: url.Values{"confirm": {"yes"}}}); e != nil {
 		t.Fatal("ротация через главную", e)
+	}
+	if _, e = b.web.action("sni", "", &http.Request{PostForm: url.Values{"names": {"rotate.example 127.0.0.1"}}}); e != nil {
+		t.Fatal("перевыпуск через главную ноду", e)
+	}
+	if e = a.syncOnce(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = a.certificate(&tls.ClientHelloInfo{ServerName: "rotate.example"}); e != nil {
+		t.Fatal(e)
 	}
 	again, e := bootstrap.Import(t.Context(), private, "", nil)
 	if e != nil || dial(again, provider.Tun) != nil {
