@@ -239,3 +239,37 @@ func TestAssembly(t *testing.T) {
 		}
 	}
 }
+
+func TestBookWindow(t *testing.T) {
+	var book Book
+	start := time.Now()
+	samples := map[ID]struct {
+		at   time.Time
+		rate uint32
+	}{}
+	for i := range 4000 {
+		now := start.Add(time.Duration(i) * 100 * time.Millisecond)
+		id := ID{Conn: i * i % 97}
+		rate := uint32(i % 101)
+		samples[id] = struct {
+			at   time.Time
+			rate uint32
+		}{now, rate}
+		var expected uint32
+		for k, v := range samples {
+			if k != id && now.Sub(v.at) < 6*time.Second {
+				expected += v.rate
+			}
+		}
+		if _, busy := book.Update(now, id, rate, Report{}); busy != expected {
+			t.Fatalf("отчёт %d, занято %d вместо %d", i, busy, expected)
+		}
+	}
+	if book.order.Len() != len(samples) {
+		t.Fatal("дубли")
+	}
+	book.Update(start.Add(time.Hour), ID{}, 1, Report{})
+	if book.order.Len() != 1 || book.sum != 1 {
+		t.Fatal("просроченные отчёты")
+	}
+}
