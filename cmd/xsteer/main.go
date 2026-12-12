@@ -818,7 +818,9 @@ func cmdCheck(args []string) error {
 			nets = append(nets, fmt.Sprintf("%s/%d", ip4str(a.Net), a.Plen))
 		}
 		fmt.Printf("  %s  %s", conf.KeyFP(p.Pub), strings.Join(nets, ", "))
-		if p.EndpointPort > 0 {
+		if p.Name != "" {
+			fmt.Printf("  через %s", p.Name)
+		} else if p.EndpointPort > 0 {
 			fmt.Printf("  через %s:%d", p.Endpoint, p.EndpointPort)
 		}
 		if p.KeepaliveSet {
