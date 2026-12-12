@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/splify2/xsteer/hub"
+	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/xlink"
 )
@@ -130,8 +131,12 @@ func TestScale(t *testing.T) {
 	if s.reindex() != nil {
 		t.Fatal("индекс")
 	}
+	lastPrivate := random()
 	for i := range hub.DeviceSlots {
 		k := random()
+		if i == hub.DeviceSlots-1 {
+			k = pub(lastPrivate)
+		}
 		d := Device{Key: k, ID: id(k), Slot: i, Token: s.Tokens[i%maxTokens].ID}
 		if e = n.approve(&s, &d); e != nil {
 			t.Fatal(e)
@@ -151,6 +156,20 @@ func TestScale(t *testing.T) {
 	if slot, _, rights := n.Lookup(s.Devices[65535].Key); slot != 65535 || rights&provider.Tun == 0 {
 		t.Fatal("последний слот")
 	}
+	last := s.Devices[hub.DeviceSlots-1]
+	manager := s.member(n.id)
+	clientTrust := provider.Trust{Root: s.Root, Names: s.index.names, Chain: last.Chain}
+	conn, err := dialMember(t.Context(), *manager, s.TLSCA, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	session, err := noise.Connect(conn, lastPrivate, manager.Key, "", clientTrust, noise.Channel{Mask: provider.Tun})
+	if err != nil {
+		t.Fatal("xtun последнего слота", err)
+	}
+	session.Close()
+	conn.Close()
 	var size int
 	before := time.Now()
 	for range 10 {
@@ -186,5 +205,24 @@ func TestScale(t *testing.T) {
 		}
 	}
 	t.Logf("без изменений 5x, среднее %v", time.Since(before)/5)
+	before = time.Now()
+	n.mu.Lock()
+	e = n.commit("admin", "Отзыв устройства", "127.0.0.1", func(next *Network) error {
+		next.device(last.Key).Revoked = true
+		return nil
+	})
+	n.mu.Unlock()
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Logf("локальный отзыв с ротацией и записью состояния %v", time.Since(before))
+	before = time.Now()
+	if e = replica.syncOnce(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	if slot, _, rights := replica.Lookup(last.Key); slot != -1 || rights != 0 || !next.device(last.Key).Revoked || next.Cursor != 1 {
+		t.Fatal("отзыв последнего слота")
+	}
+	t.Logf("xlink после одного отзыва %v", time.Since(before))
 	t.Logf("%d нод, %d устройств, %d токенов, %d событий", len(next.Members), len(next.Devices), len(next.Tokens), len(next.Audit))
 }
