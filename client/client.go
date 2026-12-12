@@ -344,6 +344,9 @@ func Run(ctx context.Context, opt Options) error {
 	if opt.Conf == nil || opt.Sec == nil || !opt.Sec.HasPriv {
 		return errors.New("нет конфигурации или приватного ключа")
 	}
+	if opt.Conf.Provider {
+		opt.Stream = true
+	}
 	if len(opt.Conf.Peers) != 1 {
 		return errors.New("у пира ровно один хаб")
 	}

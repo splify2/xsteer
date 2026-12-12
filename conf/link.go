@@ -257,6 +257,9 @@ func Link(c *Conf, s *Secrets, name string) (string, error) {
 	if c == nil || s == nil || !s.HasPriv {
 		return "", fmt.Errorf("для ссылки нужен приватный ключ пира")
 	}
+	if c.Provider {
+		return "", fmt.Errorf("ссылка xs:// не переносит цепочку провайдера")
+	}
 	if c.ListenPort != 0 {
 		return "", fmt.Errorf("это конфигурация хаба (есть ListenPort) — ссылка описывает доступ " +
 			"одного пира")
@@ -335,6 +338,15 @@ func render(c *Conf, s *Secrets) (string, error) {
 	b.WriteString("PrivateKey = " + KeyEncode(s.Priv) + "\n")
 	fmt.Fprintf(&b, "Address = %d.%d.%d.%d/%d\n",
 		byte(c.Addr>>24), byte(c.Addr>>16), byte(c.Addr>>8), byte(c.Addr), c.AddrPlen)
+	if c.Provider {
+		fmt.Fprintf(&b, "ProviderRoot = %s\n", KeyEncode(c.Trust.Root))
+		if len(c.Trust.Chain) != 0 {
+			fmt.Fprintf(&b, "Certificate = %x\n", c.Trust.Chain)
+		}
+		for _, k := range c.Trust.Revoked {
+			fmt.Fprintf(&b, "Revoked = %s\n", KeyEncode(k))
+		}
+	}
 	if c.SNI != "" {
 		b.WriteString("SNI = " + c.SNI + "\n")
 	}

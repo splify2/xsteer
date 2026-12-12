@@ -518,6 +518,12 @@ func Run(ctx context.Context, opt Options) error {
 	if opt.Conf == nil || opt.Sec == nil || !opt.Sec.HasPriv {
 		return errors.New("нет конфигурации или приватного ключа")
 	}
+	if opt.Conf.Provider {
+		opt.StreamOnly = true
+		if opt.StreamPort == 0 {
+			opt.StreamPort = opt.Conf.ListenPort
+		}
+	}
 	if opt.Conf.ListenPort == 0 {
 		return errors.New("хабу нужен ListenPort")
 	}

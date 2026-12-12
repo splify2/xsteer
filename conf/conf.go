@@ -1,7 +1,9 @@
 package conf
 
 import (
+	"encoding/hex"
 	"fmt"
+	"github.com/splify2/xsteer/provider"
 	"net"
 	"net/netip"
 	"strconv"
@@ -68,6 +70,8 @@ type Peer struct {
 
 // Conf — всё, что можно печатать. Секретов здесь нет ни одного.
 type Conf struct {
+	Trust      provider.Trust
+	Provider   bool
 	Addr       uint32 // адрес внутри туннеля, хостовый порядок
 	AddrPlen   int
 	MTU        int // 0 — вывести из MTU канала
@@ -299,6 +303,25 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 
 		if inPeer == sectIface {
 			switch {
+			case ieq(key, "ProviderRoot"):
+				k, e := KeyDecode(val)
+				if e != nil || c.Provider || k == [32]byte{} {
+					return nil, nil, provider.ErrCert
+				}
+				c.Trust.Root = k
+				c.Provider = true
+			case ieq(key, "Certificate"):
+				b, e := hex.DecodeString(val)
+				if e != nil || len(c.Trust.Chain) != 0 || len(b) == 0 || len(b)%provider.Size != 0 || len(b) > 3*provider.Size {
+					return nil, nil, provider.ErrCert
+				}
+				c.Trust.Chain = b
+			case ieq(key, "Revoked"):
+				k, e := KeyDecode(val)
+				if e != nil || len(c.Trust.Revoked) >= 64 {
+					return nil, nil, provider.ErrCert
+				}
+				c.Trust.Revoked = append(c.Trust.Revoked, k)
 			case ieq(key, "PrivateKey"):
 				k, err := KeyDecode(val)
 				if err != nil {
@@ -424,6 +447,9 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 	}
 
 	// ---- проверки целого файла ----
+	if !c.Provider && (len(c.Trust.Chain) > 0 || len(c.Trust.Revoked) > 0) || c.Provider && role == RoleHub && len(c.Trust.Chain) == 0 {
+		return nil, nil, provider.ErrCert
+	}
 	if !s.HasPriv {
 		return nil, nil, fmt.Errorf("нет PrivateKey в [Interface]")
 	}

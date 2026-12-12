@@ -119,10 +119,11 @@ func (p Payload) CanSplit() bool { return p.Flags&FlagSplit != 0 }
 
 // HS — состояние рукопожатия. Живёт от начала до Split и обнуляется сразу после.
 type HS struct {
-	h    [32]byte // транскрипт
-	ck   [32]byte // цепочка ключей
-	k    *Keys    // ключ текущего шага
-	aead AEAD
+	Provider bool
+	h        [32]byte // транскрипт
+	ck       [32]byte // цепочка ключей
+	k        *Keys    // ключ текущего шага
+	aead     AEAD
 
 	ePriv, ePub [32]byte
 	// sPriv — наш СТАТИЧЕСКИЙ приватный: он нужен на шаге se, то есть уже после сборки Hello.
@@ -259,7 +260,7 @@ func (hs *HS) authKey() (*Keys, error) {
 }
 
 func (hs *HS) begin(a AEAD, rs [32]byte, rnd io.Reader) {
-	*hs = HS{aead: a, rs: rs, rnd: rnd}
+	*hs = HS{aead: a, rs: rs, rnd: rnd, Provider: hs.Provider}
 	if hs.rnd == nil {
 		hs.rnd = rand.Reader
 	}
@@ -338,7 +339,7 @@ func (hs *HS) ClientHello(priv, hubPub [32]byte, sni string, mtu, connID int,
 
 	pay := Payload{
 		Ver:   ProtoVer,
-		Flags: byte(connID&0x07) | FlagSplit,
+		Flags: byte(connID&0x07) | FlagSplit | hs.providerFlag(),
 		MTU:   uint16(mtu),
 		Stamp: uint64(time.Now().Unix()),
 	}
@@ -549,7 +550,7 @@ func (hs *HS) ClientFinish(in []byte) (tx, rx *Keys, consumed int, err error) {
 		return nil, nil, 0, err
 	}
 	hs.Peer = unpackPayload(plain)
-	if hs.Peer.Ver != ProtoVer {
+	if hs.Peer.Ver != ProtoVer || hs.Peer.Flags&FlagProvider != hs.providerFlag() {
 		return nil, nil, 0, ErrVersion
 	}
 	// Набивка входит в транскрипт, поэтому её подмена ломает подтверждение, а не проходит молча.
@@ -672,7 +673,7 @@ func (hs *HS) ServerRead(priv [32]byte, rec []byte, rnd io.Reader) error {
 		return ErrAuth
 	}
 	hs.Peer = unpackPayload(plain)
-	if hs.Peer.Ver != ProtoVer {
+	if hs.Peer.Ver != ProtoVer || hs.Peer.Flags&FlagProvider != hs.providerFlag() {
 		return ErrVersion
 	}
 	copy(hs.sid[:], rec[ref.SIDOff:ref.SIDOff+32])
@@ -769,7 +770,7 @@ func (hs *HS) ServerWrite(mtu int) (out []byte, tx, rx *Keys, err error) {
 	body := sidPlain + wire.Tag + pad
 	out = append(out, 0x17, 0x03, 0x03, byte(body>>8), byte(body))
 	var plain [sidPlain]byte
-	mine := Payload{Ver: ProtoVer, Flags: FlagSplit, MTU: uint16(mtu), Stamp: uint64(time.Now().Unix())}
+	mine := Payload{Ver: ProtoVer, Flags: FlagSplit | hs.providerFlag(), MTU: uint16(mtu), Stamp: uint64(time.Now().Unix())}
 	if err := mine.pack(plain[:], hs.rnd); err != nil {
 		return nil, nil, nil, err
 	}

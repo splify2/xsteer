@@ -1,0 +1,220 @@
+package noise
+
+import (
+	"crypto/mlkem"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
+	"errors"
+	"time"
+
+	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/wire"
+	"golang.org/x/crypto/hkdf"
+)
+
+const FlagProvider = 0x10
+
+func (hs *HS) providerFlag() byte {
+	if hs.Provider {
+		return FlagProvider
+	}
+	return 0
+}
+
+type Channel struct {
+	Mask  uint16
+	Mode  byte
+	Until uint64
+	Peer  provider.Cert
+}
+
+func (c Channel) Valid() bool { return uint64(time.Now().Unix()) < c.Until }
+func (c Channel) allowed() bool {
+	switch c.Mode {
+	case 0:
+		return c.Mask == provider.Tun || c.Mask == provider.Link || c.Mask == provider.Down || c.Mask == provider.DNS
+	case 1:
+		return c.Mask == provider.Link
+	case 2:
+		return c.Mask == provider.Down
+	}
+	return false
+}
+
+var ErrChannel = errors.New("xsteer 2 — недопустимая служба или формат сообщения")
+
+func sendInner(s *wire.Stream, k *Keys, n uint64, b []byte) error {
+	r := make([]byte, wire.RecHdr+len(b)+wire.Tag)
+	if err := wire.RecBuild(r, len(b)+wire.Tag); err != nil {
+		return err
+	}
+	copy(r[wire.RecHdr:], b)
+	if _, err := k.Seal(r[wire.RecHdr:], len(b), r[:wire.RecHdr], n); err != nil {
+		return err
+	}
+	return s.WriteRaw(r)
+}
+func readInner(s *wire.Stream, k *Keys, n uint64) ([]byte, error) {
+	b, h, _, e := s.ReadRecord()
+	if e != nil {
+		return nil, e
+	}
+	return k.Open(b, h, n)
+}
+
+// Upgrade поглощает оба временных ключа IK даже при отказе. Маска на
+// сервере ограничивает выбор клиента только включёнными обработчиками.
+func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server bool, c *Channel) (*Keys, *Keys, error) {
+	defer tx.Close()
+	defer rx.Close()
+	if !hs.Provider || hs.Peer.Flags&FlagProvider == 0 {
+		return nil, nil, ErrVersion
+	}
+	now := uint64(time.Now().Unix())
+	local, e := pubOf(hs.sPriv)
+	if e != nil {
+		return nil, nil, e
+	}
+	var offer, reply, ss []byte
+	var dk *mlkem.DecapsulationKey768
+	if server {
+		offer, e = readInner(s, rx, 1)
+		if e != nil {
+			return nil, nil, e
+		}
+		if len(offer) < 4+mlkem.EncapsulationKeySize768 || offer[0] != 2 {
+			return nil, nil, ErrChannel
+		}
+		m := binary.BigEndian.Uint16(offer[2:])
+		if m&c.Mask != m {
+			return nil, nil, ErrChannel
+		}
+		c.Mode, c.Mask = offer[1], m
+	}
+	if !c.allowed() {
+		return nil, nil, ErrChannel
+	}
+	if server || c.Mode == 0 {
+		me, e := t.Verify(t.Chain, local, server, c.Mask, now)
+		if e != nil {
+			return nil, nil, e
+		}
+		c.Until = me.End
+	} else {
+		c.Until = ^uint64(0)
+	}
+	if server {
+		chain := offer[4+mlkem.EncapsulationKeySize768:]
+		if c.Mode == 0 {
+			c.Peer, e = t.Verify(chain, hs.PeerStatic, false, c.Mask, now)
+			if e != nil {
+				return nil, nil, e
+			}
+			c.Until = min(c.Until, c.Peer.End)
+		} else if len(chain) != 0 {
+			return nil, nil, ErrChannel
+		}
+		ek, e := mlkem.NewEncapsulationKey768(offer[4 : 4+mlkem.EncapsulationKeySize768])
+		if e != nil {
+			return nil, nil, e
+		}
+		secret, ct := ek.Encapsulate()
+		ss = secret
+		defer clear(ss)
+		reply = append(append(append([]byte{}, offer[:4]...), ct...), t.Chain...)
+		if e = sendInner(s, tx, 1, reply); e != nil {
+			return nil, nil, e
+		}
+	} else {
+		dk, e = mlkem.GenerateKey768()
+		if e != nil {
+			return nil, nil, e
+		}
+		offer = append([]byte{2, c.Mode, byte(c.Mask >> 8), byte(c.Mask)}, dk.EncapsulationKey().Bytes()...)
+		if c.Mode == 0 {
+			offer = append(offer, t.Chain...)
+		}
+		if e = sendInner(s, tx, 1, offer); e != nil {
+			return nil, nil, e
+		}
+		reply, e = readInner(s, rx, 1)
+		if e != nil {
+			return nil, nil, e
+		}
+		if len(reply) < 4+mlkem.CiphertextSize768 || [4]byte(reply) != [4]byte(offer) {
+			return nil, nil, ErrChannel
+		}
+		c.Peer, e = t.Verify(reply[4+mlkem.CiphertextSize768:], hs.rs, true, c.Mask, now)
+		if e != nil {
+			return nil, nil, e
+		}
+		c.Until = min(c.Until, c.Peer.End)
+		ss, e = dk.Decapsulate(reply[4 : 4+mlkem.CiphertextSize768])
+		if e != nil {
+			return nil, nil, e
+		}
+		defer clear(ss)
+	}
+	// Буфер чтения живёт до следующей записи. Сначала завершаем хеш.
+	h := sha256.New()
+	h.Write(hs.h[:])
+	h.Write(offer)
+	h.Write(reply)
+	digest := h.Sum(nil)
+	var input [72]byte
+	copy(input[:], "xsteer/2")
+	copy(input[8:], ss)
+	copy(input[40:], digest)
+	prk := hkdf.Extract(sha256.New, input[:], hs.ck[:])
+	clear(input[:])
+	copy(hs.ck[:], prk)
+	clear(prk)
+	a, b, e := hs.split()
+	if e != nil {
+		return nil, nil, e
+	}
+	if server {
+		a, b = b, a
+	}
+	if !server {
+		e = sendInner(s, a, 0, digest)
+	}
+	if e == nil {
+		var check []byte
+		check, e = readInner(s, b, 0)
+		if e == nil && subtle.ConstantTimeCompare(digest, check) != 1 {
+			e = ErrAuth
+		}
+	}
+	if e == nil && server {
+		e = sendInner(s, a, 0, digest)
+	}
+	if e != nil {
+		a.Close()
+		b.Close()
+		return nil, nil, e
+	}
+	return a, b, nil
+}
+
+// WriteTun занимает место под заголовок перед пакетом в том же буфере.
+func (k *Keys) WriteTun(s *wire.Stream, row []byte, n int) error {
+	p := wire.HdrRoom
+	if s.Until != 0 {
+		if s.Expired() {
+			return wire.ErrChannel
+		}
+		p -= wire.ChannelHeader
+		(wire.Frame{Service: 1, Op: 1}).Put(row[p:])
+		n += wire.ChannelHeader
+	}
+	r := row[p-wire.RecHdr : p+n+wire.Tag]
+	if e := wire.RecBuild(r, n+wire.Tag); e != nil {
+		return e
+	}
+	if _, e := k.Seal(r[wire.RecHdr:], n, r[:wire.RecHdr], s.TxNext()); e != nil {
+		return e
+	}
+	return s.WriteRaw(r)
+}

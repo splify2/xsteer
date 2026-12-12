@@ -107,7 +107,7 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 	c.logf("соединение %d: поток к %s открыт", id, addr)
 
 	st := wire.NewStream(nc)
-	hs := &noise.HS{}
+	hs := &noise.HS{Provider: c.opt.Conf.Provider}
 	defer hs.Wipe()
 
 	mtuSay := wire.MTUDefault
@@ -123,8 +123,17 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 	if err != nil {
 		return err
 	}
-	_ = nc.SetDeadline(time.Time{})
 	tx, rx := hres.tx, hres.rx
+	if hs.Provider {
+		ch := noise.Channel{Mask: 1}
+		tx, rx, err = hs.Upgrade(st, tx, rx, c.opt.Conf.Trust, false, &ch)
+		if err != nil {
+			return err
+		}
+		st.Until = ch.Until
+	}
+	hs.Wipe()
+	_ = nc.SetDeadline(time.Time{})
 	// Отсчёт тишины — от рукопожатия: ответ хаба на него и есть последний приём. Так же в C
 	// (stream_rx = handshake_at).
 	live := &streamLive{}
@@ -284,7 +293,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 			maxFrames = 1
 		}
 		for len(frames) < maxFrames {
-			if len(frames) > 0 && total+2+mtu > wire.MaxPlain {
+			if len(frames) > 0 && total+2+mtu > wire.MaxPlain-wire.ChannelHeader {
 				break
 			}
 			n, err := dev.Read(slab[used : used+wire.MTUDefault])
@@ -343,14 +352,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 
 // streamSend шифрует и отправляет одну запись.
 func (c *Client) streamSend(st *wire.Stream, tx *noise.Keys, row []byte, n int) error {
-	rec := row[wire.HdrRoom-wire.RecHdr : wire.HdrRoom]
-	return st.WriteRecord(row, wire.RecHdr+n+wire.Tag, func(rel uint64) error {
-		if err := wire.RecBuild(rec, n+wire.Tag); err != nil {
-			return err
-		}
-		_, err := tx.Seal(row[wire.HdrRoom:wire.HdrRoom+n+wire.Tag], n, rec, rel)
-		return err
-	})
+	return tx.WriteTun(st, row, n)
 }
 
 // streamIn: поток → TUN.
@@ -369,6 +371,10 @@ func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *nois
 			return fmt.Errorf("запись не расшифровалась: %w", err)
 		}
 		// Любая расшифрованная запись — ответ хаба, включая keepalive и эхо на пробу.
+		pt, err = st.TunPayload(pt)
+		if err != nil {
+			return err
+		}
 		live.rx.Store(nowMS())
 		if len(pt) > 0 && pt[0] == wire.CtlBatch {
 			if !wire.BatchIter(pt, func(f []byte) { c.onFrame(s, id, f, dev) }) {

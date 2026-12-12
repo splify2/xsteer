@@ -277,7 +277,8 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 		return
 	}
 
-	hs := &noise.HS{}
+	hs := &noise.HS{Provider: h.opt.Conf.Provider}
+	defer hs.Wipe()
 	if err := hs.ServerRead(h.opt.Sec.Priv, rec, nil); err != nil {
 		h.streamStranger(nc, rec)
 		return
@@ -311,6 +312,7 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 	if err != nil {
 		return
 	}
+	defer func() { tx.Close(); rx.Close() }()
 	if err := st.WriteRaw(out); err != nil {
 		return
 	}
@@ -331,6 +333,15 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 	if _, err := hs.ServerConfirm(rx, cbuf); err != nil {
 		h.logf("поток с %s: подтверждение не сошлось", peerAddr)
 		return
+	}
+	if hs.Provider {
+		ch := noise.Channel{Mask: 1}
+		tx, rx, err = hs.Upgrade(st, tx, rx, h.opt.Conf.Trust, true, &ch)
+		if err != nil {
+			h.logf("проверка провайдера с %s — %v", peerAddr, err)
+			return
+		}
+		st.Until = ch.Until
 	}
 	connID := hs.Peer.ConnID()
 	if connID >= wire.ConnsMax {
@@ -354,6 +365,9 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 		}
 		s.mtu.Store(int32(peerMTU))
 	}
+	tx.EnableEpochs()
+	rx.EnableEpochs()
+	defer func() { s.mu.Lock(); s.phase = phFree; s.mu.Unlock() }()
 	h.commitStamp(found, stamp)
 	h.peerSess[found][connID].Store(s)
 	defer h.peerSess[found][connID].CompareAndSwap(s, nil)
@@ -363,8 +377,7 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 		kind = "AES-128-GCM"
 	}
 	// Ратчет эпох — на обоих направлениях и до первой записи данных, как и у пира.
-	tx.EnableEpochs()
-	rx.EnableEpochs()
+
 	h.logf("пир %s поднялся потоком с %s, MTU %d, шифр %s, ключи меняются каждые %d МиБ",
 		conf.KeyFP(h.opt.Conf.Peers[found].Pub), peerAddr, peerMTU, kind, noise.EpochBytes>>20)
 
@@ -410,6 +423,10 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 			s.mu.Lock()
 			s.phase = phFree
 			s.mu.Unlock()
+			return
+		}
+		pt, err = st.TunPayload(pt)
+		if err != nil {
 			return
 		}
 		if len(pt) > 0 && pt[0] == wire.CtlBatch {

@@ -687,7 +687,7 @@ func (w *worker) tunLoop(ctx context.Context) {
 		var dst *session
 		for {
 			if len(frames) > 0 && (len(frames) >= int(dst.batchMax.Load()) ||
-				total+2+wire.MTUDefault > wire.MaxPlain) {
+				total+2+wire.MTUDefault > wire.MaxPlain-wire.ChannelHeader) {
 				break
 			}
 			n, err := w.dev.Read(slab[used : used+wire.MTUDefault])
@@ -783,14 +783,7 @@ func (w *worker) sendTo(d *session, row []byte, plen int) {
 		// wire.Stream), поэтому ни закрывать поток, ни менять ключи по объёму не нужно. Ветка
 		// поддельного TCP ниже ретайрится по-прежнему, и там это неизбежно: nonce берётся из
 		// относительного номера последовательности TCP, а он 32-битный по своей природе.
-		rec := row[wire.HdrRoom-wire.RecHdr : wire.HdrRoom]
-		err := d.st.WriteRecord(row, wire.RecHdr+plen+wire.Tag, func(rel uint64) error {
-			if err := wire.RecBuild(rec, plen+wire.Tag); err != nil {
-				return err
-			}
-			_, e := d.tx.Seal(row[wire.HdrRoom:wire.HdrRoom+plen+wire.Tag], plen, rec, rel)
-			return e
-		})
+		err := d.tx.WriteTun(d.st, row, plen)
 		if err != nil {
 			w.h.stats.dropped.Add(1)
 			return
