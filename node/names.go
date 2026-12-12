@@ -120,7 +120,7 @@ func (n *Node) updateDetails(s *Network, d details) error {
 	if n.id == s.Main {
 		k, err := n.root()
 		if err != nil {
-			return err
+			return signingError
 		}
 		return s.sign(k)
 	}

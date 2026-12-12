@@ -65,6 +65,21 @@ func TestPanelSNI(t *testing.T) {
 				t.Fatal(name, quic, err)
 			}
 			bad := *c
+			bad.TLSName = n.cfg.IP
+			for _, mask := range []uint16{provider.Link, provider.Tun} {
+				conn, err := dialHub(&bad, quic)
+				if err != nil {
+					t.Fatal("адрес регистрации", err)
+				}
+				conn.SetDeadline(time.Now().Add(2 * time.Second))
+				working, err := noise.Connect(conn, s.Priv, c.Peers[0].Pub, "", c.Trust, noise.Channel{Mask: mask})
+				conn.Close()
+				if err == nil {
+					working.Close()
+					t.Fatal("рабочее соединение по IP", mask, quic)
+				}
+			}
+			bad = *c
 			bad.TLSCA = other.data.Network.TLSCA
 			if conn, err := dialHub(&bad, quic); err == nil {
 				conn.Close()
@@ -217,5 +232,66 @@ func TestNamesPanelHTML(t *testing.T) {
 		if !strings.Contains(w.Body.String(), want) {
 			t.Error(want)
 		}
+	}
+}
+
+func TestNewPrimaryAndGraceEnd(t *testing.T) {
+	cfg := config(t)
+	cfg.SNI = "one.example two.example three.example"
+	n, err := Open(cfg, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(t, n)
+	var choices []*conf.Conf
+	for _, name := range []string{"one.example", "three.example"} {
+		g := grant()
+		g.SNI = name
+		link, err := n.issue(g, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := bootstrap.Import(t.Context(), link, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, key, err := conf.Parse(raw, conf.RoleSpoke)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key.Wipe()
+		choices = append(choices, c)
+	}
+	if _, err = n.web.action("primary", "", &http.Request{PostForm: url.Values{"primary": {"two.example"}}}); err != nil {
+		t.Fatal(err)
+	}
+	_, raw := n.Directory()
+	for i, want := range []string{"two.example", "three.example"} {
+		c := choices[i]
+		next, _, err := c.WithDirectory(raw, c.Trust)
+		if err != nil || next.SNI != want || next.TLSName != want {
+			t.Fatal("смена основного", i, err)
+		}
+	}
+	err = n.change("тест", "Окончание перехода", "", func(s *Network) error {
+		names := []string{"two.example"}
+		if err := s.retire(names, 7); err != nil {
+			return err
+		}
+		for i := range s.Retiring {
+			s.Retiring[i].Until = now() - 1
+		}
+		return n.refreshTLS(s, names)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = n.certificate(&tls.ClientHelloInfo{ServerName: "one.example"}); err == nil {
+		t.Fatal("старое имя действует после срока")
+	}
+	_, raw = n.Directory()
+	c := choices[1]
+	if next, _, err := c.WithDirectory(raw, c.Trust); err != nil || next.SNI != "two.example" {
+		t.Fatal("удалено выбранное имя", err)
 	}
 }

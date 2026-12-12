@@ -257,7 +257,7 @@ func (n *Node) refreshTLS(s *Network, names []string) error {
 	if s.Main == n.id {
 		k, err := n.root()
 		if err != nil {
-			return err
+			return signingError
 		}
 		return s.reissue(k, names)
 	}

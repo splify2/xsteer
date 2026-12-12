@@ -423,6 +423,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		ch.Mask &= rights
 		if initial {
 			ch.Mask &= provider.Link
+			ch.Mode = 1
 		}
 		if h.trust != nil {
 			current, generation := h.trust.Snapshot()
