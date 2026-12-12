@@ -177,7 +177,8 @@ func (c *Controller) Handle(ctx context.Context, cmd Command) Status {
 }
 
 // Явная граница сообщения исключает неограниченное чтение из канала.
-const frameLimit = 128 << 10
+// В сообщении идут и профиль, и до 256 полных имён с ключами.
+const frameLimit = 256 << 10
 
 func writeMessage(w io.Writer, v any) error {
 	b, e := json.Marshal(v)

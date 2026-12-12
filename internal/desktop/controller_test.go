@@ -49,3 +49,18 @@ func TestУправление(t *testing.T) {
 		t.Fatal("лишняя команда")
 	}
 }
+
+func TestFullProfileMessage(t *testing.T) {
+	p := Profile{Config: strings.Repeat("x", 65533), Selected: 255}
+	for i := range 256 {
+		p.Nodes = append(p.Nodes, Node{Endpoint: strings.Repeat("n", 253), Key: strings.Repeat("a", 42) + string(rune('a'+i%26))})
+	}
+	var b bytes.Buffer
+	if e := writeMessage(&b, Command{"start", &p}); e != nil {
+		t.Fatal(e)
+	}
+	var cmd Command
+	if e := readMessage(&b, &cmd); e != nil || cmd.Profile == nil || len(cmd.Profile.Nodes) != 256 || cmd.Profile.Selected != 255 {
+		t.Fatal(e)
+	}
+}
