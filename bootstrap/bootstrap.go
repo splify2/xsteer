@@ -28,7 +28,21 @@ import (
 	"github.com/splify2/xsteer/transport"
 )
 
-var ErrAccess = errors.New("нет доступа к ноде, проверьте сертификат и приглашение")
+var (
+	ErrAccess      = errors.New("нода не подтвердила параметры сети")
+	ErrCertificate = errors.New("не удалось проверить сертификат ноды")
+	ErrToken       = errors.New("приглашение недействительно, израсходовано или отозвано")
+	ErrUnavailable = errors.New("нода недоступна, повторите позже")
+)
+
+func connectionError(err error) error {
+	var cert *tls.CertificateVerificationError
+	if errors.Is(err, ErrCertificate) || errors.As(err, &cert) {
+		return ErrCertificate
+	}
+	return ErrUnavailable
+}
+
 var be = binary.BigEndian
 
 type Entry struct {
@@ -59,10 +73,21 @@ func Verify(root [32]byte, b []byte, now uint64) ([]Entry, error) {
 func Post(ctx context.Context, t invite.Target, path string, body []byte, roots *x509.CertPool) ([]byte, error) {
 	cfg := &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}
 	if t.Pin != [32]byte{} {
-		cfg.InsecureSkipVerify = true // В этом режиме доверие задаёт точный отпечаток DER.
+		cfg.InsecureSkipVerify = true // Обе ветви проверки выполняются до отправки токена.
 		cfg.VerifyConnection = func(c tls.ConnectionState) error {
-			if len(c.PeerCertificates) == 0 || sha256.Sum256(c.PeerCertificates[0].Raw) != t.Pin {
-				return ErrAccess
+			if len(c.PeerCertificates) == 0 {
+				return ErrCertificate
+			}
+			leaf := c.PeerCertificates[0]
+			if sha256.Sum256(leaf.Raw) == t.Pin {
+				return nil
+			}
+			chain := x509.NewCertPool()
+			for _, cert := range c.PeerCertificates[1:] {
+				chain.AddCert(cert)
+			}
+			if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: chain, DNSName: t.Address.Addr().String(), KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err != nil {
+				return ErrCertificate
 			}
 			return nil
 		}
@@ -76,11 +101,14 @@ func Post(ctx context.Context, t invite.Target, path string, body []byte, roots 
 	req.Header.Set("Content-Type", "application/octet-stream")
 	resp, e := client.Do(req)
 	if e != nil {
-		return nil, ErrAccess
+		return nil, connectionError(e)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusGone {
+		return nil, ErrToken
+	}
 	if resp.StatusCode != 200 {
-		return nil, ErrAccess
+		return nil, ErrUnavailable
 	}
 	b, e := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
 	if e != nil || len(b) > 2<<20 {
@@ -121,7 +149,10 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 	}
 	pub := [32]byte(key.PublicKey().Bytes())
 	r, e := Post(ctx, target, "/v2/bootstrap", pub[:], roots)
-	if e != nil || len(r) < 38 || (string(r[:4]) != "XSB2" && string(r[:4]) != "XSB3") || [32]byte(r[4:]) != target.Root || len(r) < 38+int(r[37]) {
+	if e != nil {
+		return nil, e
+	}
+	if len(r) < 38 || (string(r[:4]) != "XSB2" && string(r[:4]) != "XSB3") || [32]byte(r[4:]) != target.Root || len(r) < 38+int(r[37]) {
 		return nil, ErrAccess
 	}
 	label := string(r[38 : 38+int(r[37])])
@@ -192,7 +223,7 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 	}
 	nc, e := carrier.DialTCP(ctx, &net.Dialer{Timeout: 5 * time.Second}, hub.Address.String())
 	if e != nil {
-		return nil, ErrAccess
+		return nil, connectionError(e)
 	}
 	defer nc.Close()
 	stop := context.AfterFunc(ctx, func() { nc.Close() })

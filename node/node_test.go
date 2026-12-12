@@ -737,3 +737,36 @@ func TestACMEFailure(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestBootstrapBeforeACME(t *testing.T) {
+	n, err := Open(config(t), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := grant()
+	g.Limit = 1
+	link, err := n.issue(g, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := n.tls.pin()
+	root := pebble(t, n)
+	if pin == (Key{}) || n.tls.pin() != (Key{}) {
+		t.Fatal("не произошла смена сертификата")
+	}
+	if _, err := bootstrap.Import(t.Context(), link, "", x509.NewCertPool()); err != bootstrap.ErrCertificate {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	if _, err := bootstrap.Import(t.Context(), link, "", roots); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bootstrap.Import(t.Context(), link, "", roots); err != bootstrap.ErrToken {
+		t.Fatal(err)
+	}
+	certs, err := certificates(n.cfg)
+	if err != nil || sha256.Sum256(certs.fallback.Certificate[0]) != pin {
+		t.Fatal("утрачен резервный сертификат")
+	}
+}
