@@ -80,6 +80,17 @@ func (n *Node) join(link, pin string) (s Network, e error) {
 	if e != nil || json.Unmarshal(raw, &s) != nil || s.Root != t.Root || s.validate() != nil {
 		return Network{}, denied
 	}
+	if t.Name != "" {
+		ok := false
+		for _, m := range s.Members {
+			if m.Name == t.Name {
+				ok = true
+			}
+		}
+		if !ok {
+			return Network{}, denied
+		}
+	}
 	return s, nil
 }
 
@@ -89,9 +100,11 @@ func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 		return nil, denied
 	}
 	e := n.change("приглашение ноды", "Добавлена нода · "+m.ID, source, func(s *Network) error {
-		if _, e := s.redeem(raw, true); e != nil {
+		t, e := s.redeem(raw, true)
+		if e != nil {
 			return e
 		}
+		m.Name = t.NodeLabel + "." + s.Domain + ".xst"
 		if s.Main != n.id {
 			return n.delegate(s, m)
 		}
@@ -117,16 +130,25 @@ func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 }
 
 func (n *Node) trust(s *Network) provider.Trust {
+	if n.cached != nil && s.Revision == n.data.Network.Revision {
+		return *n.cached
+	}
 	m := s.member(n.id)
-	leaf, e := (provider.Cert{Role: provider.Hub, Rights: 31, Key: m.Key, Start: be.Uint64(m.Parent[8:]), End: be.Uint64(m.Parent[16:])}).Issue(signing(n.data.Issuer), m.Parent)
+	leaf, e := (provider.Cert{Role: provider.Hub, Name: m.Name, Rights: 31, Key: m.Key, Start: be.Uint64(m.Parent[8:]), End: be.Uint64(m.Parent[16:])}).Issue(signing(n.data.Issuer), m.Parent)
 	if e != nil {
 		return provider.Trust{}
 	}
-	t := provider.Trust{Root: s.Root, Chain: leaf}
+	t := provider.Trust{Root: s.Root, Chain: leaf, Names: map[Key]string{}, NamesUntil: be.Uint64(s.Signed[12:])}
+	for _, m := range s.Members {
+		t.Names[m.Key] = m.Name
+	}
 	for _, d := range s.Devices {
 		if d.Revoked || s.token(d.Token) == nil || s.token(d.Token).Revoked {
 			t.Revoked = append(t.Revoked, d.Key)
 		}
+	}
+	if s.Revision == n.data.Network.Revision {
+		n.cached = &t
 	}
 	return t
 }
@@ -444,7 +466,7 @@ func LoadConfig(dir string) (Config, error) {
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return c, e
 	}
-	for name, v := range map[string]*string{"IP": &c.IP, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
+	for name, v := range map[string]*string{"IP": &c.IP, "DOMAIN": &c.Domain, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
 		if b := os.Getenv("XNODE_" + name); b != "" {
 			*v = b
 		}
@@ -543,7 +565,7 @@ func (n *Node) delegate(s *Network, m Member) error {
 	req, _ := json.Marshal(m)
 	b, e := meshRPC(*s.member(s.Main), s.TLSCA, n.data.Private, n.trust(s), signMember, req)
 	var d delegation
-	if e != nil || json.Unmarshal(b, &d) != nil || d.Member.Key != m.Key || d.Member.Issuer != m.Issuer || d.Member.Panel != m.Panel || d.Member.Address != m.Address {
+	if e != nil || json.Unmarshal(b, &d) != nil || d.Member.Name != m.Name || d.Member.Key != m.Key || d.Member.Issuer != m.Issuer || d.Member.Panel != m.Panel || d.Member.Address != m.Address {
 		return denied
 	}
 	if m.ID == s.Manager {
@@ -630,7 +652,7 @@ func (s *Network) replaceIssuer(k, issuer Key) error {
 	if s.reserved(issuer) {
 		return denied
 	}
-	parent, e := issueParent(k, issuer)
+	parent, e := issueParent(k, issuer, s.Domain)
 	if e != nil {
 		return e
 	}

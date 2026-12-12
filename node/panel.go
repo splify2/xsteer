@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/skip2/go-qrcode"
+	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
 )
 
@@ -259,7 +260,7 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 		default:
 			return "", denied
 		}
-		return n.issue(Grant{Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
+		return n.issue(Grant{NodeLabel: f("node_label"), Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
 	}
 	actions := map[string]string{"revoke": "Отзыв токена", "ban": "Отзыв устройства", "approve": "Одобрение заявки", "transfer": "Передача управления", "rotate": "Ротация издателя", "main": "Назначение главной ноды", "publish": "Публикация xdown", "remove": "Удаление публикации"}
 	if actions[op] == "" || len(key) > 64 || strings.Trim(key, "0123456789abcdef") != "" {
@@ -374,7 +375,11 @@ var page = template.Must(template.New("panel").Funcs(template.FuncMap{
 		if len(b) < 128 {
 			return 0
 		}
-		return int64(be.Uint64(b[len(b)-112:]))
+		cs, e := provider.ParseChain(b)
+		if e != nil {
+			return 0
+		}
+		return int64(cs[len(cs)-1].End)
 	},
 }).Parse(html))
 
