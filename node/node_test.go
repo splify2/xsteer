@@ -156,7 +156,7 @@ func TestNode(t *testing.T) {
 			var pool *x509.CertPool
 			var cert *x509.Certificate
 			if public {
-				if err := n.change("test", "sni", "", func(s *Network) error { k, _ := n.root(); return s.reissue(k, []string{"test.example", n.cfg.IP}) }); err != nil {
+				if err := n.change("test", "sni", "", func(s *Network) error { k, _ := n.root(); return s.reissue(k, []string{"test.example"}) }); err != nil {
 					t.Fatal(err)
 				}
 				cert = pebble(t, n)
@@ -393,7 +393,7 @@ func TestJoin(t *testing.T) {
 	if _, e = b.web.action("rotate", "", &http.Request{PostForm: url.Values{"confirm": {"yes"}}}); e != nil {
 		t.Fatal("ротация через главную", e)
 	}
-	if _, e = b.web.action("sni", "", &http.Request{PostForm: url.Values{"names": {"rotate.example 127.0.0.1"}}}); e != nil {
+	if _, e = b.web.action("sni", "", &http.Request{PostForm: url.Values{"names": {"rotate.example"}}}); e != nil {
 		t.Fatal("перевыпуск через главную ноду", e)
 	}
 	if e = a.syncOnce(t.Context()); e != nil {

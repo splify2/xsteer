@@ -101,7 +101,7 @@ func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 		if e != nil {
 			return e
 		}
-		m.Name = t.NodeName
+		m.Name, m.DisplayName, m.Country = t.NodeName, t.DisplayName, t.Country
 		if s.Main != n.id {
 			return n.delegate(s, m)
 		}
@@ -140,7 +140,7 @@ func (n *Node) trust(s *Network) provider.Trust {
 	n.cached = t
 	return t
 }
-func (n *Node) Lookup(key Key) (int, provider.Trust, uint16) {
+func (n *Node) Lookup(key Key, initial bool) (int, provider.Trust, uint16) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	s := &n.data.Network
@@ -153,6 +153,9 @@ func (n *Node) Lookup(key Key) (int, provider.Trust, uint16) {
 		return -1, trust, provider.Down
 	}
 	t := s.token(d.Token)
+	if initial && !d.Revoked && n.id == s.Main && t != nil && !t.Revoked && t.Until > now() && !s.allows(t, n.id) {
+		return -1, trust, provider.Link
+	}
 	if d.Revoked || !s.allows(t, n.id) {
 		return -1, trust, 0
 	}
@@ -179,7 +182,12 @@ func (n *Node) Link(x *noise.Session, key Key) {
 	n.mu.Lock()
 	s := &n.data.Network
 	d := s.device(key)
-	if d == nil || d.Revoked || !s.allows(s.token(d.Token), n.id) {
+	if d == nil || d.Revoked {
+		n.mu.Unlock()
+		return
+	}
+	t := s.token(d.Token)
+	if t == nil || t.Revoked || t.Until <= now() || s.Main != n.id && !s.allows(t, n.id) {
 		n.mu.Unlock()
 		return
 	}
@@ -245,13 +253,29 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 		}
 		return
 	}
-	if op == refresh || op == signMember || op == signTLS {
+	if op == refresh || op == signMember || op == signTLS || op == mainPin || op == signDetails {
 		n.mu.Lock()
 		s := n.data.Network
 		m := s.member(s.Manager)
 		ok := m != nil && m.Key == key && s.Manager != n.id
 		n.mu.Unlock()
 		if !ok {
+			return
+		}
+		if op == mainPin && s.Main == n.id && len(p) == 0 {
+			pin := n.tls.pin()
+			sendParts(x, pin[:])
+			return
+		}
+		if op == signDetails && s.Main == n.id {
+			var d details
+			s = s.clone()
+			n.mu.Lock()
+			k, err := n.root()
+			n.mu.Unlock()
+			if err == nil && json.Unmarshal(p, &d) == nil && s.setDetails(d) == nil && s.sign(k) == nil {
+				sendParts(x, s.Signed)
+			}
 			return
 		}
 		if op == signTLS {
@@ -308,6 +332,9 @@ func (n *Node) syncOnce(ctx context.Context) error {
 		return nil
 	}
 	m := *s.member(s.Manager)
+	if s.Serial == 0 {
+		m.ServerName = (xlink.Directory{SNI: s.SNI}).WorkingNames(s.Root)[0]
+	}
 	req := heartbeat{Revision: s.Revision, Metrics: n.stats[n.id]}
 	trust, priv, ca := n.trust(s), n.data.Private, s.TLSCA
 	n.mu.Unlock()
@@ -482,7 +509,7 @@ func LoadConfig(dir string) (Config, error) {
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return c, e
 	}
-	for name, v := range map[string]*string{"EGRESS": &c.Egress, "POOL": &c.Pool, "IP": &c.IP, "DOMAIN": &c.Domain, "INTERNAL4": &c.Internal4, "INTERNAL6": &c.Internal6, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
+	for name, v := range map[string]*string{"SNI": &c.SNI, "EGRESS": &c.Egress, "POOL": &c.Pool, "IP": &c.IP, "DOMAIN": &c.Domain, "INTERNAL4": &c.Internal4, "INTERNAL6": &c.Internal6, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
 		if b := os.Getenv("XNODE_" + name); b != "" {
 			*v = b
 		}
@@ -501,13 +528,14 @@ func LoadConfig(dir string) (Config, error) {
 
 // Уведомляем доступные узлы сразу после записи. Периодическое чтение
 // подбирает изменения после разрыва связи. Сеть не держит блокировку журнала.
-func (n *Node) notify() {
+func (n *Node) notify(prior string) {
 	n.mu.Lock()
 	s := n.data.Network
 	trust, priv := n.trust(&s), n.data.Private
 	var online []Member
 	for _, m := range s.Members {
 		if m.ID != n.id && now()-n.stats[m.ID].Seen < 12 {
+			m.ServerName = prior
 			online = append(online, m)
 		}
 	}
@@ -519,6 +547,9 @@ func (n *Node) notify() {
 	wg.Wait()
 }
 func dialMember(ctx context.Context, m Member, ca []byte, timeout time.Duration) (net.Conn, error) {
+	if !xlink.ValidSNI([]string{m.ServerName}) {
+		return nil, denied
+	}
 	carrier, err := transport.NewClientWithCA(m.ServerName, "", ca)
 	if err != nil {
 		return nil, err
@@ -586,6 +617,7 @@ func (n *Node) delegate(s *Network, m Member) error {
 		s.Members = append(s.Members, d.Member)
 	}
 	s.Signed = d.Signed
+	s.Serial++
 	return s.validate()
 }
 

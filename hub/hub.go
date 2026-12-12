@@ -187,7 +187,7 @@ const (
 // Policy привязывает ключ к постоянному слоту маршрутизации. Отрицательный
 // номер оставляет доступ только к отдельным службам.
 type Policy interface {
-	Lookup([32]byte) (int, provider.Trust, uint16)
+	Lookup([32]byte, bool) (int, provider.Trust, uint16)
 	Link(*noise.Session, [32]byte)
 	Mesh(context.Context, net.Conn, *noise.Session, [32]byte, byte, []byte)
 	Directory() (provider.Trust, []byte)

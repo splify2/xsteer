@@ -123,9 +123,10 @@ func (h *Hub) pathDialer(key [32]byte, addr netip.AddrPort, trust provider.Trust
 		name := addr.Addr().String()
 		if h.opt.Policy != nil {
 			dir, _ := h.directory(trust)
-			if len(dir.SNI) > 0 {
-				name = dir.SNI[0]
+			if !xlink.ValidSNI(dir.SNI) {
+				return d, noise.ErrChannel
 			}
+			name = dir.SNI[0]
 		}
 		d.Carrier, err = transport.NewClientWithCA(name, "", h.opt.PeerCA)
 		if err != nil {

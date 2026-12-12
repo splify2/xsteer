@@ -41,7 +41,7 @@ type Config struct {
 	Egress, Pool                         string
 	Internal4, Internal6                 string
 	Dir                                  string `json:"-"`
-	IP, Domain                           string
+	IP, Domain, SNI                      string
 	HTTPS, Hub, HTTP, Resolver, Lossless int
 	Directory, TOTP                      string
 	TUN                                  bool
@@ -52,33 +52,35 @@ func (c Config) address(port int) netip.AddrPort {
 }
 
 type Member struct {
-	ServerName     string
-	IPv4           [4]byte
-	IPv6           [16]byte
-	HasTunnel      bool
-	Name           string
-	Tunnel         [4]byte
-	ID             string
-	Key, Issuer    Key
-	TLSPublic      Key
-	TLSCert        []byte
-	Parent         []byte
-	Address, Panel netip.AddrPort
+	DisplayName, Country string
+	ServerName           string
+	IPv4                 [4]byte
+	IPv6                 [16]byte
+	HasTunnel            bool
+	Name                 string
+	Tunnel               [4]byte
+	ID                   string
+	Key, Issuer          Key
+	TLSPublic            Key
+	TLSCert              []byte
+	Parent               []byte
+	Address, Panel       netip.AddrPort
 }
 type Metrics struct {
 	Seen, Measured                                   int64
 	Load, SyncRTT, RTT, Rate, Loss, Slow, Confidence int
 }
 type Grant struct {
-	Full        bool
-	Exit        string
-	SNI         string
-	NodeName    string
-	Label, Role string
-	Until       int64
-	Limit       int
-	Rights      uint16
-	Nodes       []string
+	DisplayName, Country string
+	Full                 bool
+	Exit                 string
+	SNI                  string
+	NodeName             string
+	Label, Role          string
+	Until                int64
+	Limit                int
+	Rights               uint16
+	Nodes                []string
 }
 type Token struct {
 	Grant
@@ -102,6 +104,8 @@ type Event struct {
 	Source        []byte
 }
 type Network struct {
+	Serial        uint64
+	Retiring      []retiringName
 	SNI           []string
 	Pool          netip.Prefix
 	index         index
@@ -178,18 +182,24 @@ func (s *Network) sign(k Key) error {
 	if verifyKey(k) != s.Root {
 		return denied
 	}
-	d := xlink.Directory{SNI: s.SNI, Pool: s.Pool, CAHash: sha256.Sum256(s.TLSCA), Start: uint64(now() - 60), End: uint64(time.Now().AddDate(1, 0, 0).Unix())}
+	var main Key
+	for _, m := range s.Members {
+		if m.ID == s.Main {
+			main = m.Key
+		}
+	}
+	d := xlink.Directory{Serial: s.Serial + 1, Main: main, SNI: s.SNI, Pool: s.Pool, CAHash: sha256.Sum256(s.TLSCA), Start: uint64(now() - 60), End: uint64(time.Now().AddDate(1, 0, 0).Unix())}
 	for _, m := range s.Members {
 		if !s.checkName(m) {
 			return denied
 		}
-		d.Nodes = append(d.Nodes, xlink.Node{Key: m.Key, Addr: m.Address, Modes: 3, Name: m.Name, Tunnel: m.Tunnel, IPv4: m.IPv4, IPv6: m.IPv6})
+		d.Nodes = append(d.Nodes, xlink.Node{DisplayName: m.DisplayName, Country: m.Country, Key: m.Key, Addr: m.Address, Modes: 3, Name: m.Name, Tunnel: m.Tunnel, IPv4: m.IPv4, IPv6: m.IPv6})
 	}
 	b, e := d.Sign(signing(k))
 	if e != nil {
 		return e
 	}
-	s.Signed = b
+	s.Signed, s.Serial = b, d.Serial
 	return s.reindex()
 }
 func (s *Network) validate() error { return s.validateSnapshot(false) }
@@ -199,7 +209,7 @@ func (s *Network) validateSnapshot(local bool) error {
 	}
 	d, e := xlink.Verify(s.Signed, provider.Trust{Root: s.Root}, uint64(now()))
 	list := d.Nodes
-	if e != nil || !xlink.ValidSNI(s.SNI) || !slices.Equal(s.SNI, d.SNI) || d.Pool != s.Pool || d.CAHash != sha256.Sum256(s.TLSCA) || len(list) != len(s.Members) || s.member(s.Manager) == nil || s.member(s.Main) == nil {
+	if e != nil || s.Serial != d.Serial || d.Serial == 0 && (!local || len(s.Retiring) > 0) || !s.validRetiring() || !slices.Equal(s.SNI, d.SNI) || d.Pool != s.Pool || d.CAHash != sha256.Sum256(s.TLSCA) || len(list) != len(s.Members) || s.member(s.Manager) == nil || s.member(s.Main) == nil {
 		return denied
 	}
 	ca, err := x509.ParseCertificate(s.TLSCA)
@@ -210,8 +220,15 @@ func (s *Network) validateSnapshot(local bool) error {
 	roots.AddCert(ca)
 	for i, v := range list {
 		m := s.Members[i]
+		names := s.tlsNames(&m)
+		if d.Serial == 0 {
+			names = s.SNI
+		}
+		if d.Serial != 0 && m.ID == s.Main && m.Key != d.Main || v.DisplayName != m.DisplayName || v.Country != m.Country {
+			return denied
+		}
 		ca, err := (provider.Trust{Root: s.Root}).VerifyIssuer(m.Parent, uint64(now()))
-		if err != nil || ca.Key != m.Issuer || ca.Name != s.Domain || !s.checkName(m) || v.Name != m.Name || v.Tunnel != m.Tunnel || v.IPv4 != m.IPv4 || v.IPv6 != m.IPv6 || m.verifyTLS(roots, s.SNI, local) != nil || v.Key != m.Key || v.Addr != m.Address || m.ID != id(v.Key) {
+		if err != nil || ca.Key != m.Issuer || ca.Name != s.Domain || !s.checkName(m) || v.Name != m.Name || v.Tunnel != m.Tunnel || v.IPv4 != m.IPv4 || v.IPv6 != m.IPv6 || m.verifyTLS(roots, names, local) != nil || v.Key != m.Key || v.Addr != m.Address || m.ID != id(v.Key) {
 			return denied
 		}
 	}
@@ -220,7 +237,7 @@ func (s *Network) validateSnapshot(local bool) error {
 func (n *Node) root() (k Key, e error) {
 	b, e := os.ReadFile(n.path("root.key"))
 	if e != nil || len(b) != 32 || verifyKey(Key(b)) != n.data.Network.Root {
-		return k, denied
+		return k, signingError
 	}
 	return Key(b), nil
 }
@@ -329,10 +346,11 @@ func (s *Network) source(e Event) string {
 // Изменения сериализованы. Читатели видят новый снимок после записи на том.
 func (n *Node) change(actor, action, source string, f func(*Network) error) error {
 	n.mu.Lock()
+	prior := n.data.Network.SNI[0]
 	err := n.commit(actor, action, source, f)
 	n.mu.Unlock()
 	if err == nil && action != "Вход" && action != "Отказ во входе" {
-		n.notify()
+		n.notify(prior)
 	}
 	return err
 }
@@ -397,6 +415,10 @@ func Open(c Config, join, pin string) (*Node, error) {
 		var s Network
 		if join == "" {
 			k := random()
+			names, err := initialNames(c, verifyKey(k))
+			if err != nil {
+				return nil, err
+			}
 			if _, err := os.Lstat(n.path("root.key")); !errors.Is(err, os.ErrNotExist) {
 				return nil, errors.New("найден корень без состояния сети")
 			}
@@ -406,7 +428,7 @@ func Open(c Config, join, pin string) (*Node, error) {
 			if c.Domain == "" {
 				c.Domain = "local"
 			}
-			s = Network{SNI: []string{c.IP}, Pool: netip.MustParsePrefix("10.77.0.0/16"), Domain: c.Domain, Revision: 1, Root: verifyKey(k), Manager: n.id, Main: n.id, AuditKey: random()}
+			s = Network{SNI: names, Pool: netip.MustParsePrefix("10.77.0.0/16"), Domain: c.Domain, Revision: 1, Root: verifyKey(k), Manager: n.id, Main: n.id, AuditKey: random()}
 			if c.Pool != "" {
 				s.Pool = netip.MustParsePrefix(c.Pool)
 			}
@@ -443,7 +465,10 @@ func Open(c Config, join, pin string) (*Node, error) {
 		if err != nil || len(old.Nodes) != 1 || len(s.Members) != 1 || m == nil || s.Main != n.id || old.Nodes[0].Key != m.Key || old.Nodes[0].Addr != m.Address || old.Nodes[0].Name != m.Name || len(old.SNI) != 0 {
 			return nil, denied
 		}
-		s.SNI = []string{c.IP}
+		s.SNI, e = initialNames(c, s.Root)
+		if e != nil {
+			return nil, e
+		}
 		s.Pool = netip.MustParsePrefix("10.76.0.0/15")
 		s.TLSCA = nil
 	}
@@ -490,6 +515,31 @@ func Open(c Config, join, pin string) (*Node, error) {
 	if m == nil || s.validateSnapshot(true) != nil || m.Issuer != verifyKey(n.data.Issuer) || m.Address != n.member().Address || m.Panel != n.member().Panel || n.data.Password == (Key{}) {
 		return nil, errors.New("состояние или адрес ноды не совпадает с подписанным списком")
 	}
+	// Сначала проверяем весь прежний снимок, включая ограничения издателей.
+	// Реплика с XSN4 получает новые сертификаты при первом pull.
+	if s.Serial == 0 && (n.id == s.Main || n.id == s.Manager) {
+		s.SNI = (xlink.Directory{SNI: s.SNI}).WorkingNames(s.Root)
+		names := s.SNI
+		if strings.TrimSpace(c.SNI) != "" {
+			names, e = initialNames(c, s.Root)
+			if e != nil {
+				return nil, e
+			}
+			if e = s.retire(names, 7); e != nil {
+				return nil, e
+			}
+		}
+		if n.id != s.Main {
+			s.member(s.Main).ServerName = s.SNI[0]
+		}
+		if e = n.refreshTLS(s, names); e != nil {
+			return nil, e
+		}
+		if n.id == s.Manager {
+			s.Revision++
+		}
+		upgrade = true
+	}
 	if n.tls, e = certificates(c); e != nil {
 		return nil, e
 	}
@@ -513,6 +563,9 @@ func (n *Node) issue(g Grant, pin, source string) (string, error) {
 		if len(s.Tokens) >= maxTokens || len(g.Nodes) > xlink.MaxNodes || g.Label == "" || len(g.Label) > 64 || !utf8.ValidString(g.Label) || strings.IndexFunc(g.Label, unicode.IsControl) >= 0 || g.Until <= now() || g.Until > now()+365*86400 || g.Limit < 1 || g.Limit > 32 || g.Rights > 31 {
 			return denied
 		}
+		if s.Serial == 0 {
+			return userError("Подождите синхронизации с главной нодой")
+		}
 		if g.SNI == "" {
 			g.SNI = s.SNI[0]
 		}
@@ -522,6 +575,10 @@ func (n *Node) issue(g Grant, pin, source string) (string, error) {
 		kind := byte(invite.Bootstrap)
 		switch g.Role {
 		case "join":
+			if err := (details{DisplayName: g.DisplayName, Country: g.Country}).validate(); err != nil {
+				return err
+			}
+			g.DisplayName = strings.TrimSpace(g.DisplayName)
 			name, e := s.allocate(g.NodeName)
 			if e != nil {
 				return e
@@ -562,7 +619,16 @@ func (n *Node) issue(g Grant, pin, source string) (string, error) {
 		}
 		s.Tokens = append(s.Tokens, t)
 		var e error
-		link, e = (invite.Target{Name: s.member(n.id).Name, Address: n.cfg.address(n.cfg.HTTPS), Token: raw, Root: s.Root, Pin: n.tls.pin()}).Link(kind, pin)
+		main := s.member(s.Main)
+		hash := n.tls.pin()
+		if main.ID != n.id {
+			b, err := meshRPC(*main, s.TLSCA, n.data.Private, n.trust(s), mainPin, nil)
+			if err != nil || len(b) != 32 {
+				return userError("Не удалось получить отпечаток HTTPS главного сервера. Проверьте связь с ним")
+			}
+			hash = Key(b)
+		}
+		link, e = (invite.Target{Name: main.Name, Address: main.Panel, Token: raw, Root: s.Root, Pin: hash}).Link(kind, pin)
 		return e
 	})
 	return link, e
@@ -597,7 +663,7 @@ func (n *Node) register(raw, key Key, source string) ([]byte, error) {
 	h := sha256.Sum256(raw[:])
 	e := n.change(id(h), "Регистрация устройства · "+id(key), source, func(s *Network) error {
 		t, e := s.redeem(raw, false)
-		if e != nil || s.reserved(key) {
+		if e != nil || s.Serial == 0 || s.reserved(key) {
 			return denied
 		}
 		var flags byte

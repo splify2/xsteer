@@ -54,7 +54,7 @@ func (s *Network) issueTLS(root Key, m *Member) error {
 		return denied
 	}
 	issuer := &x509.Certificate{Subject: pkix.Name{CommonName: "xnode " + m.ID}, IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true, KeyUsage: x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: now.Add(-5 * time.Minute), NotAfter: now.Add(30 * 24 * time.Hour), PermittedDNSDomainsCritical: true}
-	for _, name := range s.SNI {
+	for _, name := range s.tlsNames(m) {
 		if ip, err := netip.ParseAddr(name); err == nil {
 			issuer.PermittedIPRanges = append(issuer.PermittedIPRanges, &net.IPNet{IP: ip.AsSlice(), Mask: net.CIDRMask(ip.BitLen(), ip.BitLen())})
 		} else {
@@ -133,28 +133,33 @@ func (n *Node) prepareTLS(s *Network) (*serverLeaves, error) {
 	if !issuer.NotAfter.After(now) {
 		return set, nil
 	}
-	var ips []net.IP
-	for _, name := range s.SNI {
-		if ip := net.ParseIP(name); ip != nil {
-			ips = append(ips, ip)
-		}
+	names := s.tlsNames(m)
+	if s.Serial == 0 {
+		names = s.SNI
 	}
 	signer := signing(n.data.TLSPrivate)
 	defer clear(signer)
-	for _, name := range s.SNI {
+	for _, name := range names {
 		tmpl := &x509.Certificate{KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: now.Add(-5 * time.Minute), NotAfter: now.Add(24 * time.Hour)}
 		if issuer.NotAfter.Before(tmpl.NotAfter) {
 			tmpl.NotAfter = issuer.NotAfter
 		}
-		if net.ParseIP(name) != nil {
-			// RFC 6066 §3. Все IP без server_name выбирают один лист по IP SAN.
-			if set.leaves[""] != nil {
-				set.leaves[name] = set.leaves[""]
+		if ip := net.ParseIP(name); ip != nil {
+			// RFC 6066 §3. Только первичная регистрация на главной ноде.
+			if s.Serial == 0 || m.ID != s.Main {
 				continue
 			}
-			tmpl.IPAddresses = ips
+			tmpl.IPAddresses = []net.IP{ip}
 		} else {
 			tmpl.DNSNames = []string{name}
+			for _, r := range s.Retiring {
+				if r.Name == name && r.Until < tmpl.NotAfter.Unix() {
+					tmpl.NotAfter = time.Unix(r.Until, 0)
+				}
+			}
+			if !tmpl.NotAfter.After(now) {
+				continue
+			}
 		}
 		pub, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
@@ -169,10 +174,10 @@ func (n *Node) prepareTLS(s *Network) (*serverLeaves, error) {
 			return nil, err
 		}
 		pair := &tls.Certificate{Certificate: [][]byte{der, m.TLSCert}, PrivateKey: priv, Leaf: leaf}
-		set.leaves[name] = pair
 		if len(tmpl.IPAddresses) > 0 {
-			set.leaves[""] = pair
+			name = ""
 		}
+		set.leaves[name] = pair
 	}
 	return set, nil
 }
@@ -208,14 +213,24 @@ func (s *Network) selectDefaults(names []string) {
 
 // Управляющая нода получает только открытые сертификаты и каталог.
 // Главная использует уже проверенные ключи участников своего снимка.
+type tlsRequest struct {
+	Names    []string
+	Retiring []retiringName
+}
+
 type tlsUpdate struct {
+	Serial uint64
 	Certs  [][]byte
 	Signed []byte
 }
 
 func (n *Node) signTLSRequest(s Network, msg []byte) []byte {
-	var names []string
-	if s.Main != n.id || json.Unmarshal(msg, &names) != nil || !slices.Contains(names, s.SNI[0]) {
+	var req tlsRequest
+	if s.Main != n.id || json.Unmarshal(msg, &req) != nil {
+		return nil
+	}
+	s.SNI, s.Retiring = req.Names, req.Retiring
+	if !s.validRetiring() {
 		return nil
 	}
 	n.mu.Lock()
@@ -225,10 +240,10 @@ func (n *Node) signTLSRequest(s Network, msg []byte) []byte {
 		return nil
 	}
 	s = s.clone()
-	if s.reissue(k, names) != nil {
+	if s.reissue(k, req.Names) != nil {
 		return nil
 	}
-	out := tlsUpdate{Signed: s.Signed}
+	out := tlsUpdate{Signed: s.Signed, Serial: s.Serial}
 	for _, m := range s.Members {
 		out.Certs = append(out.Certs, m.TLSCert)
 	}
@@ -239,9 +254,6 @@ func (n *Node) refreshTLS(s *Network, names []string) error {
 	if !xlink.ValidSNI(names) {
 		return denied
 	}
-	if len(s.Members) > 1 && !slices.Contains(names, s.SNI[0]) {
-		return userError("Оставьте в списке «" + s.SNI[0] + "»: с этим именем работают уже выданные устройства и серверы. Новые имена добавьте рядом через пробел")
-	}
 	if s.Main == n.id {
 		k, err := n.root()
 		if err != nil {
@@ -249,13 +261,13 @@ func (n *Node) refreshTLS(s *Network, names []string) error {
 		}
 		return s.reissue(k, names)
 	}
-	msg, _ := json.Marshal(names)
+	msg, _ := json.Marshal(tlsRequest{names, s.Retiring})
 	b, err := meshRPC(*s.member(s.Main), s.TLSCA, n.data.Private, n.trust(s), signTLS, msg)
 	var update tlsUpdate
-	if err != nil || json.Unmarshal(b, &update) != nil || len(update.Certs) != len(s.Members) {
-		return denied
+	if err != nil || json.Unmarshal(b, &update) != nil || len(update.Certs) != len(s.Members) || update.Serial <= s.Serial {
+		return signingError
 	}
-	s.SNI, s.Signed = names, update.Signed
+	s.SNI, s.Signed, s.Serial = names, update.Signed, update.Serial
 	for i, der := range update.Certs {
 		s.Members[i].TLSCert = der
 		s.Members[i].ServerName = names[0]
@@ -271,6 +283,11 @@ func (n *Node) renewTLS(ctx context.Context) {
 		s := &n.data.Network
 		refresh := false
 		if s.Manager == n.id {
+			for _, r := range s.Retiring {
+				if r.Until <= now() {
+					refresh = true
+				}
+			}
 			for _, m := range s.Members {
 				issuer, err := x509.ParseCertificate(m.TLSCert)
 				if err == nil && time.Until(issuer.NotAfter) < 7*24*time.Hour {
@@ -285,6 +302,7 @@ func (n *Node) renewTLS(ctx context.Context) {
 		n.mu.Unlock()
 		if refresh {
 			n.change("система", "Продление TLS", "", func(s *Network) error {
+				s.Retiring = slices.DeleteFunc(s.Retiring, func(r retiringName) bool { return r.Until <= now() })
 				return n.refreshTLS(s, s.SNI)
 			})
 		}

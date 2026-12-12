@@ -154,7 +154,7 @@ func TestScale(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if slot, _, rights := n.Lookup(s.Devices[65535].Key); slot != 65535 || rights&provider.Tun == 0 {
+	if slot, _, rights := n.Lookup(s.Devices[65535].Key, false); slot != 65535 || rights&provider.Tun == 0 {
 		t.Fatal("последний слот")
 	}
 	last := s.Devices[hub.DeviceSlots-1]
@@ -234,7 +234,7 @@ func TestScale(t *testing.T) {
 	if e = replica.syncOnce(t.Context()); e != nil {
 		t.Fatal(e)
 	}
-	if slot, _, rights := replica.Lookup(last.Key); slot != -1 || rights != 0 || !next.device(last.Key).Revoked || next.Cursor != 1 {
+	if slot, _, rights := replica.Lookup(last.Key, false); slot != -1 || rights != 0 || !next.device(last.Key).Revoked || next.Cursor != 1 {
 		t.Fatal("отзыв последнего слота")
 	}
 	t.Logf("xlink после одного отзыва %v", time.Since(before))

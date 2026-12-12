@@ -253,22 +253,38 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 	if op == "promote" && f("confirm") == "yes" {
 		return "", n.promote(key, src)
 	}
-	if op == "sni" {
-		names := strings.FieldsFunc(strings.ToLower(f("names")), func(r rune) bool { return r == ' ' || r == ',' || r == ';' || r == '\n' || r == '\t' || r == '\r' })
-		for i, v := range names {
-			v = strings.TrimPrefix(strings.TrimPrefix(v, "https://"), "http://")
-			names[i] = strings.TrimSuffix(v, "/")
-		}
-		for _, v := range names {
-			if !xlink.ValidSNI([]string{v}) {
-				return "", userError("«" + v + "» не подходит: нужен домен или IP без https://, порта и окончания .xst")
-			}
-		}
-		if !xlink.ValidSNI(names) {
-			return "", userError("Список пуст, слишком длинный или с повторами")
-		}
+	if op == "sni" || op == "primary" {
 		return "", n.change("администратор", "Обновление SNI", src, func(s *Network) error {
+			if op == "primary" {
+				next := slices.Clone(s.SNI)
+				i := slices.Index(next, f("primary"))
+				if i < 0 {
+					return userError("Такого имени уже нет. Обновите страницу")
+				}
+				copy(next[1:], next[:i])
+				next[0] = f("primary")
+				return n.refreshTLS(s, next)
+			}
+			names, err := parseNames(f("names"))
+			if err != nil {
+				return err
+			}
+			days := 7
+			if f("grace") != "" {
+				days = number(f("grace"))
+			}
+			if days < 1 || days > 365 {
+				return userError("Задайте переходный период от 1 до 365 дней")
+			}
+			if err = s.retire(names, days); err != nil {
+				return err
+			}
 			return n.refreshTLS(s, names)
+		})
+	}
+	if op == "details" {
+		return "", n.change("администратор", "Название и страна сервера", src, func(s *Network) error {
+			return n.updateDetails(s, details{key, f("display_name"), f("country")})
 		})
 	}
 	if op == "issue" {
@@ -286,7 +302,7 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 		default:
 			return "", denied
 		}
-		return n.issue(Grant{Full: f("full") == "yes", Exit: f("exit"), SNI: f("sni"), NodeName: f("node_label"), Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
+		return n.issue(Grant{DisplayName: f("display_name"), Country: f("country"), Full: f("full") == "yes", Exit: f("exit"), SNI: f("sni"), NodeName: f("node_label"), Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
 	}
 	actions := map[string]string{"egress": "Изменение выхода", "revoke": "Отзыв токена", "ban": "Отзыв устройства", "approve": "Одобрение заявки", "transfer": "Передача управления", "rotate": "Ротация издателя", "main": "Назначение главной ноды", "publish": "Публикация xdown", "remove": "Удаление публикации"}
 	if actions[op] == "" || len(key) > 64 || strings.Trim(key, "0123456789abcdef") != "" {
@@ -324,7 +340,7 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 				return e
 			}
 			s.Main = n.id
-			return nil
+			return n.refreshTLS(s, s.SNI)
 		case "rotate":
 			if f("confirm") != "yes" {
 				return denied
@@ -396,6 +412,8 @@ type view struct {
 }
 
 var page = template.Must(template.New("panel").Funcs(template.FuncMap{
+	"flag":      xlink.Flag,
+	"countries": func() any { return xlink.Countries },
 	"role": func(role string) string {
 		return map[string]string{"device": "Устройство", "config": "Гость", "request": "С одобрением", "join": "Новая нода", "admin": "Администратор XSC2"}[role]
 	},

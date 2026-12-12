@@ -55,7 +55,7 @@ func TestTLSRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sec.Wipe()
-	if c.TLSName != a.cfg.IP || c.TLSMode == "legacy" || len(c.TLSCA) == 0 {
+	if c.TLSName == a.cfg.IP || c.TLSName != c.SNI || c.TLSMode == "legacy" || len(c.TLSCA) == 0 {
 		t.Fatal("нет настроек TLS")
 	}
 	other := *c
@@ -71,7 +71,7 @@ func TestTLSRelay(t *testing.T) {
 		t.Fatal("каталог входов", err)
 	}
 	entry := dir.Nodes[1]
-	carrier, err := transport.NewClientWithCA(entry.Addr.Addr().String(), "", c.TLSCA)
+	carrier, err := transport.NewClientWithCA(c.SNI, "", c.TLSCA)
 	if err != nil {
 		t.Fatal(err)
 	}

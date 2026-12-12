@@ -33,13 +33,13 @@ func TestPanelSNI(t *testing.T) {
 		_, e := n.web.action("sni", "", &http.Request{PostForm: url.Values{"names": {list}}})
 		return e
 	}
-	if set("secret.local.xst") == nil || set("bad:443") == nil {
+	if set("192.0.2.9") == nil || set("one") == nil || set("secret.local.xst") == nil || set("bad:443") == nil {
 		t.Fatal("неверный список")
 	}
-	if err = set("test.example 192.0.2.9 192.0.2.10"); err != nil {
+	if err = set("test.example, ya.hui"); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"test.example", "192.0.2.9", "192.0.2.10"} {
+	for _, name := range []string{"test.example", "ya.hui"} {
 		g := grant()
 		g.SNI = name
 		link, err := n.issue(g, "", "")
@@ -100,7 +100,7 @@ func TestPanelSNI(t *testing.T) {
 			if _, err = win.SetSNI("absent.example"); err == nil {
 				t.Fatal("непроверенный выбор SNI")
 			}
-			win, err = win.SetSNI("192.0.2.10")
+			win, err = win.SetSNI("ya.hui")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -109,7 +109,7 @@ func TestPanelSNI(t *testing.T) {
 				t.Fatal(err)
 			}
 			secret.Wipe()
-			if p.TLSName != "192.0.2.10" || p.SNI != p.TLSName || p.Peers[0].Name != c.Peers[0].Name {
+			if p.TLSName != "ya.hui" || p.SNI != p.TLSName || p.Peers[0].Name != c.Peers[0].Name {
 				t.Fatal("свойства профиля Windows")
 			}
 		}
@@ -117,8 +117,8 @@ func TestPanelSNI(t *testing.T) {
 	if err = set("next.example"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = n.certificate(&tls.ClientHelloInfo{ServerName: "test.example"}); err == nil {
-		t.Fatal("лист не удалён")
+	if _, err = n.certificate(&tls.ClientHelloInfo{ServerName: "test.example"}); err != nil {
+		t.Fatal("лист удалён до окончания переходного периода")
 	}
 }
 
@@ -146,5 +146,57 @@ func checkHello(t *testing.T, c *conf.Conf) {
 	hello := make([]byte, be.Uint16(h[3:]))
 	if _, err = io.ReadFull(conn, hello); err != nil || !bytes.Contains(hello, []byte(c.SNI)) || bytes.Contains(hello, []byte(".xst")) {
 		t.Fatal("неверный ClientHello", err)
+	}
+}
+
+func TestPrimaryAndDetails(t *testing.T) {
+	cfg := config(t)
+	cfg.SNI = "YA.hui, test.example"
+	n, err := Open(cfg, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(t, n)
+	action := func(op string, v url.Values) error {
+		_, err := n.web.action(op, "", &http.Request{PostForm: v})
+		return err
+	}
+	if err = action("primary", url.Values{"primary": {"test.example"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = action("sni", url.Values{"names": {"ya.hui"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = action("details", url.Values{"id": {n.id}, "country": {"FI"}, "display_name": {"Хельсинки"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = action("details", url.Values{"id": {n.id}, "country": {"XX"}}); err == nil {
+		t.Fatal("неизвестная страна")
+	}
+	n.mu.Lock()
+	s := n.data.Network.clone()
+	n.mu.Unlock()
+	if len(s.Retiring) != 1 || s.Retiring[0].Until < now()+7*86400-10 || s.Retiring[0].Name != "test.example" || len(s.SNI) != 1 || s.SNI[0] != "ya.hui" || s.validate() != nil {
+		t.Fatal("переходный период")
+	}
+	s.Members[0].DisplayName = "Подмена"
+	if s.validate() == nil {
+		t.Fatal("подмена названия")
+	}
+	g := grant()
+	g.Role, g.DisplayName, g.Country = "join", "Амстердам 2", "NL"
+	link, err := n.issue(g, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replica, err := Open(config(t), link, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := replica.data.Network.member(replica.id); m.Country != "NL" || m.DisplayName != "Амстердам 2" {
+		t.Fatal("приглашение")
+	}
+	if _, err = replica.certificate(&tls.ClientHelloInfo{}); err == nil {
+		t.Fatal("реплика предъявляет лист для IP")
 	}
 }
