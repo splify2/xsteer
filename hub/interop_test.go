@@ -4,11 +4,14 @@ package hub
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"github.com/splify2/xsteer/service"
 	"net"
 	"os"
 	"os/exec"
@@ -63,8 +66,8 @@ func TestInterop(t *testing.T) {
 	}
 	for _, proto := range []string{"tcp", "quic"} {
 		for _, side := range []string{"hub", "client"} {
-			for _, fault := range []string{"ok", "foreign", "revoke", "intermediate", "expired"} {
-				if proto == "quic" && fault != "ok" {
+			for _, fault := range []string{"ok", "link", "pending", "down", "foreign", "revoke", "intermediate", "expired"} {
+				if proto == "quic" && fault != "ok" && fault != "down" && fault != "link" {
 					continue
 				}
 				t.Run(proto+"/"+side+"/"+fault, func(t *testing.T) {
@@ -82,6 +85,42 @@ func TestInterop(t *testing.T) {
 					if side == "client" {
 						local, remote = d, h
 					}
+					ch := noise.Channel{Mask: provider.Tun}
+					var dir string
+					var id [32]byte
+					var args []string
+					var data []byte
+					output := t.TempDir() + "/output"
+					if fault == "link" || fault == "pending" || fault == "down" {
+						dir = t.TempDir()
+						args = []string{fault, output}
+						if fault == "down" {
+							ch = noise.Channel{Mask: provider.Down, Mode: 2}
+							data = bytes.Repeat([]byte("xsteer"), 54011)
+							if e := os.WriteFile(dir+"/data", data, 0600); e != nil {
+								t.Fatal(e)
+							}
+							var e error
+							id, e = service.Publish(dir, dir+"/data")
+							if e != nil {
+								t.Fatal(e)
+							}
+							args[0] = fmt.Sprintf("%x", id)
+							if e = os.WriteFile(output+".part", data[:9357], 0600); e != nil {
+								t.Fatal(e)
+							}
+						} else {
+							ch = noise.Channel{Mask: provider.Link, Mode: 1}
+							if fault == "link" {
+								if e := os.WriteFile(fmt.Sprintf("%s/%x.request", dir, d.pub), []byte(conf.KeyEncode(d.pub)), 0600); e != nil {
+									t.Fatal(e)
+								}
+								if e := service.Approve(dir, d.pub, d.trust.Chain, "10.77.0.7/24"); e != nil {
+									t.Fatal(e)
+								}
+							}
+						}
+					}
 					cfg := fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = 10.77.0.2/24\nProviderRoot = %s\nCertificate = %x\n", conf.KeyEncode(local.priv), conf.KeyEncode(local.trust.Root), local.trust.Chain)
 					switch fault {
 					case "foreign":
@@ -97,6 +136,9 @@ func TestInterop(t *testing.T) {
 					}
 					if side == "hub" {
 						cfg += "ListenPort = 12345\n"
+						if dir != "" {
+							cfg += "ServiceDir = " + dir + "\n"
+						}
 					}
 					cfg += "[Peer]\nPublicKey = " + conf.KeyEncode(remote.pub) + "\nAllowedIPs = 10.77.0.1/32\n"
 					if side == "client" {
@@ -133,7 +175,7 @@ func TestInterop(t *testing.T) {
 							}
 						}
 					}
-					cmd := exec.CommandContext(ctx, bin, side, proto, fmt.Sprint(port), path)
+					cmd := exec.CommandContext(ctx, bin, append([]string{side, proto, fmt.Sprint(port), path}, args...)...)
 					out, _ := cmd.StdoutPipe()
 					cmd.Stderr = os.Stderr
 					if e := cmd.Start(); e != nil {
@@ -155,17 +197,30 @@ func TestInterop(t *testing.T) {
 						if e != nil {
 							t.Fatal(e)
 						}
-						s, e := noise.Connect(nc, remote.priv, local.pub, "localhost", remote.trust, noise.Channel{Mask: 1})
+						s, e := noise.Connect(nc, remote.priv, local.pub, "localhost", remote.trust, ch)
 						if e == nil {
 							defer s.Close()
 							nc.SetDeadline(time.Now().Add(4 * time.Second))
-							b := make([]byte, 128)
-							wire.ProbeBuild(b, len(b))
-							if e = s.Write(1, 0, b); e == nil {
-								f, p, er := s.Read()
-								e = er
-								if e == nil && (f.Op != 1 || f.ID != 0 || wire.PackSize(p) != 128) {
-									t.Fatal("неверное эхо")
+							if fault == "down" {
+								e = service.Download(s, id, output)
+							} else if ch.Mode == 1 {
+								var chain []byte
+								var addr string
+								chain, addr, e = service.Enroll(s, d.trust, d.pub, uint64(time.Now().Unix()))
+								if fault == "pending" && errors.Is(e, service.Pending) {
+									e = nil
+								} else if !bytes.Equal(chain, d.trust.Chain) || addr != "10.77.0.7/24" {
+									t.Fatal("неверный ответ xlink", e)
+								}
+							} else {
+								b := make([]byte, 128)
+								wire.ProbeBuild(b, len(b))
+								if e = s.Write(1, 0, b); e == nil {
+									f, p, er := s.Read()
+									e = er
+									if e == nil && (f.Op != 1 || f.ID != 0 || wire.PackSize(p) != 128) {
+										t.Fatal("неверное эхо")
+									}
 								}
 							}
 						}
@@ -177,11 +232,34 @@ func TestInterop(t *testing.T) {
 							t.Fatal(e)
 						}
 						hub := Hub{opt: Options{Conf: &conf.Conf{Provider: true, Trust: remote.trust, Peers: []conf.Peer{{Pub: local.pub}}}, Sec: &conf.Secrets{Priv: remote.priv, HasPriv: true}}}
+						if dir != "" {
+							hub.opt.Conf.ServiceDir = dir
+							hub.opt.Conf.Peers = nil
+						}
 						go func() { <-ctx.Done(); nc.Close() }()
 						hub.streamConn(ctx, nc)
 					}
 					e := cmd.Wait()
-					if ctx.Err() != nil || fault == "ok" && (e != nil || runErr != nil) || fault != "ok" && e == nil {
+					if fault == "down" {
+						got, err := os.ReadFile(output)
+						if err != nil || !bytes.Equal(got, data) {
+							t.Fatal("файл не совпал", err, runErr)
+						}
+					}
+					if fault == "link" && side == "client" {
+						got, _, _, err := conf.LoadAny(output, conf.RoleSpoke)
+						if err != nil || !bytes.Equal(got.Trust.Chain, d.trust.Chain) || got.Addr != 0x0a4d0007 {
+							t.Fatal("настройки не совпали", err)
+						}
+					}
+					if fault == "pending" {
+						b, err := os.ReadFile(fmt.Sprintf("%s/%x.request", dir, d.pub))
+						if err != nil || string(b) != conf.KeyEncode(d.pub)+"\n" {
+							t.Fatal("заявка не дошла", err)
+						}
+					}
+					ok := fault == "ok" || dir != ""
+					if ctx.Err() != nil || ok && (e != nil || runErr != nil) || !ok && e == nil {
 						t.Fatalf("C %v Go %v срок %v", e, runErr, ctx.Err())
 					}
 				})

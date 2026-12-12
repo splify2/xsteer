@@ -70,6 +70,7 @@ type Peer struct {
 
 // Conf — всё, что можно печатать. Секретов здесь нет ни одного.
 type Conf struct {
+	ServiceDir string
 	Transport  string
 	BrutalBPS  uint64
 	Trust      provider.Trust
@@ -305,6 +306,11 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 
 		if inPeer == sectIface {
 			switch {
+			case ieq(key, "ServiceDir"):
+				if role != RoleHub || c.ServiceDir != "" {
+					return nil, nil, fmt.Errorf("ServiceDir допускается один раз у хаба")
+				}
+				c.ServiceDir = val
 			case ieq(key, "Transport"):
 				if c.Transport != "" || val != "tcp" && val != "auto" && val != "quic" {
 					return nil, nil, fmt.Errorf("Transport требует tcp, quic или auto")
@@ -460,7 +466,7 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 	}
 
 	// ---- проверки целого файла ----
-	if !c.Provider && (c.Transport != "" || c.BrutalBPS != 0 || len(c.Trust.Chain) > 0 || len(c.Trust.Revoked) > 0) || c.Provider && role == RoleHub && len(c.Trust.Chain) == 0 {
+	if !c.Provider && (c.ServiceDir != "" || c.Transport != "" || c.BrutalBPS != 0 || len(c.Trust.Chain) > 0 || len(c.Trust.Revoked) > 0) || c.Provider && role == RoleHub && len(c.Trust.Chain) == 0 {
 		return nil, nil, provider.ErrCert
 	}
 	if !s.HasPriv {

@@ -10,6 +10,8 @@ import (
 
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/noise"
+	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/service"
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/wire"
 )
@@ -285,7 +287,8 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 		return
 	}
 	found := h.findPeer(hs.PeerStatic)
-	if found < 0 {
+	services := hs.Provider && h.opt.Conf.ServiceDir != ""
+	if found < 0 && !services {
 		h.logf("поток с %s: пир %s не описан в конфигурации — отказ", peerAddr,
 			conf.KeyFP(hs.PeerStatic))
 		h.streamStranger(nc, rec)
@@ -293,7 +296,7 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 	}
 	// Защита от воспроизведения — та же и та же общая: пир приходит с разных портов, а метка
 	// времени одна на пира.
-	if !h.replayFresh(found, hs.Peer.Stamp) {
+	if found >= 0 && !h.replayFresh(found, hs.Peer.Stamp) {
 		h.logf("поток с %s: метка времени старее прошлой — похоже на повтор", peerAddr)
 		// Повтор записанного msg1 — тоже «не наш», и отвечать на него ИНАЧЕ, чем прочим
 		// неопознанным, значит рассказывать прибору, что этот Hello он подобрал правильно.
@@ -336,10 +339,26 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 		return
 	}
 	if hs.Provider {
-		ch := noise.Channel{Mask: 1}
+		ch := noise.Channel{}
+		if found >= 0 {
+			ch.Mask = provider.Tun
+		}
+		if services {
+			ch.Mask |= provider.Link | provider.Down
+		}
 		tx, rx, err = hs.Upgrade(st, tx, rx, h.opt.Conf.Trust, true, &ch)
 		if err != nil {
 			h.logf("проверка провайдера с %s — %v", peerAddr, err)
+			return
+		}
+		if ch.Mask != provider.Tun {
+			key := hs.PeerStatic
+			hs.Wipe()
+			_ = nc.SetDeadline(time.Now().Add(2 * time.Minute))
+			sess := noise.NewSession(st, tx, rx, ch)
+			if err = service.Serve(sess, h.opt.Conf.ServiceDir, key); err != nil {
+				h.logf("отказ службы %d — %v", sess.Service, err)
+			}
 			return
 		}
 		st.Until = ch.Until

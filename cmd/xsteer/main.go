@@ -45,6 +45,11 @@ func usage() {
 
     xsteer up <файл.conf|xs://…|-> [ключи]   поднять туннель (сторона, которая соединяется)
     xsteer hub <файл.conf> [ключи]   поднять хаб (сторона, которая слушает)
+    xsteer ca                        ключи центра, выпуск, ротация и отзыв
+    xsteer enroll ПРОФИЛЬ НОВЫЙ      зарегистрировать устройство через xlink
+    xsteer approve КАТАЛОГ КЛЮЧ ЦЕПОЧКА АДРЕС/ПРЕФИКС
+    xsteer publish КАТАЛОГ ФАЙЛ      опубликовать для xdown
+    xsteer fetch ПРОФИЛЬ SHA256 НОВЫЙ  скачать опубликованный файл
     xsteer genkey                    приватный ключ в base64 (на диск не пишет)
     xsteer pubkey                    публичный ключ из приватного на входе
     xsteer check <файл.conf|xs://…|->  проверить конфигурацию, ничего не поднимая
@@ -109,6 +114,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "approve", "publish", "fetch", "enroll":
+		err = cmdService(os.Args[1:])
 	case "ca":
 		err = cmdCA(os.Args[2:])
 	case "up":
