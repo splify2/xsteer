@@ -11,7 +11,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"github.com/splify2/xsteer/service"
 	"net"
 	"os"
 	"os/exec"
@@ -21,9 +20,28 @@ import (
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/route"
+	"github.com/splify2/xsteer/service"
 	"github.com/splify2/xsteer/transport"
+	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
 )
+
+// Второй адрес в пачке не принадлежит пиру. Только первый пакет
+// должен дойти до интерфейса после проверки в worker.route.
+type captureIP struct {
+	tun.Device
+	packets [][]byte
+}
+
+func (d *captureIP) Write(b []byte) (int, error) {
+	d.packets = append(d.packets, bytes.Clone(b))
+	return len(b), nil
+}
+func (d *captureIP) Flush() error { return nil }
+func interopPacket() []byte {
+	return []byte{0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0x66, 0x35, 10, 77, 0, 1, 10, 77, 0, 2, 4, 0, 4, 1, 0, 8, 0, 0}
+}
 
 type identity struct {
 	priv, pub [32]byte
@@ -290,6 +308,15 @@ func TestInterop(t *testing.T) {
 								}
 							} else {
 								b := make([]byte, 128)
+								other := interopPacket()
+								other[11], other[15] = 0x33, 3
+								n := wire.BatchBuild(b, [][]byte{interopPacket(), other})
+								if n == 0 {
+									t.Fatal("не собралась пачка")
+								}
+								if err := s.Write(1, 0, b[:n]); err != nil {
+									t.Fatal(err)
+								}
 								wire.ProbeBuild(b, len(b))
 								if e = s.Write(1, 0, b); e == nil {
 									f, p, er := s.Read()
@@ -312,8 +339,18 @@ func TestInterop(t *testing.T) {
 							hub.opt.Conf.ServiceDir = dir
 							hub.opt.Conf.Peers = nil
 						}
+						dev := &captureIP{}
+						if fault == "ok" {
+							peers := hub.opt.Conf.Peers
+							peers[0].Allowed = []conf.Allowed{{Net: 0x0a4d0001, Mask: 0xffffffff, Plen: 32}}
+							hub.router = route.NewRouter(peers)
+							hub.dev = []tun.Device{dev}
+						}
 						go func() { <-ctx.Done(); nc.Close() }()
 						hub.streamConn(ctx, nc)
+						if fault == "ok" && (len(dev.packets) != 1 || !bytes.Equal(dev.packets[0], interopPacket()) || hub.stats.dropped.Load() != 1) {
+							t.Fatalf("xtun, получено %x, отброшено %d", dev.packets, hub.stats.dropped.Load())
+						}
 					}
 					e := cmd.Wait()
 					if fault == "down" {
