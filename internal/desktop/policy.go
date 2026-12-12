@@ -35,7 +35,7 @@ func (p Policy) Prefixes() ([]string, error) {
 		return nil, errors.New("выберите полный туннель или приложения")
 	}
 	for _, path := range p.Apps {
-		if len(path) < 7 || len(path) > 512 || path[1:3] != ":\\" || !strings.HasSuffix(strings.ToLower(path), ".exe") || strings.ContainsAny(path[2:], ":\x00\n\r/") || strings.Contains(path, "..") {
+		if len(path) < 8 || len(path) > 512 || !(path[0] >= 'A' && path[0] <= 'Z' || path[0] >= 'a' && path[0] <= 'z') || path[1:3] != ":\\" || !strings.HasSuffix(strings.ToLower(path), ".exe") || strings.ContainsAny(path[2:], ":\x00\n\r/") || strings.Contains(path, "..") {
 			return nil, errors.New("нужен локальный путь к EXE")
 		}
 	}

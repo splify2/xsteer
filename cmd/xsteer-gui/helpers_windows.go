@@ -77,6 +77,11 @@ func (a *app) toggle() {
 			a.tabs.SetCurrentIndex(1)
 			return
 		}
+		if p.AwaitingAddress {
+			a.tabs.SetCurrentIndex(1)
+			a.warn(errors.New("сначала завершите регистрацию устройства"))
+			return
+		}
 		if !a.saveSettings() {
 			return
 		}
@@ -354,6 +359,16 @@ func (a *app) add(raw, path string) {
 		}
 		return func() {
 			v := a.vault
+			if current, ok := a.selected(); ok && p.AwaitingAddress {
+				merged, err := current.AddNodes(p)
+				if err == nil && len(merged.Nodes) > len(current.Nodes) && a.confirm("Добавить ноды провайдера в профиль «"+current.Name+"» и сохранить ключ устройства? Если выбрать «Нет», будет создан отдельный профиль.") {
+					if a.replace(merged) {
+						a.afterImport()
+						a.tabs.SetCurrentIndex(0)
+					}
+					return
+				}
+			}
 			for _, prev := range v.Profiles {
 				if strings.EqualFold(prev.Name, p.Name) {
 					a.warn(errors.New("такое имя уже занято, укажите другое"))
@@ -365,11 +380,7 @@ func (a *app) add(raw, path string) {
 			v.AutoConnect = false
 			if a.save(v) {
 				a.auto.SetChecked(false)
-				a.report = desktop.Report{}
-				a.link.SetText("")
-				a.root.SetText("")
-				a.label.SetText("")
-				a.refresh()
+				a.afterImport()
 				if a.modern {
 					a.tabs.SetCurrentIndex(1)
 				} else {
@@ -378,6 +389,14 @@ func (a *app) add(raw, path string) {
 			}
 		}, nil
 	})
+}
+
+func (a *app) afterImport() {
+	a.report = desktop.Report{}
+	a.link.SetText("")
+	a.root.SetText("")
+	a.label.SetText("")
+	a.refresh()
 }
 
 func (a *app) enroll() {

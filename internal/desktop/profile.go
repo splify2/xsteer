@@ -37,17 +37,22 @@ type Network struct {
 }
 
 type Profile struct {
-	Name     string
-	Config   string // Содержит секрет. Только для DPAPI и канала к службе.
-	Nodes    []Node
-	Selected int
-	Policy   Policy
+	Name            string
+	Config          string // Содержит секрет. Только для DPAPI и канала к службе.
+	Nodes           []Node
+	Selected        int
+	Policy          Policy
+	AwaitingAddress bool
 }
 
 var errProfile = errors.New("проверьте ссылку, ключи и адрес ноды")
 var errBootstrap = errors.New("не удалось получить профиль по HTTPS, проверьте адрес и токен")
 
-func ip(n uint32) netip.Addr { return netip.AddrFrom4([4]byte(binary.BigEndian.AppendUint32(nil, n))) }
+func ip(n uint32) netip.Addr {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], n)
+	return netip.AddrFrom4(b)
+}
 func Public(s *conf.Secrets) [32]byte {
 	priv, _ := ecdh.X25519().NewPrivateKey(s.Priv[:])
 	return [32]byte(priv.PublicKey().Bytes())
@@ -68,7 +73,7 @@ func (n Node) apply(c *conf.Conf) error {
 
 // Open повторяет строгий разбор и на границе привилегированной службы.
 func (p Profile) Open() (*conf.Conf, *conf.Secrets, error) {
-	if p.Selected < 0 || p.Selected >= len(p.Nodes) || len(p.Nodes) > 32 || len(p.Config) > conf.ConfMax || len(p.Name) > 120 || strings.ContainsAny(p.Name, "\r\n\x00") {
+	if p.Selected < 0 || p.Selected >= len(p.Nodes) || len(p.Nodes) > 32 || len(p.Config) > conf.ConfMax || len(p.Name) > 192 || strings.ContainsAny(p.Name, "\r\n\x00") {
 		return nil, nil, errProfile
 	}
 	c, s, e := conf.Parse([]byte(p.Config), conf.RoleSpoke)
@@ -106,6 +111,47 @@ func (p Profile) SetTransport(mode string) (Profile, error) {
 	return p.save(c, s)
 }
 
+// AddNodes переносит только публичные адреса и ключи из нового приглашения.
+// Устройство сохраняет свой ключ, цепочку и локальные запреты.
+func (p Profile) AddNodes(invite Profile) (Profile, error) {
+	c, s, e := p.Open()
+	if e != nil {
+		return p, e
+	}
+	defer s.Wipe()
+	other, sec, e := invite.Open()
+	if e != nil {
+		return p, e
+	}
+	defer sec.Wipe()
+	if !c.Provider || !other.Provider || other.Trust.Root != c.Trust.Root {
+		return p, errors.New("у профилей разные провайдеры")
+	}
+	var nodes []Node
+	known := make(map[string][32]byte)
+	for _, list := range [][]Node{p.Nodes, invite.Nodes} {
+		for _, node := range list {
+			if e := node.apply(other); e != nil {
+				return p, e
+			}
+			k := other.Peers[0].Pub
+			if prev, ok := known[node.Endpoint]; ok {
+				if prev != k {
+					return p, errors.New("у знакомой ноды изменился ключ, сверьте его у провайдера")
+				}
+				continue
+			}
+			known[node.Endpoint] = k
+			nodes = append(nodes, node)
+		}
+	}
+	if len(nodes) > 32 {
+		return p, errors.New("в профиле может быть до 32 нод")
+	}
+	p.Nodes = nodes
+	return p, nil
+}
+
 // Import не передаёт исходный текст разборщика в ошибки и журнал.
 // Для токена предусмотрен отдельный заменяемый обмен вне xlink.
 func Import(ctx context.Context, raw, root string, httpClient *http.Client) (Profile, error) {
@@ -133,11 +179,16 @@ func Import(ctx context.Context, raw, root string, httpClient *http.Client) (Pro
 			return p, errProfile
 		}
 		p.Nodes = network.Nodes
+		// Парсер профилей требует IPv4 и AllowedIPs. До ответа xlink
+		// технический адрес запрещено применять к интерфейсу.
+		p.AwaitingAddress = true
 		c = &conf.Conf{Provider: true, Trust: provider.Trust{Root: pin}, Transport: "auto", Addr: 0x0a000002, AddrPlen: 32, Peers: []conf.Peer{{Allowed: []conf.Allowed{{Net: 0x0a000002, Plen: 32}}, Keepalive: 25}}}
+		seen := map[string]bool{}
 		for _, node := range p.Nodes {
-			if node.apply(c) != nil {
+			if node.apply(c) != nil || seen[node.Endpoint] {
 				return p, errProfile
 			}
+			seen[node.Endpoint] = true
 		}
 		_ = p.Nodes[0].apply(c)
 		s = &conf.Secrets{HasPriv: true}
@@ -174,10 +225,12 @@ func Import(ctx context.Context, raw, root string, httpClient *http.Client) (Pro
 	if p.Name == "" {
 		p.Name = p.Nodes[0].Endpoint
 	}
-	if len(p.Name) > 120 || strings.ContainsAny(p.Name, "\r\n\x00") {
+	if len(p.Name) > 192 || strings.ContainsAny(p.Name, "\r\n\x00") {
 		return Profile{}, errProfile
 	}
-	p.Policy = DefaultPolicy(c)
+	if !p.AwaitingAddress {
+		p.Policy = DefaultPolicy(c)
+	}
 	return p.save(c, s)
 }
 

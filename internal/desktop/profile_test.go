@@ -96,3 +96,40 @@ func TestМаршруты(t *testing.T) {
 		t.Fatal(e, routes)
 	}
 }
+
+func TestНесколькоНод(t *testing.T) {
+	root := conf.KeyEncodeURL([32]byte{4})
+	invite := func(port, ca string, n byte) Profile {
+		p, e := Import(t.Context(), "xsboot://127.0.0.1:"+port+"?pk="+conf.KeyEncodeURL([32]byte{n}), ca, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return p
+	}
+	p := invite("80", root, 6)
+	if _, _, e := p.TunnelConfig(); e == nil {
+		t.Fatal("адрес до регистрации")
+	}
+	next := invite("81", root, 7)
+	m, e := p.AddNodes(next)
+	if e != nil || len(m.Nodes) != 2 || m.Config != p.Config {
+		t.Fatal(e)
+	}
+	m.Selected = 1
+	cfg, sec, e := m.Open()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer sec.Wipe()
+	if cfg.Peers[0].EndpointPort != 81 || cfg.Peers[0].Pub[0] != 7 {
+		t.Fatal("выбор ноды")
+	}
+	if dup, e := m.AddNodes(next); e != nil || len(dup.Nodes) != 2 {
+		t.Fatal(e)
+	}
+	for _, other := range []Profile{invite("81", root, 8), invite("82", conf.KeyEncodeURL([32]byte{10}), 7)} {
+		if _, e := m.AddNodes(other); e == nil {
+			t.Fatal("подмена ключа")
+		}
+	}
+}

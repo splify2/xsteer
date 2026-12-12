@@ -109,8 +109,14 @@ func (p Profile) Enroll(ctx context.Context) (Profile, error) {
 		return p, e
 	}
 	addr := a.Addr().As4()
-	if len(c.Trust.Chain) == 0 && c.Addr == 0x0a000002 && c.AddrPlen == 32 && p.Policy.Routes == "10.0.0.2/32" {
-		p.Policy.Routes = a.Masked().String()
+	if p.AwaitingAddress {
+		if !a.Addr().IsGlobalUnicast() || a.Bits() == 0 {
+			return p, errors.New("недопустимый адрес или префикс устройства")
+		}
+		if p.Policy.Routes == "" && len(p.Policy.Apps) == 0 {
+			p.Policy.Routes = a.Masked().String()
+		}
+		p.AwaitingAddress = false
 		net := a.Masked().Addr().As4()
 		c.Peers[0].Allowed = []conf.Allowed{{Net: binary.BigEndian.Uint32(net[:]), Plen: a.Bits()}}
 	}
@@ -168,6 +174,9 @@ func (p Profile) Download(ctx context.Context, id [32]byte, path string) error {
 }
 
 func (p Profile) TunnelConfig() (*conf.Conf, *conf.Secrets, error) {
+	if p.AwaitingAddress {
+		return nil, nil, errors.New("сначала завершите регистрацию в разделе «Доступ»")
+	}
 	if _, e := p.Policy.Prefixes(); e != nil {
 		return nil, nil, e
 	}

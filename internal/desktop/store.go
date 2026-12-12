@@ -38,20 +38,33 @@ func (s Store) Load() (Vault, error) {
 	}
 	defer clear(b)
 	var v Vault
-	if json.Unmarshal(b, &v) != nil || v.Current < 0 || v.Current >= max(1, len(v.Profiles)) {
+	if json.Unmarshal(b, &v) != nil {
 		return Vault{}, errProfile
 	}
-	for _, p := range v.Profiles {
-		_, sec, err := p.Open()
-		if err != nil {
-			return Vault{}, err
-		}
-		sec.Wipe()
+	if e := v.validate(); e != nil {
+		return Vault{}, e
 	}
 	return v, nil
 }
 
+func (v Vault) validate() error {
+	if v.Current < 0 || v.Current >= max(1, len(v.Profiles)) {
+		return errProfile
+	}
+	for _, p := range v.Profiles {
+		_, sec, err := p.Open()
+		if err != nil {
+			return err
+		}
+		sec.Wipe()
+	}
+	return nil
+}
+
 func (s Store) Save(v Vault) error {
+	if e := v.validate(); e != nil {
+		return e
+	}
 	b, e := json.Marshal(v)
 	if e != nil {
 		return e
