@@ -264,6 +264,18 @@ XNODE_SCALE=1 go test -count=1 -run '^TestScale$' -v ./node
 (cd mobile && go test -race ./...)
 ```
 
+Для замера отрисовки в Chromium установите Python Playwright с локальным
+браузером. Путь XNODE_SCALE_HTML должен указывать на новый файл.
+Тест выводит только синтетическую страницу, браузер работает без сети.
+Время формирования HTML на сервере и время до первой отрисовки содержимого
+(FCP) измеряются раздельно.
+
+```sh
+dir=$(mktemp -d)
+XNODE_SCALE=1 XNODE_SCALE_HTML="$dir/panel.html" go test -count=1 -run '^TestScale$' -v ./node
+python3 contrib/panel-render.py "$dir/panel.html"
+```
+
 В репозитории steer после `make` и `make libs-test` запустите
 `XSTEER_GO=../xsteer-go-node sh tests/xsnode.sh`. В тестах ACME
 используется локальный Pebble и проверка HTTP-01 на петле. Публичные

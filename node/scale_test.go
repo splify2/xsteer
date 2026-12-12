@@ -170,18 +170,31 @@ func TestScale(t *testing.T) {
 	}
 	session.Close()
 	conn.Close()
-	var size int
-	before := time.Now()
+	var rendered time.Duration
+	var page string
 	for range 10 {
 		w := httptest.NewRecorder()
+		before := time.Now()
 		n.web.render(w, true, "csrf", "", "", nil)
-		size = w.Body.Len()
-		if !strings.Contains(w.Body.String(), "Всего 65536") || !strings.Contains(w.Body.String(), "Журнал аудита") || !strings.Contains(w.Body.String(), "</html>") {
-			t.Fatal("неполная страница", size)
+		rendered += time.Since(before)
+		page = w.Body.String()
+		if !strings.Contains(page, "Всего 65536") || !strings.Contains(page, "Журнал аудита") || !strings.Contains(page, "</html>") {
+			t.Fatal("неполная страница", len(page))
 		}
 	}
-	t.Logf("HTML 10x, среднее %v, %d байт", time.Since(before)/10, size)
-	before = time.Now()
+	t.Logf("HTML 10x, среднее %v, %d байт", rendered/10, len(page))
+	// Только синтетическая страница для автономного теста в Chromium.
+	if path := os.Getenv("XNODE_SCALE_HTML"); path != "" {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.WriteString(page)
+		if closeErr := f.Close(); err != nil || closeErr != nil {
+			t.Fatal(err, closeErr)
+		}
+	}
+	before := time.Now()
 	if e = replica.syncOnce(t.Context()); e != nil {
 		t.Fatal(e)
 	}
