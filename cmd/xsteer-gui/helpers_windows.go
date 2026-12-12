@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -330,9 +331,10 @@ func (a *app) add(raw, path string) {
 		}
 		return func() {
 			v := a.vault
-			if current, ok := a.selected(); ok && p.AwaitingAddress && strings.HasPrefix(strings.TrimSpace(raw), "xsboot://") {
+			named := len(p.Nodes) > 0 && strings.Contains(p.Nodes[0].Endpoint, ".xst:")
+			if current, ok := a.selected(); ok && (named || p.AwaitingAddress && strings.HasPrefix(strings.TrimSpace(raw), "xsboot://")) {
 				merged, err := current.AddNodes(p)
-				if err == nil && len(merged.Nodes) > len(current.Nodes) && a.confirm("Добавить ноды провайдера в профиль «"+current.Name+"» и сохранить ключ устройства? Если выбрать «Нет», будет создан отдельный профиль.") {
+				if err == nil && (!slices.Equal(merged.Nodes, current.Nodes) || named && merged.Config != current.Config) && a.confirm("Обновить список нод в профиле «"+current.Name+"» и сохранить ключ устройства? Если выбрать «Нет», будет создан отдельный профиль.") {
 					if a.replace(merged) {
 						a.afterImport()
 						a.tabs.SetCurrentIndex(0)

@@ -154,7 +154,7 @@ func (p Profile) AddNodes(invite Profile) (Profile, error) {
 		return p, errors.New("у профилей разные провайдеры")
 	}
 	if c.Trust.Names != nil || other.Trust.Names != nil {
-		if other.Trust.Names == nil || c.Trust.Names == nil {
+		if other.Trust.Names == nil || c.Trust.Names == nil || binary.BigEndian.Uint64(other.SignedNodes[4:]) < binary.BigEndian.Uint64(c.SignedNodes[4:]) {
 			return p, errProfile
 		}
 		known := make(map[string][32]byte, len(c.Trust.Names))

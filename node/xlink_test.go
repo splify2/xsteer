@@ -162,8 +162,11 @@ func TestFullDirectoryTransfer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	start(t, n)
 	g := grant()
+	for _, m := range n.data.Network.Members {
+		g.Nodes = append(g.Nodes, m.ID)
+	}
+	start(t, n)
 	g.Label = strings.Repeat("X", 64)
 	link, err := n.issue(g, "", "")
 	if err != nil {

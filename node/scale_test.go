@@ -249,6 +249,48 @@ func TestNamedProfile(t *testing.T) {
 	if e != nil || !strings.HasPrefix(p.Nodes[0].Endpoint, "aa.example.xst:") {
 		t.Fatal(e)
 	}
+	cfg, sec, e := p.Open()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer sec.Wipe()
+	directory, e := xlink.Verify(cfg.SignedNodes, cfg.Trust, uint64(now()))
+	if e != nil {
+		t.Fatal(e)
+	}
+	root, e := a.root()
+	if e != nil {
+		t.Fatal(e)
+	}
+	directory.Nodes[0].Addr = netip.AddrPortFrom(netip.MustParseAddr("192.0.2.3"), directory.Nodes[0].Addr.Port())
+	cfg.SignedNodes, e = directory.Sign(signing(root))
+	if e != nil {
+		t.Fatal(e)
+	}
+	next, e := conf.Render(cfg, sec)
+	if e != nil {
+		t.Fatal(e)
+	}
+	move, e = invite.Seal(invite.Device, []byte(next), "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	other, e := desktop.Import(t.Context(), move, "", nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	merged, e := p.AddNodes(other)
+	if e != nil {
+		t.Fatal(e)
+	}
+	updated, newSec, e := merged.Open()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer newSec.Wipe()
+	if updated.Peers[0].Endpoint != "192.0.2.3" || updated.TLSName != "192.0.2.3" || sec.Priv != newSec.Priv || updated.Peers[0].Pub != cfg.Peers[0].Pub {
+		t.Fatal("при смене адреса должны сохраниться ключи и проверка TLS")
+	}
 	p.Nodes[0].Endpoint = "127.0.0.1:8443"
 	if _, _, e = p.Open(); e == nil {
 		t.Fatal("подмена Windows")

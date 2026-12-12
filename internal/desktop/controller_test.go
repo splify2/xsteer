@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -47,5 +48,21 @@ func TestУправление(t *testing.T) {
 	}
 	if c.Handle(t.Context(), Command{Action: "other"}).Error == "" {
 		t.Fatal("лишняя команда")
+	}
+}
+
+func TestFullProfileMessage(t *testing.T) {
+	p := Profile{Config: strings.Repeat("x", 65533), Selected: 255}
+	domain := strings.Repeat(strings.Repeat("d", 63)+".", 3) + strings.Repeat("d", 53)
+	for i := range 256 {
+		p.Nodes = append(p.Nodes, Node{Endpoint: fmt.Sprintf("%03d.%s.xst:65535", i, domain), Key: strings.Repeat("k", 43)})
+	}
+	var buf bytes.Buffer
+	if err := writeMessage(&buf, Command{"start", &p}); err != nil {
+		t.Fatal(err)
+	}
+	var cmd Command
+	if err := readMessage(&buf, &cmd); err != nil || cmd.Profile == nil || len(cmd.Profile.Nodes) != 256 || cmd.Profile.Nodes[255] != p.Nodes[255] {
+		t.Fatal("неполный профиль", err)
 	}
 }
