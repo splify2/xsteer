@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -208,5 +211,80 @@ func TestСтараяСсылка(t *testing.T) {
 	m, e := client.MeasureStream(t.Context(), client.Options{Conf: c, Sec: s})
 	if e != nil || m.Sent != m.Received || m.UploadMbps <= 0 {
 		t.Fatal(m, e)
+	}
+}
+
+func TestВсеСлужбы(t *testing.T) {
+	st := local(t, true)
+	p := st.register(t)
+	object := filepath.Join(t.TempDir(), "object")
+	if e := os.WriteFile(object, make([]byte, 128<<10), 0600); e != nil {
+		t.Fatal(e)
+	}
+	id, e := service.Publish(st.dir, object)
+	if e != nil {
+		t.Fatal(e)
+	}
+	r, e := p.Check(t.Context(), "hub.test", fmt.Sprintf("%x", id), nil)
+	if e != nil || len(r.Results) != 6 {
+		t.Fatal(e)
+	}
+	t.Log(r.Text())
+	for _, v := range r.Results {
+		if v.Status != "Готово" || v.Cipher == "" || v.Mask == 0 {
+			t.Error(v)
+		}
+		if v.Service == "xlossless" && (v.Sent != 12 || v.Received != 12 || v.LossPercent != 0) {
+			t.Error(v)
+		}
+		if (v.Service == "xtun" || v.Service == "xdown") && v.Mbps <= 0 {
+			t.Error(v)
+		}
+	}
+	b, e := r.JSON()
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, sec, _ := p.Open()
+	defer sec.Wipe()
+	for _, secret := range []string{"test-token", "PrivateKey", conf.KeyEncode(sec.Priv), "hub.test"} {
+		if strings.Contains(string(b)+r.Text(), secret) {
+			t.Fatal("утечка в отчёте")
+		}
+	}
+}
+
+func TestПроксиDNS(t *testing.T) {
+	p := local(t, true).register(t)
+	l, e := net.ListenPacket("udp4", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	addr := l.LocalAddr().String()
+	l.Close()
+	closeDNS, e := StartDNS(t.Context(), p, nil, addr)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer closeDNS()
+	for _, proto := range []string{"udp4", "tcp4"} {
+		c, e := net.Dial(proto, addr)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(4 * time.Second))
+		q, _ := question("example.test")
+		request := q
+		if proto == "tcp4" {
+			request = append([]byte{0, byte(len(q))}, q...)
+		}
+		if _, e = c.Write(request); e != nil {
+			t.Fatal(e)
+		}
+		reply := make([]byte, len(request))
+		if _, e = io.ReadFull(c, reply); e != nil || !service.Answer(q, reply[len(request)-len(q):]) {
+			t.Fatal(e)
+		}
 	}
 }
