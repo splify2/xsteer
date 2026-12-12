@@ -251,7 +251,9 @@ func (a *app) setupTray(icon *walk.Icon) {
 func (a *app) display(st desktop.Status, err error) {
 	old := a.state
 	a.online = err == nil
-	a.state = st
+	if err == nil {
+		a.state = st
+	}
 	word := "Отключено"
 	color := walk.RGB(70, 80, 98)
 	line := "Добавьте профиль или выберите существующий"
@@ -259,6 +261,7 @@ func (a *app) display(st desktop.Status, err error) {
 		line = p.Name + "   ·   " + p.Nodes[p.Selected].Endpoint
 	}
 	if err != nil {
+		word = "Служба недоступна"
 		line = err.Error()
 	} else if st.Active {
 		line = st.Endpoint
@@ -283,7 +286,7 @@ func (a *app) display(st desktop.Status, err error) {
 	}
 	if a.tray != nil {
 		a.tray.SetToolTip("xsteer — " + word)
-		if !a.first && (old.Connected != st.Connected || old.Active && !st.Active) {
+		if !a.first && err == nil && (old.Connected != st.Connected || old.Active && !st.Active) {
 			a.tray.ShowInfo("xsteer", word+"\n"+line)
 		}
 	}
