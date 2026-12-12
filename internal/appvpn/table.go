@@ -122,7 +122,7 @@ func (t *Table) Outbound(b []byte, k Key, iface Interface, stamp int64, mtu int,
 	if f.action != Tunnel {
 		return f.action
 	}
-	if !k.Local.Addr().Is4() || mtu == 0 {
+	if !k.Local.Addr().Is4() || mtu < 576 {
 		return Drop
 	}
 	switch k.Remote.Port() {
@@ -134,8 +134,8 @@ func (t *Table) Outbound(b []byte, k Key, iface Interface, stamp int64, mtu int,
 	case 853, 5353, 5355, 137:
 		return Drop
 	}
-	if len(b) > mtu {
-		return Drop
+	if len(b) > mtu && (be.Uint16(b[6:])&0x4000 != 0 || b[0] != 0x45) {
+		return TooBig
 	}
 	if f.port == 0 {
 		// У двух карт могут совпадать исходный порт и удалённая пара.

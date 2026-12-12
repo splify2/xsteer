@@ -167,3 +167,20 @@ func BenchmarkNAT(b *testing.B) {
 		}
 	}
 }
+
+func sum(b []byte, n uint32) uint32 {
+	for len(b) >= 2 {
+		n += uint32(be.Uint16(b))
+		b = b[2:]
+	}
+	if len(b) != 0 {
+		n += uint32(b[0]) << 8
+	}
+	return n
+}
+func finish(n uint32) uint16 {
+	for n > 65535 {
+		n = n>>16 + n&65535
+	}
+	return ^uint16(n)
+}

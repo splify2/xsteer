@@ -83,3 +83,68 @@ func TestОтветDNS(t *testing.T) {
 		t.Fatal(k)
 	}
 }
+
+func TestMTU(t *testing.T) {
+	d := newDevice(nil, vpn)
+	d.state.Store(1280)
+	k := Key{local, remote, UDP}
+	d.table.Observe(Event{Key: k}, Tunnel, time.Now())
+	b := batch{data: packet(k, 1500), length: 1500}
+	b.data[6] = 0x40
+	b.addrs[0] = incoming(nic, UDP)
+	d.send = func(b *batch, n, count int) error {
+		if count == 0 {
+			return nil
+		}
+		r := b.data[:n]
+		if n != 56 || r[20] != 3 || r[21] != 4 || be.Uint16(r[26:]) != 1280 || finish(sum(r[:20], 0)) != 0 || finish(sum(r[20:], 0)) != 0 || !bytes.Equal(r[16:20], r[40:44]) {
+			t.Fatal("ICMP", r)
+		}
+		return nil
+	}
+	if e := d.dispatch(&b, 1, nil, nil); e != nil || len(d.queue) != 0 {
+		t.Fatal(e)
+	}
+	b.data = packet(k, 1500)
+	if e := d.dispatch(&b, 1, nil, nil); e != nil || len(d.queue) != 2 {
+		t.Fatal(e)
+	}
+	var payload []byte
+	for i := range 2 {
+		f := <-d.queue
+		flags := be.Uint16(f.data[6:])
+		if finish(sum(f.data[:20], 0)) != 0 || int(flags&0x1fff)*8 != len(payload) || (flags&0x2000 != 0) != (i == 0) || f.n > 1280 {
+			t.Fatal(flags, f.n)
+		}
+		payload = append(payload, f.data[20:f.n]...)
+	}
+	if !bytes.Equal(b.data[20:], payload) {
+		t.Fatal("фрагменты")
+	}
+	valid(t, b.data)
+}
+
+func BenchmarkПачка(b *testing.B) {
+	d := newDevice(nil, vpn)
+	d.state.Store(1400)
+	d.send = func(*batch, int, int) error { return nil }
+	k := Key{local, remote, UDP}
+	d.table.Observe(Event{Key: k}, Tunnel, time.Now())
+	const size = 1200
+	data := bytes.Repeat(packet(k, size), batchSize)
+	packets := batch{data: bytes.Clone(data), length: uint32(len(data))}
+	var buf [size]byte
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	for b.Loop() {
+		copy(packets.data, data)
+		if err := d.dispatch(&packets, batchSize, nil, nil); err != nil {
+			b.Fatal(err)
+		}
+		for range batchSize {
+			if _, err := d.Read(buf[:]); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}

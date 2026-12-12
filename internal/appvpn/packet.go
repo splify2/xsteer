@@ -3,6 +3,8 @@ package appvpn
 import (
 	"encoding/binary"
 	"net/netip"
+
+	"github.com/splify2/xsteer/csum"
 )
 
 const (
@@ -80,37 +82,20 @@ func Parse(b []byte) (Key, bool) {
 	return Key{netip.AddrPortFrom(src, be.Uint16(data)), netip.AddrPortFrom(dst, be.Uint16(data[2:])), proto}, true
 }
 
-func sum(b []byte, n uint32) uint32 {
-	for len(b) >= 2 {
-		n += uint32(be.Uint16(b))
-		b = b[2:]
-	}
-	if len(b) != 0 {
-		n += uint32(b[0]) << 8
-	}
-	return n
-}
-func finish(n uint32) uint16 {
-	for n > 65535 {
-		n = n>>16 + n&65535
-	}
-	return ^uint16(n)
-}
-
 // Полный пересчёт нужен даже при замене одного адреса. На выходе
 // Windows могла оставить вычисление исходной суммы сетевой карте.
 func checksums(b []byte) {
 	h := int(b[0]&15) * 4
 	be.PutUint16(b[10:], 0)
-	be.PutUint16(b[10:], finish(sum(b[:h], 0)))
+	be.PutUint16(b[10:], csum.Of(b[:h]))
 	segment := b[h:]
 	at := 16
 	if b[9] == UDP {
 		at = 6
 	}
 	be.PutUint16(segment[at:], 0)
-	pseudo := sum(b[12:20], uint32(len(segment))+uint32(b[9]))
-	c := finish(sum(segment, pseudo))
+	pseudo := csum.PseudoV4(b[12:], b[16:], b[9], len(segment))
+	c := csum.Fold(csum.Sum(segment) + pseudo)
 	if c == 0 && b[9] == UDP {
 		c = 65535
 	}
@@ -127,4 +112,48 @@ func rewrite(b []byte, ap netip.AddrPort, reply bool) {
 	copy(b[i:], addr[:])
 	be.PutUint16(b[j:], ap.Port())
 	checksums(b)
+}
+
+// Для DF сообщаем стеку MTU туннеля. Исходный заголовок и первые
+// восемь байт транспорта нужны системе для поиска сокета.
+func fragmentNeeded(p []byte, mtu uint16) []byte {
+	checksums(p)
+	n := int(p[0]&15)*4 + 8
+	copy(p[28:], p[:n])
+	p = p[:28+n]
+	clear(p[:28])
+	p[0], p[8], p[9] = 0x45, 64, 1
+	be.PutUint16(p[2:], uint16(len(p)))
+	copy(p[12:16], p[44:48])
+	copy(p[16:20], p[40:44])
+	be.PutUint16(p[10:], csum.Of(p[:20]))
+	p[20], p[21] = 3, 4
+	be.PutUint16(p[26:], mtu)
+	be.PutUint16(p[22:], csum.Of(p[20:]))
+	return p
+}
+
+// Без DF длинную датаграмму режем уже после NAT и пересчёта UDP.
+// Заголовки с опциями здесь исключены, их копирование зависит от типа.
+func (d *Device) fragments(b []byte, state uint64, mtu int) {
+	step := (mtu - 20) &^ 7
+	if (len(b)-20+step-1)/step > cap(d.queue)-len(d.queue) {
+		return
+	}
+	var f frame
+	f.epoch = state
+	copy(f.data[:20], b[:20])
+	for off := 0; off < len(b)-20; off += step {
+		n := min(step, len(b)-20-off)
+		field := uint16(off / 8)
+		if off+n < len(b)-20 {
+			field |= 0x2000
+		}
+		f.n = 20 + copy(f.data[20:], b[20+off:20+off+n])
+		be.PutUint16(f.data[2:], uint16(f.n))
+		be.PutUint16(f.data[6:], field)
+		be.PutUint16(f.data[10:], 0)
+		be.PutUint16(f.data[10:], csum.Of(f.data[:20]))
+		d.queue <- f // единственный отправитель заранее проверил место
+	}
 }

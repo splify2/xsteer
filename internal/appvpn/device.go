@@ -59,7 +59,12 @@ func (d *Device) StreamState(mtu int) {
 	}
 }
 func (d *Device) enqueue(b []byte, state uint64) {
-	if len(b) > int(uint16(state)) || len(b) > wire.MTUDefault {
+	mtu := int(uint16(state))
+	if mtu < 576 {
+		return
+	}
+	if len(b) > mtu {
+		d.fragments(b, state, mtu)
 		return
 	}
 	var f frame
@@ -169,6 +174,12 @@ func (d *Device) dispatch(b *batch, count int, resolve func(Key, int64), dns cha
 		case Direct:
 			b.addrs[direct] = addr
 			used += copy(b.data[used:], p)
+			direct++
+		case TooBig:
+			// Ответ короче исходного пакета. Его можно добавить в ту же пачку.
+			icmp := fragmentNeeded(p, uint16(state))
+			b.addrs[direct] = incoming(addr.iface(), 1)
+			used += copy(b.data[used:], icmp)
 			direct++
 		case Tunnel:
 			d.enqueue(p, state)

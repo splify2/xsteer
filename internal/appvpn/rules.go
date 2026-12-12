@@ -76,6 +76,7 @@ const (
 	Direct
 	Tunnel
 	DNS
+	TooBig
 )
 
 func (r Rules) Route(pid uint32, lookup Lookup) Action {
