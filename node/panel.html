@@ -2,59 +2,111 @@
 <html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>xsteer · Управление сетью</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#f3f6f7;color:#152633;font:15px/1.5 system-ui,sans-serif}
-header,nav,main{max-width:1120px;margin:auto;padding:16px 24px}header,nav,.row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
-header{justify-content:space-between}header b{font-size:23px;letter-spacing:-1px}nav{padding-top:0}a{color:#006452;text-underline-offset:4px}
-section{margin-bottom:20px;padding:22px;background:white;border:1px solid #d8e2e4;border-radius:12px;overflow:auto}h1,h2{margin:0 0 16px;font-size:21px}
-small,p{color:#476272}table{width:100%;text-align:left;border-collapse:collapse}th,td{font-weight:400;border-bottom:1px solid #e1eaec;padding:10px 8px}th{font-size:13px;color:#476272}
-label{display:inline-flex;align-items:center;gap:7px}button,input,select,textarea{font:inherit;padding:9px 12px;border:1px solid #b5c8ce;background:white;border-radius:7px;max-width:100%}button{background:#006452;color:white;border:0;cursor:pointer}button:hover{background:#143f43}form{margin:0}code,textarea{overflow-wrap:anywhere;font-family:monospace}textarea{width:100%;height:120px}.note{background:#fff3d4;padding:14px;border-radius:8px}.login{max-width:400px;margin:10vh auto}.login input{width:100%;margin:8px 0 18px}.login label{display:block}.warn{background:#94362d}img{max-width:100%}summary{cursor:pointer}details{margin-top:15px}
+:root{--bg:#f4f5f5;--surface:#fff;--sunk:#f7f8f8;--line:rgba(21,27,29,.09);--line2:rgba(21,27,29,.16);--text:#151b1d;--text2:#46545a;--muted:#5f6c71;--accent:#006452;--accent-h:#004d3f;--accent-bg:#e3efec;--danger:#a0342a;--danger-bg:#f8e9e6;--warn-bg:#fbf1d8;--mono:ui-monospace,"SF Mono","JetBrains Mono",Consolas,monospace;color-scheme:light}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums}
+.shell{display:grid;grid-template-columns:240px minmax(0,1fr);min-height:100vh;background:linear-gradient(90deg,var(--sunk) 239px,var(--line) 239px,var(--line) 240px,transparent 240px)}
+header{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:24px;padding:24px 16px;background:var(--sunk)}
+header b{display:block;padding:0 12px;font-size:16px;font-weight:600}header b small{display:block;margin-top:2px;font-size:12px;font-weight:400;color:var(--muted)}
+nav{display:flex;flex-direction:column;gap:2px}
+nav a{display:flex;align-items:center;height:32px;padding:0 12px;border-radius:8px;color:var(--text2);text-decoration:none;transition:background-color .15s,color .15s}
+nav a:hover{background:var(--line);color:var(--text)}
+header form{margin-top:auto}header .quiet{width:100%;justify-content:flex-start}
+main{width:100%;max-width:1200px;padding:32px 32px 48px}
+.login-page{display:block}.login-page header{display:none}.login-page main{max-width:none}
+section{margin:0 0 16px;padding:24px;background:var(--surface);border:1px solid var(--line);border-radius:14px;overflow-x:auto;scroll-margin-top:16px}
+h1,h2{margin:0 0 16px;font-size:18px;line-height:1.3;font-weight:600}
+p{margin:0 0 12px;color:var(--text2);overflow-wrap:anywhere}p:last-child{margin-bottom:0}small{color:var(--muted);font-size:12px}
+a{color:var(--accent);text-underline-offset:3px}
+code{font-family:var(--mono);font-size:12.5px;overflow-wrap:anywhere}
+.key{display:block;margin-top:4px;color:var(--muted);font-family:var(--mono);font-size:12px;word-break:break-all}
+table{width:100%;border-collapse:collapse;text-align:left}
+th,td{padding:12px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{padding-top:4px;font-size:12px;font-weight:500;color:var(--muted);white-space:nowrap}
+tr:last-child td{border-bottom:0}
+.num{text-align:right;white-space:nowrap}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.fields{display:grid;grid-template-columns:minmax(160px,1.4fr) minmax(180px,1.4fr) 96px 120px;gap:12px;margin-bottom:16px}
+.fields label,.stack label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
+.fields :is(input,select){font-size:14px}
+.group{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin:0 0 16px}
+.group>span{min-width:72px;font-size:12px;color:var(--muted)}
+.check{display:inline-flex;align-items:center;gap:8px;color:var(--text)}
+input,select,textarea,button{font:inherit;color:inherit}
+input:not([type=checkbox]):not([type=file]),select{height:36px;padding:0 12px;border:1px solid var(--line2);border-radius:8px;background:var(--surface);max-width:100%}
+input[type=checkbox]{width:16px;height:16px;margin:0;accent-color:var(--accent)}
+input[type=file]{max-width:100%;color:var(--text2)}
+textarea{display:block;width:100%;min-height:112px;padding:12px;border:1px solid var(--line2);border-radius:8px;background:var(--sunk);font-family:var(--mono);font-size:12.5px;resize:vertical;overflow-wrap:anywhere}
+button{display:inline-flex;align-items:center;height:36px;padding:0 16px;border:1px solid transparent;border-radius:8px;background:var(--accent);color:#fff;cursor:pointer;white-space:nowrap;transition:background-color .15s,border-color .15s,color .15s}
+button:hover{background:var(--accent-h)}button:active{transform:scale(.98)}
+button.quiet{background:transparent;color:var(--text2);border-color:var(--line2)}button.quiet:hover{background:var(--line);color:var(--text)}
+header button.quiet{border-color:transparent;padding:0 12px}
+button.warn{background:transparent;color:var(--danger);border-color:rgba(160,52,42,.32)}button.warn:hover{background:var(--danger-bg)}
+:is(a,button,input,select,textarea,summary):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.note{padding:12px 16px;border-radius:10px;background:var(--warn-bg);color:#5a4410}
+.status{display:inline-flex;align-items:center;gap:8px;white-space:nowrap}
+.status:before{content:"";width:8px;height:8px;border-radius:50%;background:#a4adb0}
+.status.on:before{background:#1f8a5b;box-shadow:0 0 0 3px rgba(31,138,91,.16)}
+.tag{display:inline-block;margin-left:6px;font-size:12px;color:var(--muted)}
+.invite{display:grid;grid-template-columns:216px minmax(0,1fr);gap:24px;align-items:start}
+.invite img{display:block;width:216px;height:216px;padding:8px;border:1px solid var(--line);border-radius:10px;background:#fff;image-rendering:pixelated}
+.invite .stack{display:flex;flex-direction:column;gap:12px}
+.device{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}.device:last-child{border-bottom:0}
+.empty{color:var(--muted)}
+details summary{cursor:pointer;color:var(--text2)}details[open] summary{margin-bottom:16px}
+.login{max-width:384px;margin:12vh auto 0}.login .brand{margin:0 0 24px;font-size:16px;font-weight:600}.login .brand small{display:block;font-weight:400}
+.login form{display:flex;flex-direction:column;gap:16px}.login label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}.login input{width:100%}.login button{justify-content:center}
+@media (max-width:860px){.shell{display:block;background:none}header{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:12px 16px;border-right:0;border-bottom:1px solid var(--line)}header b{padding:0}nav{flex-direction:row;flex-wrap:wrap;order:3;width:100%}header form{margin:0 0 0 auto}main{padding:16px}.fields{grid-template-columns:repeat(2,minmax(0,1fr))}.fields :is(input,select){width:100%}.invite{grid-template-columns:1fr}section{padding:16px}}
 </style>
 {{define "csrf"}}<input type="hidden" name="csrf" value="{{.CSRF}}">{{end}}
-<header><b>xsteer <small> / сеть</small></b>{{if .Logged}}<form method="post">{{template "csrf" .}}<button name="op" value="logout">Выйти</button></form>{{end}}</header>
-{{if .Logged}}<nav><a href="#nodes">Ноды</a><a href="#tokens">Токены</a><a href="#devices">Устройства</a><a href="#ca">Центр сертификации</a><a href="#down">Публикации</a><a href="#audit">Журнал</a></nav>{{end}}
-<main>
+<body>
+{{if not .Logged}}<main><section class="login"><p class="brand">xsteer<small>Управление сетью провайдера</small></p><h1>Вход администратора</h1>
 {{if .Message}}<p class="note">{{.Message}}</p>{{end}}
-{{if not .Logged}}<section class="login"><h1>Вход администратора</h1>
 <form method="post">{{template "csrf" .}}<label>Пароль<input required name="password" type="password" autocomplete="current-password"></label>
 {{if .OTP}}<label>Одноразовый код<input name="otp" required inputmode="numeric" autocomplete="one-time-code"></label>{{end}}
-<button name="op" value="login">Войти</button></form></section>
-{{else}}
-{{if .Link}}<section><h2>Приглашение</h2><textarea readonly>{{.Link}}</textarea><img alt="QR приглашения" src="{{.QR}}"><p>Передайте PIN отдельно. Без PIN получатель ссылки может прочитать её содержимое.</p></section>{{end}}
-{{if not .Active}}<section>Только чтение. Управляет <a href="https://{{.Controller}}/">{{.Manager}}</a>.
+<button name="op" value="login">Войти</button></form></section></main>
+{{else}}<div class="shell">
+<header><b>xsteer<small>Управление сетью</small></b>
+<nav><a href="#nodes">Ноды</a><a href="#tokens">Токены</a><a href="#devices">Устройства</a><a href="#ca">Центр сертификации</a><a href="#down">Публикации</a><a href="#audit">Журнал</a></nav>
+<form method="post">{{template "csrf" .}}<button class="quiet" name="op" value="logout">Выйти</button></form></header>
+<main>
+{{if .Message}}<p class="note">{{.Message}}</p>{{end}}
+{{if .Link}}<section><h2>Приглашение</h2><div class="invite"><img alt="QR приглашения" src="{{.QR}}"><div class="stack"><textarea readonly aria-label="Ссылка приглашения">{{.Link}}</textarea><p>Передайте PIN отдельно. Без PIN получатель ссылки может прочитать её содержимое.</p></div></div></section>{{end}}
+{{if not .Active}}<section><p>Только чтение. Управляет <a href="https://{{.Controller}}/">{{.Manager}}</a></p>
 {{if .Offline}}<p class="note">Управляющая нода недоступна. Сначала отключите её, чтобы изменения не разошлись.</p>
-<form method="post">{{template "csrf" .}}<label><input required type="checkbox" name="confirm" value="yes">Прежняя нода изолирована</label> <select name="id">{{range .Members}}{{if ne .ID $.Manager}}<option value="{{.ID}}">{{.ID}}{{if eq .ID $.ID}} · здесь{{end}}</option>{{end}}{{end}}</select>
+<form method="post" class="row">{{template "csrf" .}}<label class="check"><input required type="checkbox" name="confirm" value="yes">Прежняя нода изолирована</label><select name="id" aria-label="Новая управляющая нода">{{range .Members}}{{if ne .ID $.Manager}}<option value="{{.ID}}">{{.ID}}{{if eq .ID $.ID}} · здесь{{end}}</option>{{end}}{{end}}</select>
 <button class="warn" name="op" value="promote">Назначить управляющую ноду</button></form>{{end}}</section>{{end}}
 <section id="nodes"><h1>Ноды сети</h1><p>{{.TLS}}</p>
-<table><tr><th>Нода</th><th>Связь</th><th>Нагрузка</th><th>Обмен нод, мкс</th><th>RTT пути, мкс</th><th>кбит/с</th><th>Потери, ‰</th><th>Замедление</th><th></th></tr>
-{{range .Members}}{{$m:=index $.Stats .ID}}<tr><td><code>{{.ID}}</code>{{if eq .ID $.ID}} · здесь{{end}}{{if eq .ID $.Main}} · главная{{end}}{{if eq .ID $.Manager}} · управление{{end}}<br><small>{{.Address}}</small></td>
-<td>{{if online $m.Seen}}На связи{{else}}Нет данных{{end}}</td><td>{{$m.Load}} %</td><td>{{if $m.SyncRTT}}{{$m.SyncRTT}}{{else}}—{{end}}</td><td>{{if $m.RTT}}{{$m.RTT}}{{else}}—{{end}}</td><td>{{if $m.Rate}}{{$m.Rate}}{{else}}—{{end}}</td><td>{{if $m.Measured}}{{$m.Loss}}{{else}}—{{end}}</td><td>{{if $m.Confidence}}{{slow $m.Slow}} · {{$m.Confidence}} %{{else if $m.Measured}}Нет оценки{{else}}Нет замера{{end}}{{if $m.Measured}}<br><small>{{date $m.Measured}} UTC</small>{{end}}</td><td>
-{{if and $.Active (ne .ID $.ID)}}<details><summary>Передать управление</summary><form method="post">{{template "csrf" $}}<input type="hidden" name="id" value="{{.ID}}"><label><input required type="checkbox" name="confirm" value="yes">Передать состояние и права записи</label><button name="op" value="transfer">Подтвердить</button></form></details>{{end}}</td></tr>{{end}}</table>
-{{if .Active}}<p>Для добавления ноды выпустите приглашение с ролью «Новая нода».</p>{{end}}</section>
+<table><tr><th>Нода</th><th>Связь</th><th class="num">Нагрузка</th><th class="num">Обмен нод, мкс</th><th class="num">RTT пути, мкс</th><th class="num">Скорость, кбит/с</th><th class="num">Потери, ‰</th><th>Замедление</th><th></th></tr>
+{{range .Members}}{{$m:=index $.Stats .ID}}<tr><td><code>{{.ID}}</code>{{if eq .ID $.ID}}<span class="tag">здесь</span>{{end}}{{if eq .ID $.Main}}<span class="tag">главная</span>{{end}}{{if eq .ID $.Manager}}<span class="tag">управление</span>{{end}}<br><small>{{.Address}}</small></td>
+<td>{{if online $m.Seen}}<span class="status on">На связи</span>{{else}}<span class="status">Нет данных</span>{{end}}</td><td class="num">{{$m.Load}} %</td><td class="num">{{if $m.SyncRTT}}{{$m.SyncRTT}}{{else}}—{{end}}</td><td class="num">{{if $m.RTT}}{{$m.RTT}}{{else}}—{{end}}</td><td class="num">{{if $m.Rate}}{{$m.Rate}}{{else}}—{{end}}</td><td class="num">{{if $m.Measured}}{{$m.Loss}}{{else}}—{{end}}</td><td>{{if $m.Confidence}}{{slow $m.Slow}} · {{$m.Confidence}} %{{else if $m.Measured}}Нет оценки{{else}}Нет замера{{end}}{{if $m.Measured}}<br><small>{{date $m.Measured}} UTC</small>{{end}}</td><td>
+{{if and $.Active (ne .ID $.ID)}}<details><summary>Передать управление</summary><form method="post" class="row">{{template "csrf" $}}<input type="hidden" name="id" value="{{.ID}}"><label class="check"><input required type="checkbox" name="confirm" value="yes">Передать состояние и права записи</label><button name="op" value="transfer">Подтвердить</button></form></details>{{end}}</td></tr>{{end}}</table>
+{{if .Active}}<p><small>Чтобы добавить ноду, выпустите приглашение с ролью «Новая нода»</small></p>{{end}}</section>
 <section id="tokens"><h2>Токены доступа</h2>
 {{if .Active}}<form method="post">{{template "csrf" .}}
-<div class="row"><input name="label" placeholder="Метка" required maxlength="64">
-<select name="role"><option value="device">Устройство</option><option value="request">С одобрением</option><option value="config">Только настройки и публичный xdown</option><option value="admin">Администратор XSC2</option><option value="join">Новая нода</option></select>
-<label>Дней <input type="number" name="days" value="30" min="1" max="365"></label><label>Использований <input type="number" name="limit" value="1" min="1" max="32"></label></div>
-<p class="row">Службы · xtun<input type="hidden" name="rights" value="1">
-<label><input name="rights" value="2" type="checkbox" checked>xlink</label><label><input name="rights" value="4" type="checkbox">xdown</label><label><input name="rights" value="8" type="checkbox">xdns</label><label><input name="rights" value="16" type="checkbox">xlossless</label></p>
-<p class="row">Ноды · пусто для всех {{range .Members}}<label><input name="nodes" type="checkbox" value="{{.ID}}">{{.ID}}</label>{{end}}</p>
-<div class="row"><input type="password" name="pin" maxlength="128" placeholder="Необязательный PIN" autocomplete="new-password"><button name="op" value="issue">Создать ссылку и QR</button></div></form>{{end}}
-<table><tr><th>Метка</th><th>Роль</th><th>До, UTC</th><th>Использовано</th><th>Права</th><th></th></tr>
-{{range .Tokens}}<tr><td>{{.Label}}<br><small>{{.ID}}</small></td><td>{{role .Role}}</td><td>{{date .Until}}</td><td>{{.Used}} / {{.Limit}}</td><td>{{rights .Rights}}<br>{{range .Nodes}}{{.}} {{end}}</td><td>{{if .Revoked}}Отозван{{else if expired .Until}}Истёк{{else if $.Active}}<form method="post">{{template "csrf" $}}<input name="id" type="hidden" value="{{.ID}}"><button class="warn" name="op" value="revoke">Отозвать</button></form>{{end}}</td></tr>{{else}}<tr><td colspan="6">Токенов пока нет</td></tr>{{end}}</table></section>
+<div class="fields"><label>Метка<input name="label" required maxlength="64"></label>
+<label>Роль<select name="role"><option value="device">Устройство</option><option value="request">С одобрением</option><option value="config">Только настройки и публичный xdown</option><option value="admin">Администратор XSC2</option><option value="join">Новая нода</option></select></label>
+<label>Дней<input type="number" name="days" value="30" min="1" max="365"></label><label>Использований<input type="number" name="limit" value="1" min="1" max="32"></label></div>
+<div class="group"><span>Службы</span><input type="hidden" name="rights" value="1"><label class="check"><input type="checkbox" checked disabled>xtun</label>
+<label class="check"><input name="rights" value="2" type="checkbox" checked>xlink</label><label class="check"><input name="rights" value="4" type="checkbox">xdown</label><label class="check"><input name="rights" value="8" type="checkbox">xdns</label><label class="check"><input name="rights" value="16" type="checkbox">xlossless</label></div>
+<div class="group"><span>Ноды</span>{{range .Members}}<label class="check"><input name="nodes" type="checkbox" value="{{.ID}}"><code>{{.ID}}</code></label>{{end}}<small>Без отметок доступ ко всем нодам</small></div>
+<div class="row"><input type="password" name="pin" maxlength="128" placeholder="PIN, необязательно" autocomplete="new-password" aria-label="PIN"><button name="op" value="issue">Создать ссылку и QR</button></div></form>{{end}}
+<table style="margin-top:24px"><tr><th>Метка</th><th>Роль</th><th>До, UTC</th><th class="num">Использовано</th><th>Права</th><th></th></tr>
+{{range .Tokens}}<tr><td>{{.Label}}<br><small>{{.ID}}</small></td><td>{{role .Role}}</td><td>{{date .Until}}</td><td class="num">{{.Used}} / {{.Limit}}</td><td>{{rights .Rights}}{{if .Nodes}}<br><small>{{range .Nodes}}{{.}} {{end}}</small>{{end}}</td><td class="num">{{if .Revoked}}<small>Отозван</small>{{else if expired .Until}}<small>Истёк</small>{{else if $.Active}}<form method="post">{{template "csrf" $}}<input name="id" type="hidden" value="{{.ID}}"><button class="warn" name="op" value="revoke">Отозвать</button></form>{{end}}</td></tr>{{else}}<tr><td colspan="6" class="empty">Токенов пока нет</td></tr>{{end}}</table></section>
 <section id="devices"><h2>Устройства и заявки</h2>
-{{range .Devices}}<p class="row"><code>{{.ID}}</code> {{$.Label .Token}} {{if $.Blocked .}}Доступ закрыт{{else if .Chain}}До {{date (expiry .Chain)}} UTC{{else}}Ждёт одобрения{{end}}</p>
-{{if and $.Active (not ($.Blocked .))}}<form method="post">{{template "csrf" $}}<input type="hidden" name="id" value="{{.ID}}">{{if not .Chain}}<code>{{hex .Key}}</code> <button name="op" value="approve">Одобрить</button>{{end}} <button class="warn" name="op" value="ban">Отозвать</button></form>{{end}}{{else}}Нет заявок{{end}}</section>
-<section id="ca"><h2>Центр сертификации</h2>Корень Ed25519 · {{if .HasRoot}}ключ на ноде{{else}}ключ вне ноды{{end}}<p><code>{{hex .Root}}</code></p><p>Подписанный список нод действует до {{date (expires .Signed)}} UTC.</p>
-{{range .Members}}<p>{{.ID}} · до {{date (expiry .Parent)}} UTC<br><code>{{hex .Issuer}}</code></p>{{end}}
-{{if .Active}}<form method="post">{{template "csrf" .}}<input type="hidden" name="id" value="{{.ID}}"><label><input type="checkbox" name="confirm" value="yes" required>Подтверждаю изменение CA</label> <button name="op" value="rotate">Сменить промежуточный ключ</button>{{if and .HasRoot (ne .Main .ID)}} <button name="op" value="main">Назначить главной</button>{{end}}</form>{{end}}</section>
+{{range .Devices}}<div class="device"><div><code>{{.ID}}</code> {{$.Label .Token}}<br><small>{{if $.Blocked .}}Доступ закрыт{{else if .Chain}}До {{date (expiry .Chain)}} UTC{{else}}Ждёт одобрения{{end}}</small>{{if and $.Active (not ($.Blocked .)) (not .Chain)}}<span class="key">{{hex .Key}}</span>{{end}}</div>
+{{if and $.Active (not ($.Blocked .))}}<form method="post" class="row">{{template "csrf" $}}<input type="hidden" name="id" value="{{.ID}}">{{if not .Chain}}<button name="op" value="approve">Одобрить</button>{{end}}<button class="warn" name="op" value="ban">Отозвать</button></form>{{end}}</div>{{else}}<p class="empty">Заявок нет</p>{{end}}</section>
+<section id="ca"><h2>Центр сертификации</h2><p>Корень Ed25519 · {{if .HasRoot}}ключ на ноде{{else}}ключ вне ноды{{end}}<span class="key">{{hex .Root}}</span></p><p>Подписанный список нод действует до {{date (expires .Signed)}} UTC</p>
+{{range .Members}}<p><code>{{.ID}}</code> · промежуточный до {{date (expiry .Parent)}} UTC<span class="key">{{hex .Issuer}}</span></p>{{end}}
+{{if .Active}}<form method="post" class="row" style="margin-top:16px">{{template "csrf" .}}<input type="hidden" name="id" value="{{.ID}}"><label class="check"><input type="checkbox" name="confirm" value="yes" required>Подтверждаю изменение CA</label><button class="quiet" name="op" value="rotate">Сменить промежуточный ключ</button>{{if and .HasRoot (ne .Main .ID)}}<button class="quiet" name="op" value="main">Назначить главной</button>{{end}}</form>{{end}}</section>
 <section id="down"><h2>Публикации xdown</h2><p>Публичные файлы этой ноды. Получателю потребуется SHA-256.</p>
-{{if .Active}}<form method="post" enctype="multipart/form-data">{{template "csrf" .}}<input type="file" name="object" required> <button name="op" value="publish">Опубликовать</button></form>{{end}}
-{{range .Objects}}<p><code>{{.}}</code></p>{{if $.Active}}<form method="post">{{template "csrf" $}}<input name="id" type="hidden" value="{{.}}"><button name="op" value="remove">Снять с публикации</button></form>{{end}}{{end}}</section>
+{{if .Active}}<form method="post" enctype="multipart/form-data" class="row">{{template "csrf" .}}<input type="file" name="object" required aria-label="Файл"><button name="op" value="publish">Опубликовать</button></form>{{end}}
+{{range .Objects}}<div class="device"><code>{{.}}</code>{{if $.Active}}<form method="post">{{template "csrf" $}}<input name="id" type="hidden" value="{{.}}"><button class="quiet" name="op" value="remove">Снять с публикации</button></form>{{end}}</div>{{end}}</section>
 <section><details><summary>Сменить пароль этой ноды</summary>
-<form method="post" class="row">{{template "csrf" .}}<input type="password" name="password" placeholder="Текущий пароль" required autocomplete="current-password">
-{{if .OTP}}<input name="otp" required placeholder="Новый код TOTP">{{end}}
-<input type="password" name="new" required minlength="14" placeholder="Новый пароль от 14 знаков" autocomplete="new-password">
-<button name="op" value="password">Сохранить и завершить сеансы</button></form></details></section>
-<section id="audit"><h2>Журнал аудита</h2><table><tr><th>Время UTC</th><th>Участник</th><th>Действие</th><th>Источник</th></tr>
-{{range .Audit}}<tr><td>{{date .Time}}</td><td>{{.Actor}}</td><td>{{.Action}}</td><td>{{$.Source .}}</td></tr>{{end}}</table></section>
-{{end}}</main></html>
+<form method="post" class="row">{{template "csrf" .}}<input type="password" name="password" placeholder="Текущий пароль" required autocomplete="current-password" aria-label="Текущий пароль">
+{{if .OTP}}<input name="otp" required placeholder="Новый код TOTP" inputmode="numeric" aria-label="Новый код TOTP">{{end}}
+<input type="password" name="new" required minlength="14" placeholder="Новый пароль, от 14 знаков" autocomplete="new-password" aria-label="Новый пароль"><button name="op" value="password">Сохранить и завершить сеансы</button></form></details></section>
+<section id="audit"><h2>Журнал аудита</h2><table><tr><th>Время, UTC</th><th>Участник</th><th>Действие</th><th>Источник</th></tr>
+{{range .Audit}}<tr><td>{{date .Time}}</td><td>{{.Actor}}</td><td>{{.Action}}</td><td><code>{{$.Source .}}</code></td></tr>{{end}}</table></section>
+</main></div>{{end}}
+</body></html>
