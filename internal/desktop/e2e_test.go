@@ -26,7 +26,7 @@ import (
 	"github.com/splify2/xsteer/tun"
 )
 
-func echo(t *testing.T, dns bool) int {
+func echo(t *testing.T, dns bool, skip int) int {
 	conn, e := net.ListenPacket("udp4", "127.0.0.1:0")
 	if e != nil {
 		t.Fatal(e)
@@ -38,6 +38,10 @@ func echo(t *testing.T, dns bool) int {
 			n, from, e := conn.ReadFrom(buf[:])
 			if e != nil {
 				return
+			}
+			if skip > 0 {
+				skip--
+				continue
 			}
 			if dns {
 				if service.Question(buf[:n]) == 0 {
@@ -73,7 +77,7 @@ func (s stand) approveIP(t *testing.T, hours int, addr string) {
 	}
 }
 
-func local(t *testing.T, modern bool) stand {
+func local(t *testing.T, modern bool, options ...func(*conf.Conf)) stand {
 	t.Helper()
 	l, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {
@@ -108,8 +112,8 @@ func local(t *testing.T, modern bool) stand {
 		}
 		now := uint64(time.Now().Unix())
 		cfg.ServiceDir = dir
-		cfg.LosslessPort = echo(t, false)
-		cfg.ResolverPort = echo(t, true)
+		cfg.LosslessPort = echo(t, false, 0)
+		cfg.ResolverPort = echo(t, true, 0)
 		cfg.Trust.Root = [32]byte(root)
 		cfg.Trust.Revoked = [][32]byte{{99}}
 		cfg.Trust.Chain, e = (provider.Cert{Role: provider.Hub, Rights: 31, Start: now - 60, End: now + 86400, Key: Public(secret)}).Sign(ca)
@@ -138,6 +142,9 @@ func local(t *testing.T, modern bool) stand {
 		}
 		cfg.Peers = append(cfg.Peers, conf.Peer{Pub: Public(secondSec), Allowed: []conf.Allowed{{Net: 0x0a4d0008, Mask: 0xffffffff, Plen: 32}}})
 		secondSec.Wipe()
+	}
+	for _, option := range options {
+		option(cfg)
 	}
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)
@@ -230,6 +237,30 @@ func TestСтараяСсылка(t *testing.T) {
 	m, e := client.MeasureStream(t.Context(), client.Options{Conf: c, Sec: s})
 	if e != nil || m.Sent != m.Received || m.UploadMbps <= 0 {
 		t.Fatal(m, e)
+	}
+}
+
+func TestОтзывНаХабе(t *testing.T) {
+	st := local(t, true, func(c *conf.Conf) {
+		c.Trust.Revoked = append(c.Trust.Revoked, c.Peers[0].Pub)
+	})
+	p := st.register(t)
+	for _, transport := range []string{"tcp", "quic"} {
+		v := Result{Transport: transport}
+		if e := v.tun(t.Context(), p); e == nil || v.Received != 0 {
+			t.Fatal("хаб допустил отозванный ключ", transport, v)
+		}
+	}
+}
+
+func TestПропускДатаграммы(t *testing.T) {
+	st := local(t, true, func(c *conf.Conf) {
+		c.LosslessPort = echo(t, false, 1)
+	})
+	p := st.register(t)
+	var v Result
+	if e := v.datagrams(t.Context(), p); e != nil || v.Sent != 12 || v.Received != 11 || v.LossPercent != 100.0/12 || v.RTTms <= 0 {
+		t.Fatal(v, e)
 	}
 }
 
