@@ -90,6 +90,7 @@ type Token struct {
 	Revoked bool
 }
 type Device struct {
+	Catalog   uint64 `json:",omitempty"`
 	Egress    bool
 	Kbps      int
 	ID, Token string
@@ -128,6 +129,7 @@ type local struct {
 	Network                         Network
 }
 type Node struct {
+	receipts map[string]uint64
 	routes   routing
 	traffic  map[string]usage
 	leaves   atomic.Pointer[serverLeaves]

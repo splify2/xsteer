@@ -45,8 +45,10 @@ import (
 
 // Options — что нужно клиенту, чтобы подняться.
 type Options struct {
-	Conf *conf.Conf
-	Sec  *conf.Secrets
+	// SaveDirectory вызывается последовательно после проверки нового каталога.
+	SaveDirectory func([]byte) error
+	Conf          *conf.Conf
+	Sec           *conf.Secrets
 	// Device — имя устройства. Пустое означает «выбери сам» (xs0).
 	Device string
 	// Conns — сколько соединений открыть к хабу. Ноль означает «по одному на ядро, но не больше
@@ -145,6 +147,8 @@ type Options struct {
 
 // Client — поднятый туннель.
 type Client struct {
+	catalogMu            sync.Mutex
+	catalog              atomic.Pointer[catalog]
 	trust                *conf.TrustStore
 	carrier              transport.Client
 	paths                xlink.Book
@@ -397,6 +401,7 @@ func newClient(opt Options) (*Client, error) {
 		return nil, err
 	}
 	c := &Client{opt: opt, carrier: carrier, trust: store, dialControl: opt.DialControl}
+	c.initCatalog()
 	p := &opt.Conf.Peers[0]
 	if p.Name != "" && opt.StreamPort != 0 && opt.StreamPort != p.EndpointPort {
 		return nil, errors.New("порт именованной ноды задан подписанным каталогом")

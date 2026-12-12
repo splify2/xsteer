@@ -395,6 +395,8 @@ func window(q url.Values, key string, count int) (pager, int, int) {
 }
 
 type view struct {
+	Pending             int
+	InitialIP           string
 	ForwardBlocked      bool
 	Egress              string
 	Usage               map[string]usage
@@ -471,6 +473,8 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 		n.mu.Lock()
 		v.Network = n.data.Network
 		v.ID = n.id
+		v.Pending = n.pending(&v.Network)
+		v.InitialIP = v.member(v.Main).Address.Addr().String()
 		v.Active = v.Manager == n.id
 		v.Offline = !v.Active && time.Since(n.lastSync) > time.Minute
 		v.Controller = v.member(v.Manager).Panel.String()

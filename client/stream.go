@@ -135,10 +135,11 @@ func (c *Client) streamPath(ctx context.Context, id int, dev tun.Device) error {
 	d := net.Dialer{Timeout: 10 * time.Second, Control: c.dialControl}
 	var nc net.Conn
 	var err error
-	cfg := c.opt.Conf
+	live := c.currentCatalog()
+	cfg := live.cfg
 	if cfg.Provider && cfg.Transport != "tcp" && (cfg.Transport == "quic" || time.Now().After(c.retryUDP[id])) {
 		probe, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-		nc, err = c.carrier.DialQUIC(probe, addr, c.dialControl, cfg.BrutalBPS)
+		nc, err = live.carrier.DialQUIC(probe, addr, c.dialControl, cfg.BrutalBPS)
 		cancel()
 		if cfg.Transport != "quic" && err != nil && ctx.Err() == nil {
 			c.retryUDP[id] = time.Now().Add(15 * time.Second)
@@ -147,7 +148,7 @@ func (c *Client) streamPath(ctx context.Context, id int, dev tun.Device) error {
 	}
 	quicPath := nc != nil
 	if !quicPath && cfg.Transport != "quic" {
-		nc, err = c.carrier.DialTCP(ctx, &d, addr)
+		nc, err = live.carrier.DialTCP(ctx, &d, addr)
 		if err != nil {
 			c.retryUDP[id] = time.Time{}
 		}

@@ -283,3 +283,14 @@ func Describe(r Report, peer Capacity) string {
 	return text
 }
 func (m *Meter) Last() time.Time { return m.at }
+
+// DecodeReport у операции 7 допускает подтверждение каталога после xp_encode.
+func DecodeReport(p []byte) (Report, uint64, bool) {
+	var serial uint64
+	if len(p) == ReportSize+8 {
+		serial = be.Uint64(p[ReportSize:])
+		p = p[:ReportSize]
+	}
+	r, ok := Decode(p)
+	return r, serial, ok
+}

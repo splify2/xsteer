@@ -614,8 +614,8 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		}
 		activate()
 		if meter != nil && len(pt) > 0 && pt[0] == 2 {
-			req, id, e := readReport(pt)
-			if e != nil || h.replyPath(s, peerKey, meter, req, rel, id) != nil {
+			req, id, serial, e := readReport(pt)
+			if e != nil || h.replyPath(s, peerKey, meter, req, rel, id, serial) != nil {
 				return
 			}
 			continue

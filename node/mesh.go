@@ -217,6 +217,8 @@ const (
 )
 
 type heartbeat struct {
+	Catalog  uint64
+	Received []string `json:",omitempty"`
 	Revision uint64
 	Metrics  Metrics
 }
@@ -304,6 +306,13 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 		n.mu.Unlock()
 		return
 	}
+	if s.Manager == n.id && req.Catalog == s.Serial {
+		for _, id := range req.Received {
+			if i, ok := s.index.devices[id]; ok && s.activeDevice(i, m.ID) {
+				n.receipt(&s.Devices[i], req.Catalog)
+			}
+		}
+	}
 	req.Metrics.Seen = now()
 	n.stats[m.ID] = req.Metrics
 	if req.Revision == s.Revision {
@@ -328,14 +337,16 @@ func (n *Node) syncOnce(ctx context.Context) error {
 	n.mu.Lock()
 	s := &n.data.Network
 	if s.Manager == n.id {
+		err := n.flushReceipts()
 		n.mu.Unlock()
-		return nil
+		return err
 	}
 	m := *s.member(s.Manager)
 	if s.Serial == 0 {
 		m.ServerName = (xlink.Directory{SNI: s.SNI}).WorkingNames(s.Root)[0]
 	}
 	req := heartbeat{Revision: s.Revision, Metrics: n.stats[n.id]}
+	n.addReceipts(&req, s)
 	trust, priv, ca := n.trust(s), n.data.Private, s.TLSCA
 	n.mu.Unlock()
 	start := time.Now()
@@ -644,7 +655,7 @@ func (n *Node) load(slot, delta int) {
 
 // Отчёт xlink имеет ту же раскладку, что xp_encode в steer. Решение
 // о замедлении принимает отправитель. Хаб показывает последний замер.
-func (n *Node) Observe(key Key, r xlink.Report) {
+func (n *Node) Observe(key Key, r xlink.Report, serial uint64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	s := &n.data.Network
@@ -652,6 +663,7 @@ func (n *Node) Observe(key Key, r xlink.Report) {
 	if d == nil || d.Revoked || !s.allows(s.token(d.Token), n.id) || s.token(d.Token).Rights&provider.Link == 0 {
 		return
 	}
+	n.receipt(d, serial)
 	n.recordReport(r)
 }
 
@@ -685,13 +697,14 @@ func (n *Node) deviceLink(x *noise.Session, key Key, op byte, channel uint32, p 
 		for k := range s.index.blocked {
 			out = append(out, k[:]...)
 		}
-	case op == 7 && channel != 0 && len(p) == 72 && be.Uint32(p[40:]) <= 3 && be.Uint32(p[44:]) <= 100 && be.Uint32(p[32:]) <= 1000:
+	case op == 7 && channel != 0:
 		reply = 8
-		r, ok := xlink.Decode(p)
+		r, serial, ok := xlink.DecodeReport(p)
 		if !ok {
 			n.mu.Unlock()
 			return
 		}
+		n.receipt(d, serial)
 		n.recordReport(r)
 		out = append(make([]byte, 72), xlink.Fragment(s.Signed, channel-1)...)
 	default:

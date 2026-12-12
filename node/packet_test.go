@@ -150,3 +150,57 @@ func TestMeshTwoClients(t *testing.T) {
 	send(first, second, 2, 3)
 	send(second, first, 3, 2)
 }
+
+func TestLiveDirectory(t *testing.T) {
+	n, err := Open(config(t), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(t, n)
+	link, err := n.issue(grant(), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := bootstrap.Import(t.Context(), link, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := t.TempDir() + "/client.conf"
+	if err = os.WriteFile(path, append(raw, []byte("# локальная пометка\n")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, k, err := conf.Load(path, conf.RoleSpoke)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Wipe()
+	if err = n.change("тест", "Смена имени", "", func(s *Network) error {
+		names := []string{"new.test"}
+		if err := s.retire(names, 7); err != nil {
+			return err
+		}
+		return n.refreshTLS(s, names)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	d := &testDevice{make(chan []byte, 1), make(chan []byte, 1)}
+	done := make(chan error, 1)
+	go func() {
+		done <- client.Run(ctx, client.Options{Managed: true, NoNetWatch: true, Conns: 1, Devs: []tun.Device{d}, Conf: c, Sec: k, Logf: t.Logf, SaveDirectory: func(b []byte) error { return conf.UpdateDirectoryFile(path, c, k.Priv, b) }})
+	}()
+	defer func() { cancel(); <-done }()
+	wait(t, func() bool { n.mu.Lock(); defer n.mu.Unlock(); return n.pending(&n.data.Network) == 0 })
+	updated, sec, err := conf.Load(path, conf.RoleSpoke)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sec.Wipe()
+	body, _ := os.ReadFile(path)
+	if !bytes.Contains(body, []byte("# локальная пометка")) || sec.Priv != k.Priv || updated.SNI != "new.test" || updated.TLSName != updated.SNI {
+		t.Fatal("не применён каталог")
+	}
+	if _, _, err = updated.WithDirectory(c.SignedNodes, updated.Trust); err == nil {
+		t.Fatal("откат каталога")
+	}
+}

@@ -287,13 +287,13 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 	<-done
 }
 
-func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Report, rel uint64, id uint32) error {
+func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Report, rel uint64, id uint32, serial uint64) error {
 	now := time.Now()
 	if now.Sub(m.Last()) < time.Second {
 		return nil
 	}
 	if h.opt.Policy != nil {
-		h.opt.Policy.Observe(key, req)
+		h.opt.Policy.Observe(key, req, serial)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -320,11 +320,11 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 	}
 	return s.tx.WriteLink(s.st, xlink.ReplyOp, id, b)
 }
-func readReport(b []byte) (xlink.Report, uint32, error) {
+func readReport(b []byte) (xlink.Report, uint32, uint64, error) {
 	f, p, e := wire.ParseFrame(b, 2)
-	r, ok := xlink.Decode(p)
+	r, serial, ok := xlink.DecodeReport(p)
 	if e != nil || !ok || f.Op != xlink.ReportOp || f.ID == 0 {
-		return r, 0, noise.ErrChannel
+		return r, 0, 0, noise.ErrChannel
 	}
-	return r, f.ID, nil
+	return r, f.ID, serial, nil
 }
