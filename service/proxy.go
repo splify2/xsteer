@@ -93,7 +93,9 @@ func ranges(ctx context.Context, c *http.Client, raw string, file *os.File) (int
 	}
 	head.Body.Close()
 	size := head.ContentLength
-	if head.StatusCode != 200 || size > proxyLimit {
+	if head.StatusCode == http.StatusMethodNotAllowed || head.StatusCode == http.StatusNotImplemented {
+		size = -1
+	} else if head.StatusCode != 200 || size > proxyLimit {
 		return 0, noise.ErrChannel
 	}
 	tag := head.Header.Get("ETag")

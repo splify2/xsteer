@@ -2,7 +2,9 @@ package node
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/service"
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/xlink"
 )
@@ -36,7 +39,9 @@ func TestTLSRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	start(t, b)
-	link, err = a.issue(grant(), "", "")
+	device := grant()
+	device.Rights |= provider.Down
+	link, err = a.issue(device, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,6 +84,21 @@ func TestTLSRelay(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	path := xlink.Path{Key: entry.Key, Addr: entry.Addr, Transport: 2}
+	src := t.TempDir() + "/data"
+	if err := os.WriteFile(src, []byte("xdown через xlink"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := service.Publish(a.path("objects"), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources, err := service.Sources(c, sec, true)
+	if err != nil || len(sources) < 2 {
+		t.Fatal("нет составного пути xdown", err)
+	}
+	if err := service.Fetch(ctx, sources[1:2], fmt.Sprintf("%x", hash), src+".out", service.Options{Jobs: 1}); err != nil {
+		t.Fatal(err)
+	}
 	q, _, err := d.Probe(ctx, path, false, xlink.Report{})
 	if err != nil || q.Rate == 0 {
 		t.Fatal("проба через вход", q, err)

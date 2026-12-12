@@ -50,3 +50,48 @@ func TestProxy(t *testing.T) {
 		t.Fatal(e, err, n, count.Load())
 	}
 }
+
+func TestProxyNoHead(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "HEAD" {
+			w.WriteHeader(405)
+			return
+		}
+		w.Write([]byte("GET"))
+	}))
+	defer srv.Close()
+	f, e := os.CreateTemp(t.TempDir(), "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.Close()
+	if n, e := ranges(t.Context(), srv.Client(), srv.URL, f); e != nil || n != 3 {
+		t.Fatal(n, e)
+	}
+	device := [32]byte{1}
+	id := [32]byte{2}
+	p := Proxy{entries: map[cacheKey]cached{{device, id}: {path: f.Name()}}}
+	if _, _, ok := p.lookup([32]byte{}, id); ok {
+		t.Fatal("кэш другого устройства")
+	}
+}
+func TestProxyInvalidRange(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"v1"`)
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Length", "1048576")
+		if r.Method == "GET" {
+			w.Header().Set("ETag", `"v2"`)
+			w.WriteHeader(http.StatusPartialContent)
+		}
+	}))
+	defer srv.Close()
+	f, e := os.CreateTemp(t.TempDir(), "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.Close()
+	if _, e := ranges(t.Context(), srv.Client(), srv.URL, f); e == nil {
+		t.Fatal("подмена содержимого между диапазонами")
+	}
+}

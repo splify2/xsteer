@@ -16,7 +16,7 @@ import (
 
 func cmdDown(args []string) error {
 	if len(args) == 0 {
-		return errors.New("down URL|SHA256 [-o файл] [-j потоки] [-c профиль]")
+		return errors.New("down URL|SHA256 [-o файл] [-j потоки] [-c профиль] [-auth]")
 	}
 	target := args[0]
 	profile := os.Getenv("XSTEER_CONFIG")
@@ -29,6 +29,7 @@ func cmdDown(args []string) error {
 	}
 	var opt service.Options
 	flags := flag.NewFlagSet("down", flag.ContinueOnError)
+	flags.BoolVar(&opt.Authenticated, "auth", false, "использовать сертификат устройства и пути xlink для публикации")
 	flags.IntVar(&opt.Jobs, "j", 0, "1–16 потоков, 0 — автоматически")
 	flags.StringVar(&profile, "c", profile, "профиль xsteer 2")
 	flags.StringVar(&out, "o", out, "файл назначения")
@@ -45,10 +46,10 @@ func cmdDown(args []string) error {
 	defer k.Wipe()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	var last int64
+	last := int64(-1)
 	start := time.Now()
 	opt.Progress = func(n, total int64) {
-		if n == 0 || last == 0 {
+		if last < 0 {
 			last = n
 			start = time.Now()
 		}

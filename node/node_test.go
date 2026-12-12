@@ -367,6 +367,23 @@ func TestJoin(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	// На домашнем узле публикации больше нет. Выбор копии возможен
+	// только по проверенному каталогу, без права xdown у устройства.
+	if err := os.Remove(a.path(fmt.Sprintf("objects/%x.pub", hash))); err != nil {
+		t.Fatal(err)
+	}
+	if e = service.Down(t.Context(), c, k, fmt.Sprintf("%x", hash), source+".via-mirror", service.Options{}); e != nil {
+		t.Fatal("гостевая копия", e)
+	}
+	if _, err := service.Sources(c, k, true); err == nil {
+		t.Fatal("нет права xdown")
+	}
+	bad := *c
+	bad.SignedNodes = bytes.Clone(c.SignedNodes)
+	bad.SignedNodes[len(bad.SignedNodes)-1] ^= 1
+	if _, err := service.Sources(&bad, k, false); err == nil {
+		t.Fatal("принята подмена каталога")
+	}
 	b.mu.Lock()
 	c.Peers[0].Pub = pub(b.data.Private)
 	c.Peers[0].Name = b.data.Network.member(b.id).Name

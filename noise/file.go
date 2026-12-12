@@ -1,9 +1,10 @@
 package noise
 
 import (
-	"github.com/splify2/xsteer/wire"
 	"io"
 	"sync"
+
+	"github.com/splify2/xsteer/wire"
 )
 
 const payload = wire.MaxPlain - wire.ChannelHeader
