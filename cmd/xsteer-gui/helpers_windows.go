@@ -133,9 +133,10 @@ func (a *app) refresh() {
 		a.key.SetText("")
 		a.detail.SetText("Добавьте профиль в разделе «Доступ».")
 		a.routes.SetText("")
-		a.apps.SetText("")
+		a.setApps(nil)
 		a.results.SetText("")
-		a.full.SetChecked(false)
+		a.scope.SetCurrentIndex(onlyApps)
+		a.children.SetChecked(false)
 		a.kill.SetChecked(false)
 		a.modeChanged()
 		return
@@ -181,10 +182,11 @@ func (a *app) refresh() {
 		desc += "   ·   Системный DNS без xdns"
 	}
 	a.detail.SetText(desc)
-	a.full.SetChecked(p.Policy.Full)
+	a.scope.SetCurrentIndex(scopeOf(p.Policy))
+	a.children.SetChecked(p.Policy.Children)
 	a.kill.SetChecked(p.Policy.Kill)
 	a.routes.SetText(p.Policy.Routes)
-	a.apps.SetText(strings.Join(p.Policy.Apps, "|"))
+	a.setApps(p.Policy.Apps)
 	a.modeChanged()
 	a.results.SetText(crlf(a.report.Text()))
 	if a.report.At.IsZero() {
@@ -230,28 +232,6 @@ func (a *app) selectNode() {
 	}
 	a.refresh()
 }
-func (a *app) modeChanged() {
-	a.routes.SetEnabled(!a.full.Checked())
-	a.apps.SetEnabled(!a.full.Checked())
-}
-func (a *app) saveSettings() bool {
-	p, ok := a.selected()
-	if !ok {
-		return false
-	}
-	p.Policy = desktop.Policy{Full: a.full.Checked(), Kill: a.kill.Checked(), Routes: strings.TrimSpace(a.routes.Text())}
-	if !p.Policy.Full && strings.TrimSpace(a.apps.Text()) != "" {
-		for _, s := range strings.Split(a.apps.Text(), "|") {
-			p.Policy.Apps = append(p.Policy.Apps, strings.TrimSpace(s))
-		}
-	}
-	if _, e := p.Policy.Prefixes(); e != nil {
-		a.tabs.SetCurrentIndex(2)
-		a.warn(e)
-		return false
-	}
-	return a.replace(p)
-}
 func (a *app) savePolicy() {
 	if a.offline() && a.saveSettings() {
 		a.activity.SetText("Настройки туннеля сохранены")
@@ -284,17 +264,6 @@ func (a *app) file(title, filter string) string {
 		return ""
 	}
 	return dlg.FilePath
-}
-
-func (a *app) pickApp() {
-	if a.full.Checked() {
-		a.warn(errors.New("снимите флажок полного туннеля"))
-		return
-	}
-	path := a.file("Выберите программу", "Программы (*.exe)|*.exe")
-	if path != "" {
-		a.apps.SetText(strings.Trim(a.apps.Text()+"|"+path, "|"))
-	}
 }
 
 func (a *app) importLink() { a.add(a.link.Text(), "") }

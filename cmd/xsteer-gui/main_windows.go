@@ -29,21 +29,26 @@ var UpdateKey string
 var Build = "0"
 
 type app struct {
-	mw                                               *walk.MainWindow
-	tray                                             *walk.NotifyIcon
-	tabs                                             *walk.TabWidget
-	title, summary, detail, routeState, activity     *walk.Label
-	connect, stopJob                                 *walk.PushButton
-	profiles, nodes, transport                       *walk.ComboBox
-	link, root, label, key, routes, apps, host, hash *walk.LineEdit
-	full, kill, auto, login                          *walk.CheckBox
-	info, results, log                               lines
-	store                                            desktop.Store
-	vault                                            desktop.Vault
-	report                                           desktop.Report
-	state                                            desktop.Status
-	changing, online, first, autostart, modern       bool
-	cancel                                           context.CancelFunc
+	mw                                           *walk.MainWindow
+	tray                                         *walk.NotifyIcon
+	tabs                                         *walk.TabWidget
+	title, summary, detail, routeState, activity *walk.Label
+	connect, stopJob                             *walk.PushButton
+	profiles, nodes, transport                   *walk.ComboBox
+	link, root, label, key, routes, host, hash   *walk.LineEdit
+	children, kill, auto, login                  *walk.CheckBox
+	scope, running                               *walk.ComboBox
+	apps                                         *walk.ListBox
+	hint                                         *walk.TextLabel
+	addExe, fromFile, refreshExe, removeExe      *walk.PushButton
+	paths, processPaths                          []string
+	info, results, log                           lines
+	store                                        desktop.Store
+	vault                                        desktop.Vault
+	report                                       desktop.Report
+	state                                        desktop.Status
+	changing, online, first, autostart, modern   bool
+	cancel                                       context.CancelFunc
 }
 
 func row(w ...d.Widget) d.Widget {
@@ -125,15 +130,7 @@ func (a *app) window(icon *walk.Icon) error {
 					row(label("Открытый ключ"), d.LineEdit{AssignTo: &a.key, ReadOnly: true}, button("Копировать", func() { walk.Clipboard().SetText(a.key.Text()) })),
 					output(&a.info),
 					row(button("Регистрация / продление", a.enroll), button("Получить отзывы", a.revokeList), button("Заблокировать здесь", a.revoke), d.HSpacer{})),
-				page("Туннель",
-					head("Что направлять через VPN"),
-					d.CheckBox{AssignTo: &a.full, Text: "Весь трафик IPv4", OnClicked: a.modeChanged},
-					row(label("Подсети"), d.LineEdit{AssignTo: &a.routes, CueBanner: "10.77.0.0/24, 192.168.10.0/24"}),
-					row(label("Приложения"), d.LineEdit{AssignTo: &a.apps, CueBanner: "Локальные пути к EXE через |"}, button("Выбрать EXE", a.pickApp)),
-					d.TextLabel{MinSize: d.Size{Width: 580}, Text: "В выбранных программах укажите SOCKS5 127.0.0.1:10808. Поддерживается TCP. Прямой выход этих программ блокируется. Подсети действуют для всех программ."},
-					d.CheckBox{AssignTo: &a.kill, Text: "Блокировать выход мимо VPN при обрыве связи (kill switch)"},
-					d.TextLabel{MinSize: d.Size{Width: 580}, Text: "Для xsteer 2 служба направляет системный DNS в xdns. Исходящий IPv6 блокируется до отключения. Старые ссылки используют DNS профиля или системные настройки."},
-					d.VSpacer{}, row(d.HSpacer{}, button("Сохранить настройки", a.savePolicy))),
+				a.tunnelPage(),
 				page("Проверка",
 					row(label("Имя для xdns"), d.LineEdit{AssignTo: &a.host, Text: "example.com", MaxLength: 253}),
 					row(label("Объект xdown"), d.LineEdit{AssignTo: &a.hash, CueBanner: "SHA-256 тестовой публикации, иначе загрузка пропускается", MaxLength: 64}),
@@ -180,6 +177,7 @@ func main() {
 	a.login.SetChecked(loginEnabled())
 	a.auto.SetChecked(a.vault.AutoConnect)
 	a.autostart = a.vault.AutoConnect && len(a.vault.Profiles) > 0
+	a.scope.CurrentIndexChanged().Attach(a.modeChanged)
 	a.profiles.CurrentIndexChanged().Attach(a.selectProfile)
 	a.nodes.CurrentIndexChanged().Attach(a.selectNode)
 	a.transport.CurrentIndexChanged().Attach(a.selectNode)
@@ -270,6 +268,9 @@ func (a *app) display(st desktop.Status, err error) {
 			word = "Подключено"
 			color = walk.RGB(23, 123, 93)
 			line += fmt.Sprintf("   ·   %s   ·   %s   ·   MTU %d   ·   ↓ %.2f   ↑ %.2f МиБ", strings.ToUpper(st.Transport), st.Cipher, st.MTU, float64(st.Received)/(1<<20), float64(st.Sent)/(1<<20))
+		} else if st.Error != "" {
+			word = "Сбой туннеля"
+			line = st.Error
 		} else if st.Stopping {
 			word = "Отключение…"
 		}
@@ -318,6 +319,8 @@ func (a *app) buttons() {
 	a.connect.SetEnabled(a.online && !a.state.Stopping && a.cancel == nil && (active || ok))
 	a.tabs.SetEnabled(a.cancel == nil)
 	a.profiles.SetEnabled(!active)
+	a.scope.SetEnabled(!active)
+	a.tunnelControls()
 	a.nodes.SetEnabled(ok && !active)
 	a.transport.SetEnabled(ok && !active && a.modern)
 	a.stopJob.SetEnabled(a.cancel != nil)
