@@ -403,8 +403,20 @@ var page = template.Must(template.New("panel").Funcs(template.FuncMap{
 	"expires": func(b []byte) int64 { return int64(be.Uint64(b[12:])) },
 	"expired": func(until int64) bool { return until <= now() },
 	"date":    func(t int64) string { return time.Unix(t, 0).UTC().Format("02.01.2006 15:04") },
-	"online":  func(t int64) bool { return now()-t < 12 },
-	"hex":     func(k Key) string { return hex.EncodeToString(k[:]) },
+	"size": func(b uint64) string {
+		const unit = 1024
+		if b < unit {
+			return strconv.FormatUint(b, 10) + " Б"
+		}
+		f, i := float64(b), 0
+		for f >= unit && i < 4 {
+			f /= unit
+			i++
+		}
+		return strconv.FormatFloat(f, 'f', 1, 64) + " " + []string{"Б", "КБ", "МБ", "ГБ", "ТБ"}[i]
+	},
+	"online": func(t int64) bool { return now()-t < 12 },
+	"hex":    func(k Key) string { return hex.EncodeToString(k[:]) },
 	"expiry": func(b []byte) int64 {
 		chain, err := provider.ParseChain(b)
 		if err != nil || len(chain) == 0 {
