@@ -157,6 +157,15 @@ func (p Profile) AddNodes(invite Profile) (Profile, error) {
 		if other.Trust.Names == nil || c.Trust.Names == nil {
 			return p, errProfile
 		}
+		known := make(map[string][32]byte, len(c.Trust.Names))
+		for key, name := range c.Trust.Names {
+			known[name] = key
+		}
+		for key, name := range other.Trust.Names {
+			if old, ok := known[name]; ok && old != key {
+				return p, errors.New("у знакомой ноды изменился ключ, сверьте его у провайдера")
+			}
+		}
 		selected := -1
 		for i, n := range invite.Nodes {
 			if n.Key == p.Nodes[p.Selected].Key && other.Trust.Names[c.Peers[0].Pub] == c.Trust.Names[c.Peers[0].Pub] {
@@ -290,7 +299,6 @@ func ImportWithPIN(ctx context.Context, raw, root, password string, httpClient *
 	if len(c.SignedNodes) > 0 {
 		entries, e := xbootstrap.Verify(c.Trust.Root, c.SignedNodes, uint64(time.Now().Unix()))
 		if e != nil {
-
 			return p, errProfile
 		}
 		p.Selected = -1
@@ -301,7 +309,6 @@ func ImportWithPIN(ctx context.Context, raw, root, password string, httpClient *
 			}
 		}
 		if p.Selected < 0 {
-
 			return Profile{}, errProfile
 		}
 	}

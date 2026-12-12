@@ -11,7 +11,6 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
-	"github.com/splify2/xsteer/xlink"
 	"io"
 	"net"
 	"net/http"
@@ -26,6 +25,7 @@ import (
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
 	"github.com/splify2/xsteer/transport"
+	"github.com/splify2/xsteer/xlink"
 )
 
 var ErrAccess = errors.New("нет доступа к ноде, проверьте сертификат и приглашение")

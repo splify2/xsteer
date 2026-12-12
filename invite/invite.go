@@ -11,10 +11,10 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
-	"github.com/splify2/xsteer/provider"
 	"net/netip"
 	"strings"
 
+	"github.com/splify2/xsteer/provider"
 	"golang.org/x/crypto/argon2"
 )
 

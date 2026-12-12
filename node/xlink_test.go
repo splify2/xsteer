@@ -9,6 +9,7 @@ import (
 
 	"github.com/splify2/xsteer/bootstrap"
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/internal/desktop"
 	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
@@ -172,6 +173,19 @@ func TestFullDirectoryTransfer(t *testing.T) {
 	move, err := invite.Seal(invite.Device, b, "")
 	if err != nil {
 		t.Fatal("размер профиля", len(b), err)
+	}
+	profile, err := desktop.Import(t.Context(), move, "", nil)
+	if err != nil || len(profile.Nodes) != 256 || len(move) != invite.MaxLength {
+		t.Fatal("импорт Windows", err)
+	}
+	profile.Selected = 255
+	selected, secrets, err := profile.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secrets.Wipe()
+	if selected.Peers[0].Pub != n.data.Network.Members[255].Key || selected.TLSName != "127.0.1.255" {
+		t.Fatal("выбор последней ноды")
 	}
 	raw, err := bootstrap.Import(t.Context(), move, "", nil)
 	if err != nil {

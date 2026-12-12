@@ -42,13 +42,21 @@ import (
 func config(t *testing.T) Config {
 	t.Helper()
 	var ports []int
-	for range 3 {
+	for len(ports) < 3 {
 		l, e := net.Listen("tcp4", "127.0.0.1:0")
 		if e != nil {
 			t.Fatal(e)
 		}
 		defer l.Close()
-		ports = append(ports, l.Addr().(*net.TCPAddr).Port)
+		port := l.Addr().(*net.TCPAddr).Port
+		if len(ports) == 2 {
+			sock, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
+			if err != nil {
+				continue
+			}
+			defer sock.Close()
+		}
+		ports = append(ports, port)
 	}
 	return Config{Dir: t.TempDir(), IP: "127.0.0.1", HTTP: ports[0], HTTPS: ports[1], Hub: ports[2], Directory: "off"}
 }
