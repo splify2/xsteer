@@ -1,0 +1,23 @@
+services:
+  xnode:
+    image: xsteer-node:local
+    build: .
+    environment:
+      XNODE_IP: ${XNODE_IP:?Укажите публичный IPv4}
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "8443:8443/tcp"
+      - "8443:8443/udp"
+    volumes:
+      - xnode:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    restart: unless-stopped
+    stop_grace_period: 15s
+volumes:
+  xnode:

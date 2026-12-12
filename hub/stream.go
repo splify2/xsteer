@@ -287,6 +287,13 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 		return
 	}
 	found := h.findPeer(hs.PeerStatic)
+	trust, rights := h.opt.Conf.Trust, uint16(0xffff)
+	if h.opt.Policy != nil && hs.Provider {
+		found, trust, rights = h.opt.Policy.Lookup(hs.PeerStatic)
+		if found >= len(h.opt.Conf.Peers) || rights == 0 {
+			return
+		}
+	}
 	services := hs.Provider && h.opt.Conf.ServiceDir != ""
 	if found < 0 && !services {
 		h.logf("поток с %s: пир %s не описан в конфигурации — отказ", peerAddr,
@@ -354,16 +361,30 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 		if services {
 			ch.Mask |= provider.Link | provider.Down
 		}
-		tx, rx, err = hs.Upgrade(st, tx, rx, h.opt.Conf.Trust, true, &ch)
+		ch.Mask &= rights
+		tx, rx, err = hs.Upgrade(st, tx, rx, trust, true, &ch)
 		if err != nil {
 			h.logf("проверка провайдера с %s — %v", peerAddr, err)
 			return
+		}
+		if h.opt.Policy != nil {
+			slot, _, allow := h.opt.Policy.Lookup(hs.PeerStatic)
+			if slot != found || allow&ch.Mask == 0 {
+				return
+			}
 		}
 		if ch.Mask != provider.Tun {
 			key := hs.PeerStatic
 			hs.Wipe()
 			_ = nc.SetDeadline(time.Now().Add(2 * time.Minute))
 			sess := noise.NewSession(st, tx, rx, ch)
+			if ch.Mask == provider.Link && h.opt.Policy != nil {
+				h.opt.Policy.Link(sess, key)
+				return
+			}
+			if ch.Mode == noise.Mesh {
+				return
+			}
 			if ch.Mask == provider.Lossless {
 				service.Lossless(ctx, sess, nc, h.opt.Conf.LosslessPort, true)
 				return
@@ -372,10 +393,13 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 				service.ServeDNS(sess, h.opt.Conf.ResolverPort)
 				return
 			}
-			if err = service.Serve(sess, h.opt.Conf.ServiceDir, key, h.opt.Conf.Trust.Revoked); err != nil {
+			if err = service.Serve(sess, h.opt.Conf.ServiceDir, key, trust.Revoked); err != nil {
 				h.logf("отказ службы %d — %v", sess.Service, err)
 			}
 			return
+		}
+		if h.opt.Policy != nil {
+			defer h.opt.Policy.Track()()
 		}
 		st.Until = ch.Until
 	}

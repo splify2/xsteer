@@ -333,6 +333,9 @@ func (c *Client) warnDrop(cnt *atomic.Uint64, at *atomic.Int64, msg string) {
 }
 
 func (c *Client) logf(f string, a ...any) {
+	if c.opt.Conf != nil && c.opt.Conf.Provider {
+		f, a = "%s", []any{conf.LogText(f, a...)}
+	}
 	if c.opt.Logf != nil {
 		c.opt.Logf(f, a...)
 		return

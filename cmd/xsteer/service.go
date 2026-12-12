@@ -99,7 +99,7 @@ func cmdService(a []string) error {
 	}
 	pub := [32]byte(key.PublicKey().Bytes())
 	if ch.Mode == 1 {
-		fmt.Println("Ключ заявки", conf.KeyEncode(pub))
+		fmt.Printf("Отпечаток заявки %x\n", pub[:6])
 	}
 	nc, s, e := serviceConnect(cfg, sec, ch)
 	if e != nil {

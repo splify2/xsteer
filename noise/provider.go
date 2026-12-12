@@ -15,6 +15,9 @@ import (
 
 const FlagProvider = 0x10
 
+// Mesh — xlink между двумя хабами с проверкой обеих ролей (XS_MESH в steer).
+const Mesh = 4
+
 func (hs *HS) providerFlag() byte {
 	if hs.Provider {
 		return FlagProvider
@@ -34,7 +37,7 @@ func (c Channel) allowed() bool {
 	switch c.Mode {
 	case 0:
 		return c.Mask == provider.Tun || c.Mask == provider.Link || c.Mask == provider.Down || c.Mask == provider.DNS || c.Mask == provider.Lossless
-	case 1:
+	case 1, Mesh:
 		return c.Mask == provider.Link
 	case 2:
 		return c.Mask == provider.Down
@@ -100,8 +103,8 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 	if !c.allowed() {
 		return nil, nil, ErrChannel
 	}
-	if server || c.Mode == 0 {
-		me, e := t.Verify(t.Chain, local, server, c.Mask, now)
+	if server || c.Mode == 0 || c.Mode == Mesh {
+		me, e := t.Verify(t.Chain, local, server || c.Mode == Mesh, c.Mask, now)
 		if e != nil {
 			return nil, nil, e
 		}
@@ -111,8 +114,8 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 	}
 	if server {
 		chain := offer[4+mlkem.EncapsulationKeySize768:]
-		if c.Mode == 0 {
-			c.Peer, e = t.Verify(chain, hs.PeerStatic, false, c.Mask, now)
+		if c.Mode == 0 || c.Mode == Mesh {
+			c.Peer, e = t.Verify(chain, hs.PeerStatic, c.Mode == Mesh, c.Mask, now)
 			if e != nil {
 				return nil, nil, e
 			}
@@ -137,7 +140,7 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 			return nil, nil, e
 		}
 		offer = append([]byte{2, c.Mode, byte(c.Mask >> 8), byte(c.Mask)}, dk.EncapsulationKey().Bytes()...)
-		if c.Mode == 0 {
+		if c.Mode == 0 || c.Mode == Mesh {
 			offer = append(offer, t.Chain...)
 		}
 		if e = sendInner(s, tx, 1, offer); e != nil {

@@ -1,0 +1,631 @@
+package node
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/splify2/xsteer/bootstrap"
+	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/hub"
+	"github.com/splify2/xsteer/invite"
+	"github.com/splify2/xsteer/noise"
+	"github.com/splify2/xsteer/provider"
+)
+
+// Ранее выданные ссылки ведут на прежнюю управляющую. Она передаёт
+// запрос по защищённому xlink без локального расходования приглашения.
+func (n *Node) bootstrapRequest(join bool, b []byte, source string) ([]byte, error) {
+	n.mu.Lock()
+	s := n.data.Network
+	if s.Manager == n.id {
+		n.mu.Unlock()
+		return n.redeemRequest(join, b, source)
+	}
+	m := *s.member(s.Manager)
+	trust, priv := n.trust(&s), n.data.Private
+	n.mu.Unlock()
+	addr, e := netip.ParseAddr(source)
+	if e != nil {
+		return nil, denied
+	}
+	ip := addr.As16()
+	msg := append([]byte{0}, ip[:]...)
+	if join {
+		msg[0] = 1
+	}
+	return meshRPC(m, priv, trust, forward, append(msg, b...))
+}
+
+func (n *Node) redeemRequest(join bool, b []byte, source string) ([]byte, error) {
+	if len(b) < 33 || len(b) > 2048 {
+		return nil, denied
+	}
+	if join {
+		return n.admit(Key(b), b[32:], source)
+	}
+	if len(b) != 64 {
+		return nil, denied
+	}
+	return n.register(Key(b), Key(b[32:]), source)
+}
+
+func (n *Node) join(link, pin string) (s Network, e error) {
+	kind, b, e := invite.Open(link, pin)
+	if e != nil || kind != invite.Join {
+		return s, denied
+	}
+	t, e := invite.ParseTarget(b)
+	if e != nil {
+		return s, e
+	}
+	req, _ := json.Marshal(n.member())
+	raw, e := bootstrap.Post(context.Background(), t, "/v2/join", req, nil)
+	if e != nil || json.Unmarshal(raw, &s) != nil || s.Root != t.Root || s.validate() != nil {
+		return Network{}, denied
+	}
+	return s, nil
+}
+
+func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
+	var m Member
+	if json.Unmarshal(b, &m) != nil || !m.Address.Addr().Is4() || m.Panel.Addr() != m.Address.Addr() || m.Panel.Port() == 0 || m.Address.Port() == 0 {
+		return nil, denied
+	}
+	e := n.change("приглашение ноды", "Добавлена нода · "+m.ID, source, func(s *Network) error {
+		if _, e := s.redeem(raw, true); e != nil {
+			return e
+		}
+		if s.Main != n.id {
+			return n.delegate(s, m)
+		}
+		k, e := n.root()
+		if e != nil {
+			return e
+		}
+		return s.add(m, k)
+	})
+	if e != nil {
+		return nil, e
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	s := n.data.Network
+	// Полный снимок передаётся только после подтверждения ключа хаба в xlink.
+	s.Devices = nil
+	s.Tokens = nil
+	s.Audit = nil
+	s.AuditKey = Key{}
+	s.Revision = 0
+	return json.Marshal(s)
+}
+
+func (n *Node) trust(s *Network) provider.Trust {
+	m := s.member(n.id)
+	leaf, e := (provider.Cert{Role: provider.Hub, Rights: 31, Key: m.Key, Start: be.Uint64(m.Parent[8:]), End: be.Uint64(m.Parent[16:])}).Issue(signing(n.data.Issuer), m.Parent)
+	if e != nil {
+		return provider.Trust{}
+	}
+	t := provider.Trust{Root: s.Root, Chain: leaf}
+	for _, d := range s.Devices {
+		if d.Revoked || s.token(d.Token) == nil || s.token(d.Token).Revoked {
+			t.Revoked = append(t.Revoked, d.Key)
+		}
+	}
+	return t
+}
+func (n *Node) Lookup(key Key) (int, provider.Trust, uint16) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	s := &n.data.Network
+	trust := n.trust(s)
+	if m := s.member(id(key)); m != nil && m.Key == key {
+		return -1, trust, provider.Link
+	}
+	d := s.device(key)
+	if d == nil {
+		return -1, trust, provider.Down
+	}
+	t := s.token(d.Token)
+	if d.Revoked || !t.allows(n.id) {
+		return -1, trust, 0
+	}
+	if len(d.Chain) == 0 {
+		return -1, trust, provider.Link
+	}
+	return d.Slot, trust, t.Rights | provider.Link
+}
+func (n *Node) Link(x *noise.Session, key Key) {
+	f, p, e := x.Read()
+	if e != nil {
+		return
+	}
+	if x.Channel.Mode == 0 {
+		n.deviceLink(x, key, f.Op, f.ID, p)
+		return
+	}
+	if f.ID != 0 {
+		return
+	}
+	if x.Channel.Mode == noise.Mesh {
+		if x.Channel.Peer.Role != provider.Hub {
+			return
+		}
+		n.serveMesh(x, key, f.Op, p)
+		return
+	}
+	if x.Channel.Mode != 1 || f.Op != 1 || len(p) != 0 {
+		return
+	}
+	n.mu.Lock()
+	s := &n.data.Network
+	d := s.device(key)
+	if d == nil || d.Revoked || !s.token(d.Token).allows(n.id) {
+		n.mu.Unlock()
+		return
+	}
+	chain, address := d.Chain, d.address()
+	n.mu.Unlock()
+	if len(chain) == 0 {
+		e = x.Write(2, 0, nil)
+	} else {
+		b := be.AppendUint16(nil, uint16(len(chain)))
+		b = append(b, chain...)
+		e = x.Write(3, 0, append(b, address...))
+	}
+	if e == nil {
+		x.Read()
+	}
+}
+
+const (
+	pull = 32 + iota
+	part
+	finish
+	unchanged
+	refresh
+	signMember
+	forward
+)
+
+type heartbeat struct {
+	Revision uint64
+	Metrics  Metrics
+}
+
+func (n *Node) serveMesh(x *noise.Session, key Key, op byte, p []byte) {
+	if op == forward {
+		if len(p) < 50 || len(p) > 2065 || p[0] > 1 {
+			return
+		}
+		n.mu.Lock()
+		s := n.data.Network
+		m := s.member(id(key))
+		allowed := s.Manager == n.id && m != nil && m.Key == key && m.ID != n.id
+		n.mu.Unlock()
+		if !allowed {
+			return
+		}
+		source := netip.AddrFrom16([16]byte(p[1:])).Unmap().String()
+		if reply, err := n.redeemRequest(p[0] == 1, p[17:], source); err == nil {
+			x.Write(unchanged, 0, reply)
+		}
+		return
+	}
+	if op == refresh || op == signMember {
+		n.mu.Lock()
+		s := n.data.Network
+		m := s.member(s.Manager)
+		ok := m != nil && m.Key == key && s.Manager != n.id
+		n.mu.Unlock()
+		if !ok {
+			return
+		}
+		if op == signMember {
+			n.signMember(x, s, p)
+			return
+		}
+		if len(p) == 0 && n.syncOnce(context.Background()) == nil {
+			x.Write(unchanged, 0, nil)
+		}
+		return
+	}
+	var req heartbeat
+	if op != pull || json.Unmarshal(p, &req) != nil {
+		return
+	}
+	n.mu.Lock()
+	s := &n.data.Network
+	m := s.member(id(key))
+	if m == nil || m.Key != key {
+		n.mu.Unlock()
+		return
+	}
+	req.Metrics.Seen = now()
+	n.stats[m.ID] = req.Metrics
+	if req.Revision == s.Revision {
+		n.mu.Unlock()
+		x.Write(unchanged, 0, nil)
+		return
+	}
+	b, e := json.Marshal(s)
+	n.mu.Unlock()
+	if e != nil {
+		return
+	}
+	for len(b) > 8000 {
+		if x.Write(part, 0, b[:8000]) != nil {
+			return
+		}
+		b = b[8000:]
+	}
+	x.Write(finish, 0, b)
+}
+
+func (n *Node) syncOnce(ctx context.Context) error {
+	n.syncMu.Lock()
+	defer n.syncMu.Unlock()
+	n.mu.Lock()
+	s := &n.data.Network
+	if s.Manager == n.id {
+		n.mu.Unlock()
+		return nil
+	}
+	m := *s.member(s.Manager)
+	req := heartbeat{Revision: s.Revision, Metrics: n.stats[n.id]}
+	trust, priv := n.trust(s), n.data.Private
+	n.mu.Unlock()
+	start := time.Now()
+	nc, e := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", m.Address.String())
+	if e != nil {
+		return e
+	}
+	defer nc.Close()
+	x, e := noise.Connect(nc, priv, m.Key, "", trust, noise.Channel{Mode: noise.Mesh, Mask: provider.Link})
+	if e != nil {
+		return e
+	}
+	defer x.Close()
+	nc.SetDeadline(time.Now().Add(5 * time.Second))
+	b, _ := json.Marshal(req)
+	if e = x.Write(pull, 0, b); e != nil {
+		return e
+	}
+	var data []byte
+	for {
+		f, p, e := x.Read()
+		if e != nil || f.ID != 0 || len(data)+len(p) > 4<<20 {
+			return denied
+		}
+		if f.Op == unchanged && len(data) == 0 && len(p) == 0 {
+			break
+		}
+		if f.Op != part && f.Op != finish {
+			return denied
+		}
+		data = append(data, p...)
+		if f.Op == finish {
+			break
+		}
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	s = &n.data.Network
+	if s.Manager != m.ID || s.Revision != req.Revision {
+		return denied
+	}
+	if len(data) > 0 {
+		var next Network
+		if json.Unmarshal(data, &next) != nil || next.validate() != nil || next.Root != s.Root || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
+			return denied
+		}
+		if e = n.save(next); e != nil {
+			return e
+		}
+	}
+	n.lastSync = time.Now()
+	stats := n.stats[n.id]
+	stats.SyncRTT = int(time.Since(start).Microseconds())
+	n.stats[n.id] = stats
+	n.stats[m.ID] = Metrics{Seen: now(), SyncRTT: stats.SyncRTT}
+	return nil
+}
+
+// Ручное аварийное назначение допустимо только после изоляции старой ноды оператором.
+func (n *Node) promote(target, source string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	s := n.data.Network
+	if target == s.Manager || s.member(target) == nil || s.Manager == n.id || time.Since(n.lastSync) < time.Minute || s.Revision == 0 {
+		return denied
+	}
+	s.Manager = target
+	if target == n.id {
+		s.Revision++
+	} else {
+		s.Revision = 0
+	}
+	s.record("администратор", "Аварийное назначение · "+target, source)
+	return n.save(s)
+}
+
+func (n *Node) hubOptions() hub.Options {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	c := &conf.Conf{Provider: true, Trust: n.trust(&n.data.Network), ListenPort: n.cfg.Hub, ServiceDir: n.path("objects"), Transport: "auto", Addr: 0x0a4d0001, AddrPlen: 24, ResolverPort: n.cfg.Resolver, LosslessPort: n.cfg.Lossless}
+	// Слот не переиспользуется, пока могут жить прежние сессии.
+	for i := range conf.PeersMax {
+		c.Peers = append(c.Peers, conf.Peer{Allowed: []conf.Allowed{{Net: 0x0a4d0002 + uint32(i), Mask: 0xffffffff, Plen: 32}}})
+	}
+	return hub.Options{Conf: c, Sec: &conf.Secrets{Priv: n.data.Private, HasPriv: true}, NoTUN: !n.cfg.TUN, Policy: n, Logf: func(string, ...any) {}}
+}
+func server(h http.Handler) *http.Server {
+	return &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384, ErrorLog: log.New(io.Discard, "", 0)}
+}
+
+func (n *Node) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	failures := make(chan error, 4)
+	https := server(n.web)
+	https.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: n.tls.get}
+	listen, e := net.Listen("tcp", ":"+strconv.Itoa(n.cfg.HTTPS))
+	if e != nil {
+		return e
+	}
+	defer https.Close()
+	go func() { failures <- https.ServeTLS(listen, "", "") }()
+	if n.cfg.Directory != "off" {
+		h := server(n.tls)
+		defer h.Close()
+		httpListen, e := net.Listen("tcp", ":"+strconv.Itoa(n.cfg.HTTP))
+		if e != nil {
+			log.Print("Порт HTTP-01 занят, проверьте настройки ACME")
+		} else {
+			go func() { failures <- h.Serve(httpListen) }()
+		}
+		go n.tls.renew(ctx)
+	}
+	opt := n.hubOptions()
+	opt.ListenerFailed = func(e error) {
+		select {
+		case failures <- e:
+		default:
+		}
+	}
+	go func() { failures <- hub.Run(ctx, opt) }()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	go func() {
+		for {
+			n.syncOnce(ctx)
+			select {
+			case <-ticker.C:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	if pin := n.tls.pin(); pin != (Key{}) {
+		log.Printf("Отпечаток резервного сертификата SHA-256 %x", pin[:])
+	}
+	log.Print("Запущены хаб, bootstrap и панель")
+	select {
+	case <-ctx.Done():
+		return nil
+	case e := <-failures:
+		return e
+	}
+}
+func LoadConfig(dir string) (Config, error) {
+	c := Config{Dir: dir, HTTPS: 443, Hub: 8443, HTTP: 80, Directory: "https://acme-v02.api.letsencrypt.org/directory"}
+	if b, e := os.ReadFile(filepath.Join(dir, "config.json")); e == nil {
+		if json.Unmarshal(b, &c) != nil {
+			return c, errors.New("ошибка config.json")
+		}
+	} else if !errors.Is(e, os.ErrNotExist) {
+		return c, e
+	}
+	for name, v := range map[string]*string{"IP": &c.IP, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
+		if b := os.Getenv("XNODE_" + name); b != "" {
+			*v = b
+		}
+	}
+	for name, v := range map[string]*int{"HTTP": &c.HTTP, "HTTPS": &c.HTTPS, "HUB": &c.Hub, "RESOLVER": &c.Resolver, "LOSSLESS": &c.Lossless} {
+		if b := os.Getenv("XNODE_" + name); b != "" {
+			p, e := strconv.ParseUint(b, 10, 16)
+			if e != nil {
+				return c, fmt.Errorf("неверный порт %s", name)
+			}
+			*v = int(p)
+		}
+	}
+	return c, nil
+}
+
+// Уведомляем доступные узлы сразу после записи. Периодическое чтение
+// подбирает изменения после разрыва связи. Сеть не держит блокировку журнала.
+func (n *Node) notify() {
+	n.mu.Lock()
+	s := n.data.Network
+	trust, priv := n.trust(&s), n.data.Private
+	var online []Member
+	for _, m := range s.Members {
+		if m.ID != n.id && now()-n.stats[m.ID].Seen < 12 {
+			online = append(online, m)
+		}
+	}
+	n.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, m := range online {
+		wg.Go(func() { meshRPC(m, priv, trust, refresh, nil) })
+	}
+	wg.Wait()
+}
+func meshRPC(m Member, priv Key, trust provider.Trust, op byte, msg []byte) ([]byte, error) {
+	nc, e := net.DialTimeout("tcp", m.Address.String(), 2*time.Second)
+	if e != nil {
+		return nil, e
+	}
+	defer nc.Close()
+	timer := time.AfterFunc(5*time.Second, func() { nc.Close() })
+	defer timer.Stop()
+	x, e := noise.Connect(nc, priv, m.Key, "", trust, noise.Channel{Mode: noise.Mesh, Mask: provider.Link})
+	if e != nil {
+		return nil, e
+	}
+	defer x.Close()
+	if e = x.Write(op, 0, msg); e != nil {
+		return nil, e
+	}
+	f, b, e := x.Read()
+	if e != nil || f.ID != 0 || f.Op != unchanged {
+		return nil, denied
+	}
+	return b, nil
+}
+
+// Главная нода подписывает членство по запросу управляющей. Ключ корня остаётся у неё.
+type delegation struct {
+	Member Member
+	Signed []byte
+}
+
+func (n *Node) signMember(x *noise.Session, s Network, b []byte) {
+	var m Member
+	if n.id != s.Main || json.Unmarshal(b, &m) != nil || !m.Address.Addr().Is4() || m.Panel.Addr() != m.Address.Addr() {
+		return
+	}
+	n.mu.Lock()
+	k, e := n.root()
+	n.mu.Unlock()
+	if e != nil {
+		return
+	}
+	s.Members = slices.Clone(s.Members)
+	if m.ID == s.Manager {
+		current := s.member(m.ID)
+		if current.Key != m.Key || current.Panel != m.Panel || current.Address != m.Address || s.replaceIssuer(k, m.Issuer) != nil {
+			return
+		}
+	} else if s.add(m, k) != nil {
+		return
+	}
+	answer, _ := json.Marshal(delegation{*s.member(m.ID), s.Signed})
+	x.Write(unchanged, 0, answer)
+}
+func (n *Node) delegate(s *Network, m Member) error {
+	req, _ := json.Marshal(m)
+	b, e := meshRPC(*s.member(s.Main), n.data.Private, n.trust(s), signMember, req)
+	var d delegation
+	if e != nil || json.Unmarshal(b, &d) != nil || d.Member.Key != m.Key || d.Member.Issuer != m.Issuer || d.Member.Panel != m.Panel || d.Member.Address != m.Address {
+		return denied
+	}
+	if m.ID == s.Manager {
+		*s.member(s.Manager) = d.Member
+	} else {
+		s.Members = append(s.Members, d.Member)
+	}
+	s.Signed = d.Signed
+	return s.validate()
+}
+
+func (n *Node) Track() func() {
+	n.load(1)
+	return func() { n.load(-1) }
+}
+func (n *Node) load(delta int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.active += delta
+	m := n.stats[n.id]
+	m.Load = min(100, 100*n.active/hub.SessTotal)
+	n.stats[n.id] = m
+}
+
+// Отчёт xlink имеет ту же раскладку, что xp_encode в steer. Решение
+// о замедлении принимает отправитель. Хаб показывает последний замер.
+func (n *Node) deviceLink(x *noise.Session, key Key, op byte, channel uint32, p []byte) {
+	n.mu.Lock()
+	s := &n.data.Network
+	d := s.device(key)
+	if d == nil || d.Revoked || !s.token(d.Token).allows(n.id) || s.token(d.Token).Rights&provider.Link == 0 {
+		n.mu.Unlock()
+		return
+	}
+	var out []byte
+	var reply byte
+	switch {
+	case op == 5 && channel == 0 && len(p) == 0:
+		reply = 6
+		for _, k := range n.trust(s).Revoked {
+			out = append(out, k[:]...)
+		}
+	case op == 7 && channel != 0 && len(p) == 72 && be.Uint32(p[40:]) <= 3 && be.Uint32(p[44:]) <= 100 && be.Uint32(p[32:]) <= 1000:
+		reply = 8
+		m := n.stats[n.id]
+		m.Measured = now()
+		m.Rate = int(be.Uint32(p[24:]))
+		m.RTT = int(be.Uint32(p[28:]))
+		m.Loss = int(be.Uint32(p[32:]))
+		m.Slow = int(be.Uint32(p[40:]))
+		m.Confidence = int(be.Uint32(p[44:]))
+		n.stats[n.id] = m
+		out = append(make([]byte, 72), s.Signed...)
+	default:
+		n.mu.Unlock()
+		return
+	}
+	n.mu.Unlock()
+	if x.Write(reply, channel, out) == nil {
+		x.Read()
+	}
+}
+
+// Заменяем только издателя действующей управляющей ноды. Секрет
+// нового издателя не покидает её даже при удалённой подписи.
+func (s *Network) replaceIssuer(k, issuer Key) error {
+	if s.reserved(issuer) {
+		return denied
+	}
+	parent, e := issueParent(k, issuer)
+	if e != nil {
+		return e
+	}
+	m := s.member(s.Manager)
+	m.Issuer, m.Parent = issuer, parent
+	return s.sign(k)
+}
+func (n *Node) rotate(s *Network) error {
+	next := random()
+	m := *s.member(n.id)
+	m.Issuer = verifyKey(next)
+	if s.Main == n.id {
+		k, e := n.root()
+		if e != nil {
+			return e
+		}
+		if e = s.replaceIssuer(k, m.Issuer); e != nil {
+			return e
+		}
+	} else {
+		if e := n.delegate(s, m); e != nil {
+			return e
+		}
+	}
+	n.data.Issuer = next
+	return nil
+}

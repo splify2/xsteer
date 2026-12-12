@@ -72,6 +72,8 @@ type Peer struct {
 
 // Conf — всё, что можно печатать. Секретов здесь нет ни одного.
 type Conf struct {
+	TokenLabel   string
+	SignedNodes  []byte
 	LosslessPort int
 	ResolverPort int
 	ServiceDir   string
@@ -236,6 +238,14 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 
 	for i, rawLine := range raw {
 		lineNo := i + 1
+		if label, ok := strings.CutPrefix(rawLine, "# XToken "); ok && len(label) <= 64 {
+			c.TokenLabel = label
+		}
+		if v, ok := strings.CutPrefix(rawLine, "# XNodesHex "); ok && len(v) <= 936 {
+			if b, e := hex.DecodeString(v); e == nil {
+				c.SignedNodes = b
+			}
+		}
 		line := strings.Trim(rawLine, " \t")
 		if line == "" || line[0] == '#' || line[0] == ';' {
 			continue
