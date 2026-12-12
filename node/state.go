@@ -49,6 +49,7 @@ func (c Config) address(port int) netip.AddrPort {
 }
 
 type Member struct {
+	HasTunnel      bool
 	Name           string
 	Tunnel         [4]byte
 	ID             string
@@ -110,6 +111,8 @@ type local struct {
 	Network                         Network
 }
 type Node struct {
+	packed   *snapshot
+	cached   provider.Trust
 	syncMu   sync.Mutex
 	active   int
 	mu       sync.Mutex
@@ -205,7 +208,7 @@ func (n *Node) root() (k Key, e error) {
 	return Key(b), nil
 }
 func (n *Node) member() Member {
-	return Member{ID: n.id, Key: pub(n.data.Private), Issuer: verifyKey(n.data.Issuer), TLSPublic: verifyKey(n.data.TLSPrivate), Address: n.cfg.address(n.cfg.Hub), Panel: n.cfg.address(n.cfg.HTTPS)}
+	return Member{HasTunnel: n.cfg.TUN, ID: n.id, Key: pub(n.data.Private), Issuer: verifyKey(n.data.Issuer), TLSPublic: verifyKey(n.data.TLSPrivate), Address: n.cfg.address(n.cfg.Hub), Panel: n.cfg.address(n.cfg.HTTPS)}
 }
 func (s *Network) reserved(k Key) bool {
 	if k == (Key{}) || k == s.Root || s.member(id(k)) != nil {
@@ -230,6 +233,13 @@ func (s *Network) add(m Member, k Key) error {
 			return e
 		}
 	}
+	m.Tunnel = [4]byte{}
+	if m.HasTunnel {
+		m.Tunnel = [4]byte{10, 77, 0, 1}
+		if len(s.Members) > 0 {
+			m.Tunnel = [4]byte{10, 76, 1, byte(len(s.Members))}
+		}
+	}
 	e = s.provision(k, &m)
 	if e != nil {
 		return e
@@ -252,6 +262,8 @@ func (n *Node) save(s Network) error {
 	}
 	if e == nil {
 		n.data = d
+		n.packed = nil
+		n.cached = provider.Trust{}
 	}
 	return e
 }
@@ -291,6 +303,9 @@ func (n *Node) commit(actor, action, source string, f func(*Network) error) erro
 		return denied
 	}
 	s := n.data.Network.clone()
+	if err := n.archive(s); err != nil {
+		return err
+	}
 	previous := n.data.Issuer
 	if e := f(&s); e != nil {
 		n.data.Issuer = previous

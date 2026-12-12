@@ -128,6 +128,9 @@ func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 }
 
 func (n *Node) trust(s *Network) provider.Trust {
+	if n.cached.Chain != nil && len(n.cached.Names) == len(s.Members) {
+		return n.cached
+	}
 	m := s.member(n.id)
 	leaf, e := (provider.Cert{Name: m.Name, Role: provider.Hub, Rights: 31, Key: m.Key, Start: be.Uint64(m.Parent[8:]), End: be.Uint64(m.Parent[16:])}).Issue(signing(n.data.Issuer), m.Parent)
 	if e != nil {
@@ -139,6 +142,7 @@ func (n *Node) trust(s *Network) provider.Trust {
 			t.Revoked = append(t.Revoked, d.Key)
 		}
 	}
+	n.cached = t
 	return t
 }
 func (n *Node) Lookup(key Key) (int, provider.Trust, uint16) {
@@ -237,7 +241,7 @@ func (n *Node) Mesh(x *noise.Session, key Key, op byte, p []byte) {
 		}
 		source := netip.AddrFrom16([16]byte(p[1:])).Unmap().String()
 		if reply, err := n.redeemRequest(p[0] == 1, p[17:], source); err == nil {
-			x.Write(unchanged, 0, reply)
+			sendParts(x, reply)
 		}
 		return
 	}
@@ -277,18 +281,15 @@ func (n *Node) Mesh(x *noise.Session, key Key, op byte, p []byte) {
 		x.Write(unchanged, 0, nil)
 		return
 	}
-	b, e := json.Marshal(s)
+	if n.packed == nil {
+		n.packed = &snapshot{}
+	}
+	packed, network := n.packed, *s
 	n.mu.Unlock()
-	if e != nil {
-		return
+	b, e := packed.encode(network)
+	if e == nil {
+		sendParts(x, b)
 	}
-	for len(b) > 8000 {
-		if x.Write(part, 0, b[:8000]) != nil {
-			return
-		}
-		b = b[8000:]
-	}
-	x.Write(finish, 0, b)
 }
 
 func (n *Node) syncOnce(ctx context.Context) error {
@@ -315,26 +316,20 @@ func (n *Node) syncOnce(ctx context.Context) error {
 		return e
 	}
 	defer x.Close()
-	nc.SetDeadline(time.Now().Add(5 * time.Second))
+	nc.SetDeadline(time.Now().Add(90 * time.Second))
 	b, _ := json.Marshal(req)
 	if e = x.Write(pull, 0, b); e != nil {
 		return e
 	}
-	var data []byte
-	for {
-		f, p, e := x.Read()
-		if e != nil || f.ID != 0 || len(data)+len(p) > 4<<20 {
+	data, e := readParts(x, maxSnapshot)
+	if e != nil {
+		return e
+	}
+	var next Network
+	if len(data) > 0 {
+		next, e = unpack(data)
+		if e != nil || next.validate() != nil {
 			return denied
-		}
-		if f.Op == unchanged && len(data) == 0 && len(p) == 0 {
-			break
-		}
-		if f.Op != part && f.Op != finish {
-			return denied
-		}
-		data = append(data, p...)
-		if f.Op == finish {
-			break
 		}
 	}
 	n.mu.Lock()
@@ -344,8 +339,7 @@ func (n *Node) syncOnce(ctx context.Context) error {
 		return denied
 	}
 	if len(data) > 0 {
-		var next Network
-		if json.Unmarshal(data, &next) != nil || next.Domain != s.Domain || next.validate() != nil || !bytes.Equal(next.TLSCA, s.TLSCA) || next.Root != s.Root || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
+		if next.Domain != s.Domain || !bytes.Equal(next.TLSCA, s.TLSCA) || next.Root != s.Root || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
 			return denied
 		}
 		if e = n.save(next); e != nil {
@@ -368,6 +362,9 @@ func (n *Node) promote(target, source string) error {
 	if target == s.Manager || s.member(target) == nil || s.Manager == n.id || time.Since(n.lastSync) < time.Minute || s.Revision == 0 {
 		return denied
 	}
+	if err := n.archive(s); err != nil {
+		return err
+	}
 	s.Manager = target
 	if target == n.id {
 		s.Revision++
@@ -383,6 +380,10 @@ func (n *Node) hubOptions() hub.Options {
 	defer n.mu.Unlock()
 	c := &conf.Conf{Provider: true, TLSCertFile: n.path("hub.pem"), TLSKeyFile: n.path("hub.pem"), Trust: n.trust(&n.data.Network), ListenPort: n.cfg.Hub, ServiceDir: n.path("objects"), Transport: "auto", Addr: 0x0a4d0001, AddrPlen: 15, ResolverPort: n.cfg.Resolver, LosslessPort: n.cfg.Lossless}
 	// Слот не переиспользуется, пока могут жить прежние сессии.
+	if addr := n.data.Network.member(n.id).Tunnel; addr != [4]byte{} {
+		c.Addr = be.Uint32(addr[:])
+	}
+	c.Peers = make([]conf.Peer, 0, hub.DeviceSlots)
 	for i := range hub.DeviceSlots {
 		c.Peers = append(c.Peers, conf.Peer{Allowed: []conf.Allowed{{Net: deviceIP(i), Mask: 0xffffffff, Plen: 32}}})
 	}
@@ -514,11 +515,7 @@ func meshRPC(m Member, ca []byte, priv Key, trust provider.Trust, op byte, msg [
 	if e = x.Write(op, 0, msg); e != nil {
 		return nil, e
 	}
-	f, b, e := x.Read()
-	if e != nil || f.ID != 0 || f.Op != unchanged {
-		return nil, denied
-	}
-	return b, nil
+	return readParts(x, 2<<20)
 }
 
 // Главная нода подписывает членство по запросу управляющей. Ключ корня остаётся у неё.
@@ -548,7 +545,7 @@ func (n *Node) signMember(x *noise.Session, s Network, b []byte) {
 		return
 	}
 	answer, _ := json.Marshal(delegation{*s.member(m.ID), s.Signed})
-	x.Write(unchanged, 0, answer)
+	sendParts(x, answer)
 }
 func (n *Node) delegate(s *Network, m Member) error {
 	req, _ := json.Marshal(m)
@@ -575,7 +572,7 @@ func (n *Node) load(delta int) {
 	defer n.mu.Unlock()
 	n.active += delta
 	m := n.stats[n.id]
-	m.Load = min(100, 100*n.active/hub.SessTotal)
+	m.Load = min(100, 100*n.active/hub.DeviceSlots)
 	n.stats[n.id] = m
 }
 
