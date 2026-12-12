@@ -84,11 +84,11 @@ func TestInterop(t *testing.T) {
 	}
 	for _, proto := range []string{"tcp", "quic"} {
 		for _, side := range []string{"hub", "client"} {
-			for _, fault := range []string{"ok", "dns", "loss", "link", "pending", "down", "foreign", "revoke", "intermediate", "expired"} {
+			for _, fault := range []string{"ok", "dns", "loss", "link", "list", "pending", "down", "foreign", "revoke", "intermediate", "expired"} {
 				if fault == "loss" && proto == "tcp" {
 					continue
 				}
-				if proto == "quic" && fault != "loss" && fault != "ok" && fault != "down" && fault != "link" && fault != "dns" {
+				if proto == "quic" && fault != "loss" && fault != "ok" && fault != "down" && fault != "link" && fault != "list" && fault != "dns" {
 					continue
 				}
 				t.Run(proto+"/"+side+"/"+fault, func(t *testing.T) {
@@ -142,6 +142,13 @@ func TestInterop(t *testing.T) {
 							}
 						}
 					}
+					revoked := [32]byte{18, 7}
+					if fault == "list" {
+						dir = t.TempDir()
+						args = []string{fault, output}
+						ch = noise.Channel{Mask: provider.Link}
+						remote.trust.Revoked = [][32]byte{revoked}
+					}
 					lossPort := 0
 					if fault == "loss" {
 						ch = noise.Channel{Mask: provider.Lossless}
@@ -186,6 +193,10 @@ func TestInterop(t *testing.T) {
 					}
 					cfg := fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = 10.77.0.2/24\nProviderRoot = %s\nCertificate = %x\n", conf.KeyEncode(local.priv), conf.KeyEncode(local.trust.Root), local.trust.Chain)
 					switch fault {
+					case "list":
+						if side == "hub" {
+							cfg += "Revoked = " + conf.KeyEncode(revoked) + "\n"
+						}
 					case "foreign":
 						otherH, otherD := identities(t, 0)
 						remote = otherD
@@ -297,6 +308,11 @@ func TestInterop(t *testing.T) {
 								}
 							} else if fault == "down" {
 								e = service.Download(s, id, output)
+							} else if fault == "list" {
+								keys, err := service.Revocations(s, d.trust)
+								if err != nil || len(keys) != 1 || keys[0] != revoked {
+									t.Fatal("неверный список", keys, err)
+								}
 							} else if ch.Mode == 1 {
 								var chain []byte
 								var addr string
@@ -357,6 +373,12 @@ func TestInterop(t *testing.T) {
 						got, err := os.ReadFile(output)
 						if err != nil || !bytes.Equal(got, data) {
 							t.Fatal("файл не совпал", err, runErr)
+						}
+					}
+					if fault == "list" && side == "client" {
+						got, _, _, err := conf.LoadAny(output, conf.RoleSpoke)
+						if err != nil || len(got.Trust.Revoked) != 1 || got.Trust.Revoked[0] != revoked {
+							t.Fatal("список не обновлён", err)
 						}
 					}
 					if fault == "link" && side == "client" {

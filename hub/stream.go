@@ -372,7 +372,7 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 				service.ServeDNS(sess, h.opt.Conf.ResolverPort)
 				return
 			}
-			if err = service.Serve(sess, h.opt.Conf.ServiceDir, key); err != nil {
+			if err = service.Serve(sess, h.opt.Conf.ServiceDir, key, h.opt.Conf.Trust.Revoked); err != nil {
 				h.logf("отказ службы %d — %v", sess.Service, err)
 			}
 			return

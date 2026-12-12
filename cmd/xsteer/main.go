@@ -50,6 +50,7 @@ func usage() {
     xsteer dns ПРОФИЛЬ ПОРТ          местный UDP для xdns
     xsteer enroll ПРОФИЛЬ НОВЫЙ      зарегистрировать устройство через xlink
     xsteer approve КАТАЛОГ КЛЮЧ ЦЕПОЧКА АДРЕС/ПРЕФИКС
+    xsteer revocations ПРОФИЛЬ НОВЫЙ получить список отзыва через xlink
     xsteer publish КАТАЛОГ ФАЙЛ      опубликовать для xdown
     xsteer fetch ПРОФИЛЬ SHA256 НОВЫЙ  скачать опубликованный файл
     xsteer genkey                    приватный ключ в base64 (на диск не пишет)
@@ -116,7 +117,7 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
-	case "approve", "publish", "fetch", "enroll", "dns", "lossless":
+	case "approve", "publish", "fetch", "enroll", "revocations", "dns", "lossless":
 		err = cmdService(os.Args[1:])
 	case "ca":
 		err = cmdCA(os.Args[2:])

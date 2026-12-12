@@ -21,7 +21,7 @@ import (
 )
 
 func cmdService(a []string) error {
-	usage := errors.New("approve КАТАЛОГ КЛЮЧ ЦЕПОЧКА_HEX АДРЕС/ПРЕФИКС | enroll ПРОФИЛЬ НОВЫЙ_ФАЙЛ | publish КАТАЛОГ ФАЙЛ | fetch ПРОФИЛЬ SHA256 НОВЫЙ_ФАЙЛ")
+	usage := errors.New("approve КАТАЛОГ КЛЮЧ ЦЕПОЧКА_HEX АДРЕС/ПРЕФИКС | enroll ПРОФИЛЬ НОВЫЙ_ФАЙЛ | revocations ПРОФИЛЬ НОВЫЙ_ФАЙЛ | publish КАТАЛОГ ФАЙЛ | fetch ПРОФИЛЬ SHA256 НОВЫЙ_ФАЙЛ")
 	if a[0] == "approve" && len(a) == 5 {
 		key, e := conf.KeyDecode(a[2])
 		if e != nil {
@@ -65,7 +65,7 @@ func cmdService(a []string) error {
 	if a[0] == "dns" && len(a) == 3 {
 		return dnsProxy(a[1], a[2])
 	}
-	if !(a[0] == "enroll" && len(a) == 3 || a[0] == "fetch" && len(a) == 4) {
+	if !((a[0] == "enroll" || a[0] == "revocations") && len(a) == 3 || a[0] == "fetch" && len(a) == 4) {
 		return usage
 	}
 	cfg, sec, _, e := conf.LoadAny(a[1], conf.RoleSpoke)
@@ -77,6 +77,12 @@ func cmdService(a []string) error {
 		return errors.New("требуется ProviderRoot")
 	}
 	ch := noise.Channel{Mask: provider.Link, Mode: 1}
+	if a[0] == "revocations" {
+		if len(cfg.Trust.Chain) == 0 {
+			return provider.ErrCert
+		}
+		ch.Mode = 0
+	}
 	var id [32]byte
 	if a[0] == "fetch" {
 		b, e := hex.DecodeString(a[2])
@@ -104,6 +110,17 @@ func cmdService(a []string) error {
 	nc.SetDeadline(time.Now().Add(2 * time.Minute))
 	if ch.Mode == 2 {
 		return service.Download(s, id, a[3])
+	}
+	if ch.Mode == 0 {
+		cfg.Trust.Revoked, e = service.Revocations(s, cfg.Trust)
+		if e != nil {
+			return e
+		}
+		out, err := conf.Render(cfg, sec)
+		if err != nil {
+			return err
+		}
+		return exclusive(a[2], []byte(out))
 	}
 	chain, setting, e := service.Enroll(s, cfg.Trust, pub, uint64(time.Now().Unix()))
 	if e != nil {

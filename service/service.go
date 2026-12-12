@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -92,7 +93,7 @@ func request(dir string, key [32]byte) error {
 	}
 	return atomicFile(dir, path, []byte(base64.StdEncoding.EncodeToString(key[:])+"\n"))
 }
-func Serve(s *noise.Session, dir string, key [32]byte) error {
+func Serve(s *noise.Session, dir string, key [32]byte, revoked [][32]byte) error {
 	if dir == "" {
 		return noise.ErrChannel
 	}
@@ -103,12 +104,25 @@ func Serve(s *noise.Session, dir string, key [32]byte) error {
 		return noise.ErrChannel
 	}
 	f, p, e := s.Read()
-	if e != nil || f.Op != 1 {
+	if e != nil || (f.Op != 1 && f.Op != 5) {
 		return noise.ErrChannel
 	}
 	switch s.Channel.Mask {
 	case provider.Link:
-		if s.Channel.Mode != 1 || f.ID != 0 || len(p) != 0 {
+		if s.Channel.Mode == 0 {
+			if f.Op != 5 || f.ID != 0 || len(p) != 0 || len(revoked) > 64 {
+				return noise.ErrChannel
+			}
+			out := make([]byte, 0, len(revoked)*32)
+			for _, k := range revoked {
+				out = append(out, k[:]...)
+			}
+			if e = s.Write(6, 0, out); e != nil {
+				return e
+			}
+			break
+		}
+		if f.Op != 1 || s.Channel.Mode != 1 || f.ID != 0 || len(p) != 0 {
 			return noise.ErrChannel
 		}
 		file, _, e := sharedFile(name(dir, key, ".approved"), 512)
@@ -133,7 +147,7 @@ func Serve(s *noise.Session, dir string, key [32]byte) error {
 			}
 		}
 	case provider.Down:
-		if len(p) != 40 {
+		if f.Op != 1 || len(p) != 40 {
 			return noise.ErrChannel
 		}
 		off := binary.BigEndian.Uint64(p[32:])
@@ -173,6 +187,44 @@ func Serve(s *noise.Session, dir string, key [32]byte) error {
 		return noise.ErrChannel
 	}
 	return nil
+}
+
+// Запреты хаба дополняют местный список. Снять прежний запрет хаб не может.
+func mergeRevoked(old [][32]byte, p []byte) ([][32]byte, error) {
+	if len(p)%32 != 0 || len(p) > 64*32 || len(old) > 64 {
+		return nil, noise.ErrChannel
+	}
+	out := slices.Clone(old)
+	for len(p) > 0 {
+		key := [32]byte(p)
+		p = p[32:]
+		if slices.Contains(out, key) {
+			continue
+		}
+		if len(out) == 64 {
+			return nil, noise.ErrChannel
+		}
+		out = append(out, key)
+	}
+	return out, nil
+}
+
+func Revocations(s *noise.Session, t provider.Trust) ([][32]byte, error) {
+	if s.Channel.Mode != 0 || s.Channel.Mask != provider.Link {
+		return nil, noise.ErrChannel
+	}
+	if err := s.Write(5, 0, nil); err != nil {
+		return nil, err
+	}
+	f, p, e := s.Read()
+	if e != nil || f.ID != 0 || f.Op != 6 {
+		return nil, noise.ErrChannel
+	}
+	out, err := mergeRevoked(t.Revoked, p)
+	if err != nil {
+		return nil, err
+	}
+	return out, finish(s, 0)
 }
 
 func Enroll(s *noise.Session, t provider.Trust, key [32]byte, now uint64) ([]byte, string, error) {
