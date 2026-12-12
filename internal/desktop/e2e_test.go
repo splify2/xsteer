@@ -77,15 +77,33 @@ func (s stand) approveIP(t *testing.T, hours int, addr string) {
 	}
 }
 
+// Хаб слушает оба протокола на одном номере. Свободный порт TCP может
+// уже принадлежать UDP или достаться эхо-серверу при подготовке стенда.
+func reservePort(t *testing.T) (int, func()) {
+	t.Helper()
+	for range 32 {
+		tcp, e := net.Listen("tcp", ":0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		port := tcp.Addr().(*net.TCPAddr).Port
+		udp, e := net.ListenPacket("udp", fmt.Sprintf(":%d", port))
+		if e != nil {
+			tcp.Close()
+			continue
+		}
+		release := func() { udp.Close(); tcp.Close() }
+		t.Cleanup(release)
+		return port, release
+	}
+	t.Fatal("нет общего порта TCP и UDP")
+	return 0, nil
+}
+
 func local(t *testing.T, modern bool, options ...func(*conf.Conf)) stand {
 	t.Helper()
-	l, e := net.Listen("tcp4", "127.0.0.1:0")
-	if e != nil {
-		t.Fatal(e)
-	}
-	ep := l.Addr().String()
-	port := l.Addr().(*net.TCPAddr).Port
-	defer l.Close()
+	port, release := reservePort(t)
+	ep := fmt.Sprintf("127.0.0.1:%d", port)
 	root, ca, e := ed25519.GenerateKey(rand.Reader)
 	if e != nil {
 		t.Fatal(e)
@@ -149,11 +167,14 @@ func local(t *testing.T, modern bool, options ...func(*conf.Conf)) stand {
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	ready := make(chan struct{}, 2)
-	l.Close()
+	failed := make(chan string, 2)
+	release()
 	go func() {
 		done <- hub.Run(ctx, hub.Options{Conf: cfg, Sec: secret, NoTUN: true, StreamOnly: true, StreamPort: port, Logf: func(f string, a ...any) {
 			if strings.HasPrefix(f, "слушаю ") {
 				ready <- struct{}{}
+			} else if strings.HasPrefix(f, "слушатель ") {
+				failed <- fmt.Sprintf(f, a...)
 			}
 		}})
 	}()
@@ -170,6 +191,8 @@ func local(t *testing.T, modern bool, options ...func(*conf.Conf)) stand {
 	for range count {
 		select {
 		case <-ready:
+		case message := <-failed:
+			t.Fatal(message)
 		case <-time.After(4 * time.Second):
 			t.Fatal("хаб не запустился")
 		}
@@ -309,12 +332,9 @@ func TestВсеСлужбы(t *testing.T) {
 
 func TestПроксиDNS(t *testing.T) {
 	p := local(t, true).register(t)
-	l, e := net.ListenPacket("udp4", "127.0.0.1:0")
-	if e != nil {
-		t.Fatal(e)
-	}
-	addr := l.LocalAddr().String()
-	l.Close()
+	port, release := reservePort(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	release()
 	closeDNS, e := StartDNS(t.Context(), p, nil, addr)
 	if e != nil {
 		t.Fatal(e)
