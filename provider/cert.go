@@ -29,6 +29,8 @@ const (
 )
 
 type Trust struct {
+	Previous      [32]byte
+	PreviousUntil uint64
 	// Blocked принадлежит опубликованному снимку управляемой сети.
 	Blocked map[[32]byte]bool
 	Names   map[[32]byte]string
@@ -114,9 +116,25 @@ func (c Cert) signedBy(k [32]byte, b []byte) bool {
 }
 
 func (t Trust) Verify(chain []byte, key [32]byte, hub bool, need uint16, now uint64) (Cert, error) {
+	leaf, err := t.verify(chain, key, hub, need, now)
+	if err != nil && now < t.PreviousUntil && t.Previous != [32]byte{} {
+		t.Root = t.Previous
+		leaf, err = t.verify(chain, key, hub, need, now)
+		if err == nil {
+			leaf.End = min(leaf.End, t.PreviousUntil)
+		}
+	}
+	return leaf, err
+}
+func (t Trust) verify(chain []byte, key [32]byte, hub bool, need uint16, now uint64) (Cert, error) {
 	certs, e := ParseChain(chain)
 	if e != nil || t.Root == [32]byte{} || t.IsRevoked(t.Root) {
 		return Cert{}, ErrCert
+	}
+	// Уже закреплённый новый корень проверяет цепочку от своего ключа.
+	if len(certs) > 1 && certs[0].Role == Cross && certs[0].Key == t.Root {
+		chain = chain[Size+len(certs[0].Name):]
+		certs = certs[1:]
 	}
 	p := Cert{Key: t.Root, End: ^uint64(0), Rights: 0xffff}
 	for _, c := range certs {

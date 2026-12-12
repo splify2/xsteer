@@ -102,6 +102,7 @@ func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 			return e
 		}
 		m.Name = t.NodeName
+		m.Disabled, m.Port, m.Load, m.LinkKbps, m.Override = false, 0, 0, 0, 0
 		if s.Main != n.id {
 			return n.delegate(s, m)
 		}
@@ -109,7 +110,7 @@ func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 		if e != nil {
 			return e
 		}
-		return s.add(m, k)
+		return s.add(m, k, n.tlsSigner())
 	})
 	if e != nil {
 		return nil, e
@@ -128,15 +129,32 @@ func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 }
 
 func (n *Node) trust(s *Network) provider.Trust {
-	if n.cached.Chain != nil && len(n.cached.Names) == len(s.Members) {
+	if now() < n.renewAt && n.cached.Chain != nil && len(n.cached.Names) == len(s.Members) {
 		return n.cached
 	}
 	m := s.member(n.id)
-	leaf, e := (provider.Cert{Name: m.Name, Role: provider.Hub, Rights: 31, Key: m.Key, Start: be.Uint64(m.Parent[8:]), End: be.Uint64(m.Parent[16:])}).Issue(signing(n.data.Issuer), m.Parent)
+	parent := m.Parent
+	cross := s.cross()
+	if cross != nil {
+		parent = m.Bridge
+	}
+	if len(parent) < provider.Size {
+		return provider.Trust{}
+	}
+	end := min(be.Uint64(parent[16:]), uint64(time.Now().Add(provider.HubTTL).Unix()))
+	start := max(be.Uint64(parent[8:]), uint64(now()-300))
+	leaf, e := (provider.Cert{Name: m.Name, Role: provider.Hub, Rights: 31, Key: m.Key, Start: start, End: end}).Issue(signing(n.data.Issuer), parent)
 	if e != nil {
 		return provider.Trust{}
 	}
 	t := provider.Trust{Root: s.Root, Chain: leaf, Names: s.index.names, Blocked: s.index.blocked}
+	n.renewAt = int64(end) - int64(provider.HubRenew/time.Second)
+	if cross != nil {
+		t.Previous = s.Previous
+		t.PreviousUntil = be.Uint64(cross[16:])
+		t.Chain = append(slices.Clone(cross), leaf...)
+		n.renewAt = int64(end)
+	}
 	n.cached = t
 	return t
 }
@@ -171,6 +189,12 @@ func (n *Node) Link(x *noise.Session, key Key) {
 		return
 	}
 	if f.ID != 0 {
+		return
+	}
+	if x.Channel.Mode == 1 && f.Op == xlink.UpdateOp && len(p) == 0 {
+		if b := n.update(key); len(b) > 0 && sendParts(x, b) == nil {
+			x.Read()
+		}
 		return
 	}
 	if x.Channel.Mode != 1 || f.Op != 1 || len(p) != 0 {
@@ -209,6 +233,7 @@ const (
 )
 
 type heartbeat struct {
+	WantCRL  bool
 	Revision uint64
 	Metrics  Metrics
 }
@@ -245,13 +270,17 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 		}
 		return
 	}
-	if op == refresh || op == signMember || op == signTLS {
+	if op == refresh || op == signMember || op == signTLS || op == signDirectory {
 		n.mu.Lock()
 		s := n.data.Network
 		m := s.member(s.Manager)
 		ok := m != nil && m.Key == key && s.Manager != n.id
 		n.mu.Unlock()
 		if !ok {
+			return
+		}
+		if op == signDirectory {
+			n.signDirectory(x, s, p)
 			return
 		}
 		if op == signTLS {
@@ -283,6 +312,14 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 	req.Metrics.Seen = now()
 	n.stats[m.ID] = req.Metrics
 	if req.Revision == s.Revision {
+		if req.WantCRL && s.Manager == n.id {
+			raw := n.revocations(s)
+			n.mu.Unlock()
+			if len(raw) > 0 {
+				sendParts(x, raw)
+			}
+			return
+		}
 		n.mu.Unlock()
 		x.Write(unchanged, 0, nil)
 		return
@@ -308,7 +345,7 @@ func (n *Node) syncOnce(ctx context.Context) error {
 		return nil
 	}
 	m := *s.member(s.Manager)
-	req := heartbeat{Revision: s.Revision, Metrics: n.stats[n.id]}
+	req := heartbeat{WantCRL: len(n.crl) < 22 || be.Uint64(n.crl[4:])+60 <= uint64(now()), Revision: s.Revision, Metrics: n.stats[n.id]}
 	trust, priv, ca := n.trust(s), n.data.Private, s.TLSCA
 	n.mu.Unlock()
 	start := time.Now()
@@ -331,6 +368,17 @@ func (n *Node) syncOnce(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
+	if len(data) >= 4 && string(data[:4]) == "XSR2" {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		s = &n.data.Network
+		if !req.WantCRL || s.Manager != m.ID || !validList(s, data) {
+			return denied
+		}
+		n.crl = data
+		n.lastSync = time.Now()
+		return nil
+	}
 	var next Network
 	if len(data) > 0 {
 		next, e = unpack(data)
@@ -345,7 +393,7 @@ func (n *Node) syncOnce(ctx context.Context) error {
 		return denied
 	}
 	if len(data) > 0 {
-		if next.Pool != s.Pool || next.Domain != s.Domain || !bytes.Equal(next.TLSCA, s.TLSCA) || next.Root != s.Root || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
+		if next.Pool != s.Pool || next.Domain != s.Domain || !bytes.Equal(next.TLSCA, s.TLSCA) || !s.acceptRoot(&next) || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
 			return denied
 		}
 		if e = n.save(next); e != nil {
@@ -450,6 +498,7 @@ func (n *Node) Run(ctx context.Context) error {
 	hubDone := make(chan struct{})
 	go func() { defer close(hubDone); failures <- hub.Run(ctx, opt) }()
 	defer func() { cancel(); <-hubDone }()
+	go n.maintain(ctx)
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	go func() {
@@ -546,6 +595,7 @@ func meshRPC(m Member, ca []byte, priv Key, trust provider.Trust, op byte, msg [
 
 // Главная нода подписывает членство по запросу управляющей. Ключ корня остаётся у неё.
 type delegation struct {
+	Roster []byte
 	Member Member
 	Signed []byte
 }
@@ -567,10 +617,10 @@ func (n *Node) signMember(x *noise.Session, s Network, b []byte) {
 		if current.Name != m.Name || current.Key != m.Key || current.Panel != m.Panel || current.Address != m.Address || s.replaceIssuer(k, m.Issuer) != nil {
 			return
 		}
-	} else if s.add(m, k) != nil {
+	} else if s.add(m, k, n.tlsSigner()) != nil {
 		return
 	}
-	answer, _ := json.Marshal(delegation{*s.member(m.ID), s.Signed})
+	answer, _ := json.Marshal(delegation{s.Roster, *s.member(m.ID), s.Signed})
 	sendParts(x, answer)
 }
 func (n *Node) delegate(s *Network, m Member) error {
@@ -585,7 +635,7 @@ func (n *Node) delegate(s *Network, m Member) error {
 	} else {
 		s.Members = append(s.Members, d.Member)
 	}
-	s.Signed = d.Signed
+	s.Signed, s.Roster = d.Signed, d.Roster
 	return s.validate()
 }
 
@@ -606,7 +656,8 @@ func (n *Node) load(slot, delta int) {
 	default:
 	}
 	m := n.stats[n.id]
-	m.Load = min(100, 100*n.active/hub.DeviceSlots)
+	m.Connections = n.active
+	m.Load = min(100, (100*n.active+n.data.Network.capacity()-1)/n.data.Network.capacity())
 	n.stats[n.id] = m
 }
 
@@ -678,7 +729,10 @@ func (s *Network) replaceIssuer(k, issuer Key) error {
 	if s.reserved(issuer) {
 		return denied
 	}
-	parent, e := issueParent(k, issuer, s.Domain)
+	if s.cross() != nil {
+		return denied
+	}
+	parent, e := issueParent(k, issuer, s.Domain, s.RootUntil)
 	if e != nil {
 		return e
 	}

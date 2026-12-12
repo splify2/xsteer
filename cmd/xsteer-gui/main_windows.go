@@ -255,6 +255,13 @@ func (a *app) display(st desktop.Status, err error) {
 	a.online = err == nil
 	if err == nil {
 		a.state = st
+		if st.Credentials != nil && st.Active && (old.Credentials == nil || !bytes.Equal(old.Credentials.Chain, st.Credentials.Chain) || !bytes.Equal(old.Credentials.Nodes, st.Credentials.Nodes)) {
+			if p, ok := a.selected(); ok {
+				if next, e := p.UpdateCredentials(*st.Credentials); e == nil {
+					a.replace(next)
+				}
+			}
+		}
 	}
 	word := "Отключено"
 	color := walk.RGB(70, 80, 98)

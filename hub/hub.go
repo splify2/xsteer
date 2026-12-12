@@ -258,14 +258,15 @@ func (h *Hub) slots(i int) *sessionRow {
 }
 
 type Hub struct {
-	extra   []sessionRow
-	trust   *conf.TrustStore
-	carrier transport.Server
-	paths   pathState
-	opt     Options
-	router  *route.Router
-	dev     []tun.Device
-	guard   *link.Guard
+	connections [DeviceSlots]atomic.Int32
+	extra       []sessionRow
+	trust       *conf.TrustStore
+	carrier     transport.Server
+	paths       pathState
+	opt         Options
+	router      *route.Router
+	dev         []tun.Device
+	guard       *link.Guard
 
 	// peerSess — сессии пира: по одной на каждое его соединение. Номер соединения пир называет в
 	// ПОДПИСАННОЙ части рукопожатия, поэтому место в наборе определяет он, а не порядок прихода —
@@ -891,4 +892,13 @@ func shareDevs(devs []tun.Device) []tun.Device {
 		out[i] = &devShared{Device: d}
 	}
 	return out
+}
+
+func (h *Hub) reserve(peer int) bool {
+	count := &h.connections[peer]
+	if count.Add(1) > wire.ConnsMax {
+		count.Add(-1)
+		return false
+	}
+	return true
 }
