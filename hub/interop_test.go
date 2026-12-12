@@ -526,6 +526,8 @@ func TestInteropNamedDNS(t *testing.T) {
 			nc.SetDeadline(time.Now().Add(4 * time.Second))
 			for _, test := range []struct{ first, kind byte }{{'a', 1}, {'a', 28}, {'z', 1}} {
 				q := []byte{12, 34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2, test.first, 'a', 3, 'l', 'a', 'b', 3, 'x', 's', 't', 0, 0, test.kind, 0, 1}
+				q[11] = 1
+				q = append(q, 0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0)
 				want := service.LocalDNS(q, func() xlink.Directory { return list })
 				got, e := service.Query(s, q)
 				if e != nil || !bytes.Equal(got, want) {

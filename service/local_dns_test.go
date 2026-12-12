@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"github.com/splify2/xsteer/xlink"
 	"net/netip"
 	"testing"
@@ -17,6 +18,11 @@ func TestLocalZone(t *testing.T) {
 		if !Answer(q, r) || r[7] != count || r[3] != 0 {
 			t.Fatal(typ, r)
 		}
+	}
+	edns := append(bytes.Clone(q), 0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0)
+	edns[11] = 1
+	if r := LocalDNS(edns, d); !Answer(edns, r) || r[10] != 0 || r[11] != 0 {
+		t.Fatal("неверный счётчик EDNS")
 	}
 	q[13] = 'X'
 	if r := LocalDNS(q, d); r == nil || r[3] != 3 {

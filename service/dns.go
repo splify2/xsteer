@@ -176,6 +176,8 @@ func LocalDNS(q []byte, directory func() xlink.Directory) []byte {
 		return nil
 	}
 	r := bytes.Clone(q[:end])
+	// Ответ содержит только вопрос и локальные записи, без дополнительного OPT.
+	r[10], r[11] = 0, 0
 	r[2] = 0x84 | q[2]&1
 	r[3] = 3
 	if bad || directory == nil {
