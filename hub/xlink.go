@@ -150,6 +150,7 @@ func (h *Hub) pathLoop(ctx context.Context) {
 			next = now.Add(time.Minute)
 			trust := h.pathTrust()
 			d, _ := h.directory(trust)
+			d.Bind(&trust)
 			if len(d.Nodes) == 0 {
 				continue
 			}
@@ -223,12 +224,12 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 		_ = xlink.ServeProbe(s, local)
 		return
 	}
-	if nested || f.Op != xlink.RelayOp || len(p) != 32 || s.Channel.Peer.Rights&provider.Tun == 0 {
+	if nested || f.Op != xlink.RelayOp || len(p) < 32 || s.Channel.Peer.Rights&provider.Tun == 0 {
 		return
 	}
 	exit := [32]byte(p)
 	target, ok := d.Find(exit)
-	if !ok {
+	if !ok || string(p[32:]) != target.Name {
 		return
 	}
 	me, err := trust.Local(h.opt.Sec.Priv, true, provider.Tun|provider.Link, uint64(time.Now().Unix()))
@@ -263,7 +264,7 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 	}
 	defer session.Close()
 	upstream.SetDeadline(time.Now().Add(5 * time.Second))
-	if xlink.Open(session, exit) != nil || s.Write(xlink.ReadyOp, 0, nil) != nil {
+	if xlink.OpenNamed(session, exit, target.Name) != nil || s.Write(xlink.ReadyOp, 0, nil) != nil {
 		return
 	}
 	until := time.Unix(int64(min(s.Channel.Until, session.Channel.Until, d.End)), 0)
@@ -308,7 +309,7 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 		_, list := h.directory(h.pathTrust())
 		b = append(b, xlink.UpdateDirectory(list, h.paths.links.Snapshot())...)
 	}
-	return s.tx.WriteLink(s.st, xlink.ReplyOp, id, b)
+	return xlink.SendReport(b, func(op byte, p []byte) error { return s.tx.WriteLink(s.st, op, id, p) })
 }
 func readReport(b []byte) (xlink.Report, uint32, error) {
 	f, p, e := wire.ParseFrame(b, 2)

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/splify2/xsteer/noise"
+	"github.com/splify2/xsteer/xlink"
 )
 
 // Только стандартный запрос с одним вопросом IN без сжатия имени.
@@ -36,7 +37,10 @@ func Answer(q, r []byte) bool {
 	return n != 0 && len(r) >= n && len(r) <= 4096 && r[2]&0xf8 == 0x80 && bytes.Equal(q[:2], r[:2]) && bytes.Equal(q[4:6], r[4:6]) && bytes.Equal(q[12:n], r[12:n])
 }
 func ServeDNS(s *noise.Session, port int) error {
-	if port <= 0 || s.Channel.Mode != 0 {
+	return ServeZone(s, port, nil)
+}
+func ServeZone(s *noise.Session, port int, directory func() xlink.Directory) error {
+	if s.Channel.Mode != 0 {
 		return noise.ErrChannel
 	}
 	select {
@@ -45,11 +49,12 @@ func ServeDNS(s *noise.Session, port int) error {
 	default:
 		return noise.ErrChannel
 	}
-	sock, e := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
-	if e != nil {
-		return e
-	}
-	defer sock.Close()
+	var sock *net.UDPConn
+	defer func() {
+		if sock != nil {
+			sock.Close()
+		}
+	}()
 	var buf [4097]byte
 	for i := 0; i < 256; i++ {
 		f, q, e := s.Read()
@@ -58,6 +63,21 @@ func ServeDNS(s *noise.Session, port int) error {
 		}
 		if f.Op != 1 || Question(q) == 0 {
 			return noise.ErrChannel
+		}
+		if answer := ZoneAnswer(q, directory); answer != nil {
+			if e = s.Write(2, f.ID, answer); e != nil {
+				return e
+			}
+			continue
+		}
+		if port <= 0 {
+			return noise.ErrChannel
+		}
+		if sock == nil {
+			sock, e = net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+			if e != nil {
+				return e
+			}
 		}
 		sock.SetDeadline(time.Now().Add(2 * time.Second))
 		if _, e = sock.Write(q); e != nil {

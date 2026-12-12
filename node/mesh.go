@@ -644,7 +644,14 @@ func (n *Node) deviceLink(x *noise.Session, key Key, op byte, channel uint32, p 
 		return
 	}
 	n.mu.Unlock()
-	if x.Write(reply, channel, out) == nil {
+	send := func(op byte, b []byte) error { return x.Write(op, channel, b) }
+	var err error
+	if reply == xlink.ReplyOp {
+		err = xlink.SendReport(out, send)
+	} else {
+		err = send(reply, out)
+	}
+	if err == nil {
 		x.Read()
 	}
 }

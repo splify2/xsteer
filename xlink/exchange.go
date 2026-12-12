@@ -42,7 +42,7 @@ func (d Dialer) Dial(ctx context.Context, p Path) (net.Conn, error) {
 		s, err := noise.Connect(nc, d.Priv, p.Key, d.SNI, d.Trust, noise.Channel{Mode: noise.ProbeMode, Mask: provider.Link})
 		if err == nil {
 			nc.SetDeadline(time.Now().Add(4 * time.Second))
-			err = Open(s, d.Exit)
+			err = OpenNamed(s, d.Exit, d.Trust.Names[d.Exit])
 			s.Close()
 		}
 		if !stop() || err != nil {
@@ -57,7 +57,10 @@ func (d Dialer) Dial(ctx context.Context, p Path) (net.Conn, error) {
 // Смена протокола синхронна. Первый байт нового IK отправляется только
 // после ответа, поэтому он не теряется в буфере предыдущего читателя.
 func Open(s *noise.Session, exit [32]byte) error {
-	if e := s.Write(RelayOp, 0, exit[:]); e != nil {
+	return OpenNamed(s, exit, "")
+}
+func OpenNamed(s *noise.Session, exit [32]byte, name string) error {
+	if e := s.Write(RelayOp, 0, append(exit[:], name...)); e != nil {
 		return e
 	}
 	return expect(s, ReadyOp, 0, 0)
@@ -170,4 +173,18 @@ func Limit(kbps uint32, brutal uint64) uint32 {
 		}
 	}
 	return kbps
+}
+
+// Полные части каталога предшествуют завершающему ответу с замерами.
+const DirectoryPart = 14
+const PartSize = 8000
+
+func SendReport(b []byte, send func(byte, []byte) error) error {
+	for len(b) > PartSize {
+		if e := send(DirectoryPart, b[:PartSize]); e != nil {
+			return e
+		}
+		b = b[PartSize:]
+	}
+	return send(ReplyOp, b)
 }

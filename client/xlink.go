@@ -56,6 +56,8 @@ type monitor struct {
 	sent     atomic.Uint64
 	report   atomic.Pointer[xlink.Report]
 	lastID   uint32
+	partial  []byte
+	partID   uint32
 	requests chan search
 }
 type search struct {
@@ -87,7 +89,19 @@ func (m *monitor) send() error {
 }
 func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	f, b, e := wire.ParseFrame(pt, 2)
-	if e != nil || f.Op != xlink.ReplyOp || f.ID <= m.lastID || f.ID > m.seq.Load() || len(b) < xlink.ReportSize || m.current.st.Expired() {
+	if e != nil || f.ID <= m.lastID || f.ID > m.seq.Load() || m.current.st.Expired() || len(m.partial) != 0 && m.partID != f.ID || len(m.partial)+len(b) > xlink.DirectoryMax+xlink.ReportSize {
+		return noise.ErrChannel
+	}
+	if f.Op == xlink.DirectoryPart && len(b) == xlink.PartSize {
+		m.partID = f.ID
+		m.partial = append(m.partial, b...)
+		return nil
+	}
+	if m.partial != nil {
+		b = append(m.partial, b...)
+		m.partial = nil
+	}
+	if f.Op != xlink.ReplyOp || len(b) < xlink.ReportSize {
 		return noise.ErrChannel
 	}
 	sent, received := m.current.packets.Bytes()
@@ -100,7 +114,8 @@ func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	if len(b) > xlink.ReportSize {
 		trust, _ := c.trust.Snapshot()
 		list, e := xlink.ReadDirectory(b[xlink.ReportSize:], trust, uint64(now.Unix()))
-		if e == nil && list.Start >= m.list.Start {
+		home, ok := list.Find(m.home.Key)
+		if e == nil && list.Start >= m.list.Start && (trust.Names == nil || ok && home.Name == trust.Names[m.home.Key]) {
 			m.list = list
 		}
 	}
@@ -216,6 +231,7 @@ func (c *Client) change(ctx context.Context, m *monitor, ready chan<- *prepared)
 			if c.opt.KillSwitch || c.opt.FixedEndpoint {
 				req.list = xlink.Directory{}
 			}
+			req.list.Bind(&dial.Trust)
 			paths := candidates(cur.path, m.home, req.list, uint64(now.Unix()), round)
 			if !back && len(req.list.Nodes) > 0 {
 				round++
