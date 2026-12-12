@@ -133,3 +133,20 @@ func TestНесколькоНод(t *testing.T) {
 		}
 	}
 }
+
+func TestРежимыПриложений(t *testing.T) {
+	for _, p := range []Policy{{Mode: "other"}, {Mode: "only"}, {Mode: "except", Apps: []string{"a.exe"}, Full: true}, {Children: true, Routes: "10.0.0.0/8"}, {Mode: "only", Apps: []string{"x.exe"}, Routes: "10.0.0.0/8"}, {Apps: []string{"app.exe"}}} {
+		if _, err := p.Prefixes(); err == nil {
+			t.Error(p)
+		}
+	}
+	for _, mode := range []string{"only", "except"} {
+		var p Policy
+		if e := json.Unmarshal([]byte(`{"Mode":"`+mode+`","Apps":["a.exe"],"Children":true}`), &p); e != nil {
+			t.Fatal(e)
+		}
+		if routes, e := p.Prefixes(); e != nil || len(routes) != 0 {
+			t.Fatal(routes, e)
+		}
+	}
+}

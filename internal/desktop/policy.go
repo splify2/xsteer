@@ -7,12 +7,16 @@ import (
 	"strings"
 
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/internal/appvpn"
 )
 
 type Policy struct {
 	Full, Kill bool
 	Routes     string
 	Apps       []string
+	// Пустой режим сохраняет прежний смысл Apps (SOCKS).
+	Mode     appvpn.Mode `json:",omitempty"`
+	Children bool        `json:",omitempty"`
 }
 
 func DefaultPolicy(c *conf.Conf) Policy {
@@ -31,13 +35,31 @@ func DefaultPolicy(c *conf.Conf) Policy {
 }
 
 func (p Policy) Prefixes() ([]string, error) {
-	if len(p.Apps) > 16 || p.Full && len(p.Apps) > 0 {
-		return nil, errors.New("выберите полный туннель или приложения")
+	if p.Mode != "" && p.Mode != appvpn.Only && p.Mode != appvpn.Except {
+		return nil, errors.New("неизвестный режим туннеля")
+	}
+	if len(p.Apps) > 16 {
+		return nil, errors.New("допустимо до 16 приложений")
+	}
+	if p.Full && (len(p.Apps) > 0 || p.Mode != "") || p.Children && p.Mode == "" {
+		return nil, errors.New("проверьте режим туннеля и список приложений")
 	}
 	for _, path := range p.Apps {
-		if len(path) < 8 || len(path) > 512 || !(path[0] >= 'A' && path[0] <= 'Z' || path[0] >= 'a' && path[0] <= 'z') || path[1:3] != ":\\" || !strings.HasSuffix(strings.ToLower(path), ".exe") || strings.ContainsAny(path[2:], ":\x00\n\r/") || strings.Contains(path, "..") {
-			return nil, errors.New("нужен локальный путь к EXE")
+		if !appvpn.ValidEXE(path, p.Mode != "") {
+			if p.Mode != "" {
+				return nil, errors.New("укажите локальный путь или имя с расширением .exe")
+			}
+			return nil, errors.New("для SOCKS нужен локальный путь к EXE")
 		}
+	}
+	if p.Mode != "" {
+		if len(p.Apps) == 0 {
+			return nil, errors.New("добавьте хотя бы одно приложение")
+		}
+		if strings.TrimSpace(p.Routes) != "" {
+			return nil, errors.New("подсети и прозрачный режим несовместимы")
+		}
+		return nil, nil
 	}
 	if p.Full {
 		return []string{"0.0.0.0/0"}, nil

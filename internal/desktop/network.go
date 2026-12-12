@@ -184,6 +184,10 @@ func (p Profile) TunnelConfig() (*conf.Conf, *conf.Secrets, error) {
 	if e != nil {
 		return nil, nil, e
 	}
+	if p.Policy.Mode != "" && !c.Provider {
+		s.Wipe()
+		return nil, nil, errors.New("для прозрачного режима нужен xsteer 2 с xdns. Выберите SOCKS5")
+	}
 	if c.Provider {
 		if _, e = c.Trust.Local(s.Priv, false, provider.Tun|provider.DNS, uint64(time.Now().Unix())); e != nil {
 			s.Wipe()
