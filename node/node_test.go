@@ -203,6 +203,17 @@ func TestNode(t *testing.T) {
 					t.Fatal("нет метки в профиле steer")
 				}
 				checkPackets(t, n, profile, file)
+				quic, err := os.ReadFile(file)
+				if err != nil || !bytes.Contains(quic, []byte("Transport = quic")) {
+					t.Fatal("нет транспорта в профиле C")
+				}
+				tcp := bytes.Replace(quic, []byte("Transport = quic"), []byte("Transport = tcp"), 1)
+				if err = os.WriteFile(file+".tcp", tcp, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if b, err := exec.Command(cli, "xsteer-revocations", file+".tcp", file+".tcpsync").CombinedOutput(); err != nil {
+					t.Fatalf("steer TCP %v %s", err, b)
+				}
 				cmd = exec.Command(cli, "xsteer-link", file)
 				cmd.Env = append(os.Environ(), "XSTEER_PIN=74825916")
 				fromC, e := cmd.Output()
@@ -752,8 +763,24 @@ func TestBootstrapBeforeACME(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cLink, err := n.issue(g, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	pin := n.tls.pin()
 	root := pebble(t, n)
+	if cli := os.Getenv("STEER_XNODE_TEST"); cli != "" {
+		path := filepath.Join(t.TempDir(), "ca.pem")
+		if err = os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(cli, "xsteer-bootstrap", path+".conf")
+		cmd.Stdin = strings.NewReader(cLink + "\n")
+		cmd.Env = append(os.Environ(), "XSTEER_CA_FILE="+path)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("bootstrap steer после ACME %v %s", err, out)
+		}
+	}
 	if pin == (Key{}) || n.tls.pin() != (Key{}) {
 		t.Fatal("не произошла смена сертификата")
 	}
