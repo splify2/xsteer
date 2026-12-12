@@ -1,0 +1,178 @@
+package appvpn
+
+import (
+	"net/netip"
+	"sync"
+	"time"
+)
+
+// Stamp — счётчик производительности Windows. События двух слоёв
+// доходят независимо, старое закрытие не должно затереть новый сокет.
+type Event struct {
+	Key
+	PID      uint32
+	Endpoint uint64
+	Stamp    int64
+	Closed   bool
+}
+type flow struct {
+	pid      uint32
+	endpoint uint64
+	stamp    int64
+	action   Action
+	last     time.Time
+	iface    Interface
+	port     uint16
+}
+
+type Table struct {
+	mu      sync.Mutex
+	addr    netip.Addr
+	flows   map[Key]flow
+	reverse map[Key]Key
+	next    uint16
+	limit   int
+}
+
+func NewTable(addr netip.Addr) *Table {
+	return &Table{addr: addr, flows: make(map[Key]flow), reverse: make(map[Key]Key), next: 1024, limit: 65536}
+}
+func (t *Table) translated(k Key, port uint16) Key {
+	k.Local = netip.AddrPortFrom(t.addr, port)
+	return k
+}
+func (t *Table) forget(k Key, f flow) {
+	if f.port != 0 {
+		delete(t.reverse, t.translated(k, f.port))
+	}
+	delete(t.flows, k)
+}
+
+func (t *Table) Observe(e Event, action Action, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	k := e.Key
+	f, ok := t.flows[k]
+	if ok && f.stamp > e.Stamp {
+		return
+	}
+	if e.Closed {
+		if ok && (f.pid != e.PID || f.endpoint != 0 && e.Endpoint != 0 && f.endpoint != e.Endpoint) {
+			return
+		}
+		// Сохраняем метку закрытия до запоздавшего события другого слоя.
+		action = Drop
+	}
+	if !ok && len(t.flows) >= t.limit {
+		return
+	}
+	if f.pid != e.PID || f.action != action || f.endpoint != e.Endpoint && f.endpoint != 0 {
+		t.forget(k, f)
+		f = flow{}
+	}
+	f.pid, f.endpoint, f.stamp, f.action, f.last = e.PID, e.Endpoint, e.Stamp, action, now
+	t.flows[k] = f
+}
+
+func (t *Table) Sweep(now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for k, f := range t.flows {
+		idle := 2 * time.Minute
+		if k.Proto == TCP {
+			idle = 2 * time.Hour
+		}
+		if f.action == Drop {
+			idle = 5 * time.Second
+		}
+		if now.Sub(f.last) >= idle {
+			t.forget(k, f)
+		}
+	}
+}
+
+// Lookup не выпускает пакет, который старше владельца порта.
+// Для пакетов, захваченных раньше FLOW_ESTABLISHED, допустим более
+// ранний SOCKET_CONNECT или сверка владельца по таблице ОС.
+func (t *Table) Lookup(k Key, stamp int64) (Action, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	f, ok := t.flows[k]
+	if !ok || (stamp != 0 && f.stamp > stamp) {
+		return Drop, false
+	}
+	return f.action, true
+}
+
+// Outbound повторно сверяет владельца под тем же замком, что и NAT.
+// При потере связи или исчерпании таблицы прямого выхода нет.
+func (t *Table) Outbound(b []byte, k Key, iface Interface, stamp int64, mtu int, now time.Time) Action {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	f, ok := t.flows[k]
+	if !ok || stamp != 0 && f.stamp > stamp {
+		return Drop
+	}
+	f.last = now
+	t.flows[k] = f
+	if f.action != Tunnel {
+		return f.action
+	}
+	if !k.Local.Addr().Is4() || mtu == 0 {
+		return Drop
+	}
+	switch k.Remote.Port() {
+	case 53:
+		if k.Proto == UDP {
+			return DNS
+		}
+		return Drop
+	case 853, 5353, 5355, 137:
+		return Drop
+	}
+	if len(b) > mtu {
+		return Drop
+	}
+	if f.port == 0 {
+		// У двух карт могут совпадать исходный порт и удалённая пара.
+		// Обратный ключ включает также протокол и удалённый адрес с портом.
+		for range len(t.reverse) + 1 {
+			t.next++
+			if t.next < 1024 {
+				t.next = 1024
+			}
+			rev := t.translated(k, t.next)
+			if _, busy := t.reverse[rev]; busy {
+				continue
+			}
+			t.reverse[rev] = k
+			f.port = t.next
+			break
+		}
+		if f.port == 0 {
+			return Drop
+		}
+	}
+	f.iface = iface
+	t.flows[k] = f
+	rewrite(b, netip.AddrPortFrom(t.addr, f.port), false)
+	return Tunnel
+}
+
+func (t *Table) Inbound(b []byte, now time.Time) (Interface, bool) {
+	packet, ok := Parse(b)
+	if !ok || packet.Remote.Addr() != t.addr {
+		return Interface{}, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	k, ok := t.reverse[Key{packet.Remote, packet.Local, packet.Proto}]
+	if !ok {
+		return Interface{}, false
+	}
+	f := t.flows[k]
+	f.last = now
+	t.flows[k] = f
+	rewrite(b, k.Local, true)
+	return f.iface, true
+}
