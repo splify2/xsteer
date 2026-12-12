@@ -3,6 +3,7 @@ package desktop
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -25,7 +26,7 @@ func dpapi(b []byte, seal bool) ([]byte, error) {
 		err = windows.CryptUnprotectData(&in, nil, nil, 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN, &out)
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("Windows DPAPI не смогла обработать хранилище профилей (%w)", err)
 	}
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(out.Data)))
 	data := unsafe.Slice(out.Data, out.Size)
