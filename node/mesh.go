@@ -124,6 +124,7 @@ func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 	s.Devices = nil
 	s.Tokens = nil
 	s.Audit = nil
+	s.AuditHead = 0
 	s.AuditKey = Key{}
 	s.Revision = 0
 	return json.Marshal(s)
@@ -385,6 +386,7 @@ func (n *Node) promote(target, source string) error {
 	} else {
 		s.Revision = 0
 	}
+	s.Audit = slices.Clone(s.Audit)
 	s.record("администратор", "Аварийное назначение · "+target, source)
 	return n.save(s)
 }
@@ -392,10 +394,13 @@ func (n *Node) promote(target, source string) error {
 func (n *Node) hubOptions() hub.Options {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	c := &conf.Conf{Provider: true, TLSCertFile: n.path("hub.pem"), TLSKeyFile: n.path("hub.pem"), Trust: n.trust(&n.data.Network), ListenPort: n.cfg.Hub, ServiceDir: n.path("objects"), Transport: "auto", Addr: 0x0a4d0001, AddrPlen: 24, ResolverPort: n.cfg.Resolver, LosslessPort: n.cfg.Lossless}
+	c := &conf.Conf{Provider: true, TLSCertFile: n.path("hub.pem"), TLSKeyFile: n.path("hub.pem"), Trust: n.trust(&n.data.Network), ListenPort: n.cfg.Hub, ServiceDir: n.path("objects"), Transport: "auto", Addr: be.Uint32(n.data.Network.member(n.id).Tunnel.AsSlice()), AddrPlen: 14, ResolverPort: n.cfg.Resolver, LosslessPort: n.cfg.Lossless}
 	// Слот не переиспользуется, пока могут жить прежние сессии.
-	for i := range conf.PeersMax {
-		c.Peers = append(c.Peers, conf.Peer{Allowed: []conf.Allowed{{Net: 0x0a4d0002 + uint32(i), Mask: 0xffffffff, Plen: 32}}})
+	c.Peers = make([]conf.Peer, conf.DeviceMax)
+	allowed := make([]conf.Allowed, len(c.Peers))
+	for i := range c.Peers {
+		allowed[i] = conf.Allowed{Net: 0x0a4d0002 + uint32(i), Mask: 0xffffffff, Plen: 32}
+		c.Peers[i].Allowed = allowed[i : i+1 : i+1]
 	}
 	return hub.Options{Conf: c, PeerCA: n.data.Network.TLSCA, Sec: &conf.Secrets{Priv: n.data.Private, HasPriv: true}, NoTUN: !n.cfg.TUN, Policy: n, Logf: func(string, ...any) {}}
 }
@@ -586,7 +591,7 @@ func (n *Node) load(delta int) {
 	defer n.mu.Unlock()
 	n.active += delta
 	m := n.stats[n.id]
-	m.Load = min(100, 100*n.active/hub.SessTotal)
+	m.Load = min(100, 100*n.active/conf.DeviceMax)
 	n.stats[n.id] = m
 }
 

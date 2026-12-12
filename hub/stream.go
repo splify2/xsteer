@@ -50,6 +50,13 @@ var streamIdle = time.Duration(IdleMS) * time.Millisecond
 // Переменная, а не константа, только затем, чтобы стенду не требовалось 256 соединений.
 var streamMax int64 = SessTotal
 
+func (h *Hub) streamLimit() int64 {
+	if h.opt.Policy != nil {
+		return int64(len(h.opt.Conf.Peers))*wire.ConnsMax + SessTotal
+	}
+	return streamMax
+}
+
 const pendingMax = 48
 
 // На QUIC резервируем место ещё до ожидания первого потока. Возвращаем
@@ -108,11 +115,11 @@ func (h *Hub) streamServe(ctx context.Context, ln net.Listener) error {
 		}
 		// Место под соединение занимается ДО горутины: иначе предел проверялся бы уже после
 		// того, как горутина и буферы созданы, то есть не проверялся бы вовсе.
-		if h.streamLive.Add(1) > streamMax {
+		if h.streamLive.Add(1) > h.streamLimit() {
 			h.streamLive.Add(-1)
 			if ok, held := h.rlStream.Allow(nowMS(), wire.LogEveryMS); ok {
 				h.logf("соединений потока больше %d одновременно — этому отказываю%s",
-					streamMax, wire.HeldSuffix(held))
+					h.streamLimit(), wire.HeldSuffix(held))
 			}
 			nc.Close()
 			continue
@@ -323,7 +330,10 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		}
 		return
 	}
-	found := h.findPeer(hs.PeerStatic)
+	found := -1
+	if h.opt.Policy == nil {
+		found = h.findPeer(hs.PeerStatic)
+	}
 	trust, rights := h.opt.Conf.Trust, uint16(0xffff)
 	if h.opt.Policy != nil && hs.Provider {
 		found, trust, rights = h.opt.Policy.Lookup(hs.PeerStatic)
@@ -515,7 +525,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 	defer func() { s.mu.Lock(); s.phase = phFree; s.mu.Unlock() }()
 	h.commitStamp(found, stamp)
 	// Подготовка запасного пути ещё не переводит на него обратный трафик.
-	slot := &h.peerSess[found][connID]
+	slot := &h.slots(found)[connID]
 	activate := sync.OnceFunc(func() {
 		if previous := slot.Swap(s); previous != nil && previous.nc != nil {
 			previous.nc.Close()
@@ -641,7 +651,7 @@ func (h *Hub) quicListen(ctx context.Context, port int) error {
 			return e
 		}
 		release, ok := h.reserveHandshake()
-		if h.streamLive.Add(1) > streamMax || !ok {
+		if h.streamLive.Add(1) > h.streamLimit() || !ok {
 			if ok {
 				release()
 			}

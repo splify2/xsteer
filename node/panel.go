@@ -142,7 +142,7 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.CSRF = secret()
 			cookie(w, "login", s.CSRF, 600)
 		}
-		p.render(w, logged, s.CSRF, "", "")
+		p.render(w, logged, s.CSRF, "", "", number(r.URL.Query().Get("page")))
 		return
 	}
 	if origin := r.Header.Get("Origin"); origin != "" && origin != "https://"+r.Host {
@@ -274,14 +274,12 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 				return nil
 			}
 		case "approve", "ban":
-			for i, d := range s.Devices {
-				if d.ID == key {
-					if op == "approve" {
-						return n.approve(s, &s.Devices[i])
-					}
-					s.Devices[i].Revoked = true
-					return nil
+			if i, ok := s.index.devices[key]; ok {
+				if op == "approve" {
+					return n.approve(s, &s.Devices[i])
 				}
+				s.Devices[i].Revoked = true
+				return nil
 			}
 		case "main":
 			if f("confirm") != "yes" || key != n.id {
@@ -333,6 +331,11 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 }
 
 type view struct {
+	TokenPage              []Token
+	DevicePage             []Device
+	AuditPage              []Event
+	Page, Prev, Next, Last int
+	Names                  map[string]string
 	Network
 	CSRF, Message, Link, ID, TLS, Controller string
 	QR                                       template.URL
@@ -383,7 +386,7 @@ var page = template.Must(template.New("panel").Funcs(template.FuncMap{
 	},
 }).Parse(html))
 
-func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link string) {
+func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link string, pages ...int) {
 	n := p.n
 	v := view{Logged: logged, CSRF: csrf, Message: msg, Link: link, OTP: n.cfg.TOTP != ""}
 	if logged {
@@ -407,8 +410,21 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 		if pin := n.tls.pin(); pin != (Key{}) {
 			v.TLS += fmt.Sprintf(" · SHA-256 %x", pin[:])
 		}
-		v.Audit = slices.Clone(v.Audit)
-		slices.Reverse(v.Audit)
+		const size = 100
+		v.Last = max(1, (max(len(v.Devices), len(v.Tokens), len(v.Audit))+size-1)/size)
+		v.Page = 1
+		if len(pages) > 0 {
+			v.Page = min(max(1, pages[0]), v.Last)
+		}
+		v.Prev, v.Next = v.Page-1, v.Page+1
+		start, end := (v.Page-1)*size, v.Page*size
+		v.TokenPage = v.Tokens[min(start, len(v.Tokens)):min(end, len(v.Tokens))]
+		v.DevicePage = v.Devices[min(start, len(v.Devices)):min(end, len(v.Devices))]
+		v.AuditPage = v.recent(min(start, len(v.Audit)), min(end, len(v.Audit)))
+		v.Names = make(map[string]string, len(v.Members))
+		for _, m := range v.Members {
+			v.Names[m.ID] = m.Name
+		}
 		entries, _ := os.ReadDir(n.path("objects"))
 		for _, f := range entries {
 			if strings.HasSuffix(f.Name(), ".pub") {

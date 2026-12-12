@@ -19,13 +19,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
+
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/xlink"
@@ -73,6 +74,7 @@ type Grant struct {
 	Nodes       []string
 }
 type Token struct {
+	allowed map[string]bool
 	Grant
 	ID      string
 	Digest  Key
@@ -92,6 +94,8 @@ type Event struct {
 	Source        []byte
 }
 type Network struct {
+	index         *indexes
+	AuditHead     int
 	Domain        string
 	Revision      uint64
 	Root          Key
@@ -156,30 +160,6 @@ func write(path string, b []byte) error {
 	defer d.Close()
 	return d.Sync()
 }
-func (s *Network) member(name string) *Member {
-	for i := range s.Members {
-		if s.Members[i].ID == name {
-			return &s.Members[i]
-		}
-	}
-	return nil
-}
-func (s *Network) token(name string) *Token {
-	for i := range s.Tokens {
-		if s.Tokens[i].ID == name {
-			return &s.Tokens[i]
-		}
-	}
-	return nil
-}
-func (s *Network) device(key Key) *Device {
-	for i := range s.Devices {
-		if s.Devices[i].Key == key {
-			return &s.Devices[i]
-		}
-	}
-	return nil
-}
 func (s *Network) sign(k Key) error {
 	if verifyKey(k) != s.Root {
 		return denied
@@ -196,6 +176,9 @@ func (s *Network) sign(k Key) error {
 	return nil
 }
 func (s *Network) validate() error {
+	if s.reindex() != nil {
+		return denied
+	}
 	d, e := xlink.Verify(s.Signed, provider.Trust{Root: s.Root}, uint64(now()))
 	if e != nil || len(d.Nodes) != len(s.Members) || s.member(s.Manager) == nil || s.member(s.Main) == nil {
 		return denied
@@ -283,12 +266,8 @@ func (s *Network) reserved(k Key) bool {
 			return true
 		}
 	}
-	for _, d := range s.Devices {
-		if d.ID == id(k) {
-			return true
-		}
-	}
-	return false
+	_, ok := s.index.devices[id(k)]
+	return ok
 }
 func (s *Network) add(m Member, k Key) error {
 	if !m.Address.Addr().Is4() || m.Panel.Addr() != m.Address.Addr() || m.Panel.Port() == 0 || len(s.Members) >= xlink.MaxNodes || m.ID != id(m.Key) || s.member(m.ID) != nil || s.reserved(m.Key) || s.reserved(m.Issuer) || m.Key == m.Issuer {
@@ -309,6 +288,12 @@ func (s *Network) add(m Member, k Key) error {
 	return s.sign(k)
 }
 func (n *Node) save(s Network) error {
+	if s.reindex() != nil {
+		return denied
+	}
+	if e := n.archive(s); e != nil {
+		return e
+	}
 	d := n.data
 	d.Network = s
 	b, e := json.Marshal(d)
@@ -328,10 +313,7 @@ func (s *Network) record(actor, action, source string) {
 		g, _ := cipher.NewGCMWithRandomNonce(a)
 		e.Source = g.Seal(nil, nil, []byte(source), []byte(actor))
 	}
-	s.Audit = append(s.Audit, e)
-	if len(s.Audit) > 2048 {
-		s.Audit = s.Audit[len(s.Audit)-2048:]
-	}
+	s.appendEvent(e)
 }
 func (s *Network) source(e Event) string {
 	a, _ := aes.NewCipher(s.AuditKey[:])
@@ -354,11 +336,7 @@ func (n *Node) commit(actor, action, source string, f func(*Network) error) erro
 	if n.data.Network.Manager != n.id {
 		return denied
 	}
-	b, _ := json.Marshal(n.data.Network)
-	var s Network
-	if e := json.Unmarshal(b, &s); e != nil {
-		return e
-	}
+	s := n.data.Network.clone()
 	previous := n.data.Issuer
 	if e := f(&s); e != nil {
 		n.data.Issuer = previous
@@ -497,7 +475,7 @@ func Open(c Config, join, pin string) (*Node, error) {
 func (n *Node) issue(g Grant, pin, source string) (string, error) {
 	var link string
 	e := n.change("администратор", "Выпуск приглашения · "+g.Label, source, func(s *Network) error {
-		if len(s.Tokens) >= 1024 || len(g.Nodes) > xlink.MaxNodes || g.Label == "" || len(g.Label) > 64 || !utf8.ValidString(g.Label) || strings.IndexFunc(g.Label, unicode.IsControl) >= 0 || g.Until <= now() || g.Until > now()+365*86400 || g.Limit < 1 || g.Limit > 32 || g.Rights > 31 {
+		if len(s.Tokens) >= maxTokens || len(g.Nodes) > xlink.MaxNodes || g.Label == "" || len(g.Label) > 64 || !utf8.ValidString(g.Label) || strings.IndexFunc(g.Label, unicode.IsControl) >= 0 || g.Until <= now() || g.Until > now()+365*86400 || g.Limit < 1 || g.Limit > 32 || g.Rights > 31 {
 			return denied
 		}
 		kind := byte(invite.Bootstrap)
@@ -539,7 +517,7 @@ func (n *Node) issue(g Grant, pin, source string) (string, error) {
 	return link, e
 }
 func (t *Token) allows(node string) bool {
-	return t != nil && !t.Revoked && t.Until > now() && (len(t.Nodes) == 0 || slices.Contains(t.Nodes, node))
+	return t != nil && !t.Revoked && t.Until > now() && (len(t.Nodes) == 0 || t.allowed[node])
 }
 func (s *Network) redeem(raw Key, join bool) (*Token, error) {
 	h := sha256.Sum256(raw[:])
@@ -579,14 +557,14 @@ func (n *Node) register(raw, key Key, source string) ([]byte, error) {
 		} else {
 			// Сохраняем номер слота до конца срока и тайм-аута сеанса.
 			slot := len(s.Devices)
-			if slot == 32 {
+			if slot == conf.DeviceMax {
 				for i, old := range s.Devices {
 					if grant := s.token(old.Token); grant != nil && grant.Until+300 < now() {
 						slot = i
 						break
 					}
 				}
-				if slot == 32 {
+				if slot == conf.DeviceMax {
 					return denied
 				}
 			}
@@ -618,7 +596,9 @@ func (n *Node) register(raw, key Key, source string) ([]byte, error) {
 	})
 	return out, e
 }
-func (d Device) address() string { return fmt.Sprintf("10.77.0.%d/24", 2+d.Slot) }
+func (d Device) address() string {
+	return fmt.Sprintf("%s/14", netip.AddrFrom4([4]byte{10, 77 + byte((d.Slot+2)>>16), byte((d.Slot + 2) >> 8), byte(d.Slot + 2)}))
+}
 
 func issueParent(k, issuer Key, domain string) ([]byte, error) {
 	return (provider.Cert{Role: provider.Intermediate, Name: domain + ".xst", Rights: 31, Key: issuer, Start: uint64(now() - 300), End: uint64(time.Now().AddDate(2, 0, 0).Unix())}).Sign(signing(k))
