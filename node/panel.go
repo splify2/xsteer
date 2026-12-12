@@ -379,6 +379,7 @@ func window(q url.Values, key string, count int) (pager, int, int) {
 }
 
 type view struct {
+	ForwardBlocked      bool
 	Egress              string
 	Usage               map[string]usage
 	TPage, DPage, APage pager
@@ -477,6 +478,7 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 		v.DPage, first, last = window(q, "devices", len(v.Devices))
 		v.DeviceRows = v.Devices[first:last]
 		v.Egress = n.cfg.Egress
+		v.ForwardBlocked = v.Egress == "nat" && forwardingBlocked(v.Pool)
 		v.Usage = map[string]usage{}
 		n.mu.Lock()
 		for _, d := range v.DeviceRows {

@@ -98,6 +98,7 @@ details>summary{cursor:pointer;color:var(--text2)}details[open]>summary{margin-b
 
 <section id="home" class="tab">
 <div class="title"><h1>Обзор</h1></div>
+{{if .ForwardBlocked}}<p class="note"><b>Выход в интернет включён, но пересылка на хосте запрещена</b><br>Проверьте net.ipv4.ip_forward, правила FORWARD и DOCKER-USER для xnode0 и пула {{.Pool}}. Если Docker перезапускался, перезапустите xnode.</p>{{end}}
 <div class="stats"><div class="stat"><small>Устройств</small><b>{{.DPage.Count}}</b></div><div class="stat"><small>Серверов в сети</small><b>{{len .Members}}</b></div><div class="stat"><small>Выход в интернет</small><b>{{if eq .Egress "nat"}}Включён{{else}}Выключен{{end}}</b></div></div>
 <div class="card hero"><div><h2>Подключить новое устройство</h2><p>Создайте ссылку-приглашение и откройте её в приложении xsteer на компьютере или телефоне</p></div>{{if .Active}}<a class="btn big" href="#add">Добавить устройство</a>{{end}}</div>
 <div class="card"><h2>Серверы</h2>

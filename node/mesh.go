@@ -414,7 +414,7 @@ func (n *Node) Run(ctx context.Context) error {
 		}
 		defer func() {
 			if err := stop(); err != nil {
-				log.Print("Проверьте таблицу inet xnode и ip_forward")
+				log.Print("Проверьте таблицу inet xnode, правила FORWARD, DOCKER-USER и ip_forward")
 			}
 		}()
 	}
