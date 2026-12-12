@@ -401,7 +401,7 @@ func TestPanel(t *testing.T) {
 		t.Fatal("выдача и QR", result.Code)
 	}
 	// Получаем приглашение именно из HTML и проверяем фактический доступ.
-	href := regexp.MustCompile(`<textarea readonly>([^<]+)</textarea>`).FindStringSubmatch(result.Body.String())
+	href := regexp.MustCompile(`<textarea readonly[^>]*>([^<]+)</textarea>`).FindStringSubmatch(result.Body.String())
 	if len(href) != 2 {
 		t.Fatal("нет ссылки")
 	}
