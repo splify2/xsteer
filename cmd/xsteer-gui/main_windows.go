@@ -37,7 +37,7 @@ type app struct {
 	profiles, nodes, transport                       *walk.ComboBox
 	link, root, label, key, routes, apps, host, hash *walk.LineEdit
 	full, kill, auto, login                          *walk.CheckBox
-	info, results, log                               *walk.TextEdit
+	info, results, log                               lines
 	store                                            desktop.Store
 	vault                                            desktop.Vault
 	report                                           desktop.Report
@@ -59,8 +59,40 @@ func page(title string, w ...d.Widget) d.TabPage {
 func head(s string) d.Widget {
 	return d.Label{Text: s, Font: d.Font{Family: "Segoe UI", PointSize: 12, Bold: true}}
 }
-func output(to **walk.TextEdit) d.Widget {
-	return d.TextEdit{AssignTo: to, ReadOnly: true, VScroll: true, MaxLength: 1 << 20, StretchFactor: 1, Font: d.Font{Family: "Consolas", PointSize: 10}}
+
+// Для вывода используем список. В Wine многострочный EDIT при замене
+// диагностического текста целиком мог аварийно завершать процесс.
+type lines struct {
+	view *walk.ListBox
+	text string
+}
+
+func (l *lines) Text() string { return l.text }
+func (l *lines) SetText(s string) {
+	if s == l.text {
+		return
+	}
+	l.text = s
+	var model []string
+	for _, line := range strings.Split(s, "\r\n") {
+		r := []rune(line)
+		for len(r) > 82 {
+			cut := 82
+			for cut > 35 && r[cut] != ' ' {
+				cut--
+			}
+			if cut == 35 {
+				cut = 82
+			}
+			model = append(model, string(r[:cut]))
+			r = r[cut:]
+		}
+		model = append(model, string(r))
+	}
+	l.view.SetModel(model)
+}
+func output(to *lines) d.Widget {
+	return d.ListBox{AssignTo: &to.view, StretchFactor: 1, Font: d.Font{Family: "Consolas", PointSize: 10}, ToolTipText: "Двойной щелчок копирует весь текст", OnItemActivated: func() { walk.Clipboard().SetText(to.text) }}
 }
 
 func (a *app) window(icon *walk.Icon) error {
@@ -76,14 +108,14 @@ func (a *app) window(icon *walk.Icon) error {
 			d.TabWidget{AssignTo: &a.tabs, StretchFactor: 1, Pages: []d.TabPage{
 				page("Подключение",
 					head("Сеть и нода"),
-					row(label("Профиль"), d.ComboBox{AssignTo: &a.profiles, StretchFactor: 1}, button("Добавить", func() { a.tabs.SetCurrentIndex(1) }), button("Удалить", a.remove)),
-					row(label("Нода"), d.ComboBox{AssignTo: &a.nodes, StretchFactor: 1}, button("Сравнить", func() { a.tabs.SetCurrentIndex(3) })),
+					row(label("Профиль"), d.ComboBox{AssignTo: &a.profiles, StretchFactor: 5}, button("Добавить", func() { a.tabs.SetCurrentIndex(1) }), button("Удалить", a.remove)),
+					row(label("Нода"), d.ComboBox{AssignTo: &a.nodes, StretchFactor: 5}, button("Сравнить", func() { a.tabs.SetCurrentIndex(3) })),
 					row(label("Транспорт"), d.ComboBox{AssignTo: &a.transport, Model: []string{"Авто · QUIC, затем TCP", "TCP", "QUIC"}}, d.HSpacer{}),
 					d.Label{AssignTo: &a.detail, Text: "Добавьте профиль в разделе «Доступ»."},
 					d.Label{AssignTo: &a.routeState, Text: "Замедление и перестроение маршрута — нет данных"},
 					d.VSpacer{},
-					d.CheckBox{AssignTo: &a.login, Text: "Открывать xsteer при входе в Windows", OnClicked: a.onLogin},
-					d.CheckBox{AssignTo: &a.auto, Text: "Подключать выбранный профиль при запуске", OnClicked: a.onAuto}),
+					row(d.CheckBox{AssignTo: &a.login, Text: "Открывать xsteer при входе в Windows", OnClicked: a.onLogin}, d.HSpacer{}),
+					row(d.CheckBox{AssignTo: &a.auto, Text: "Подключать выбранный профиль при запуске", OnClicked: a.onAuto}, d.HSpacer{})),
 				page("Доступ",
 					head("Добавить сеть"),
 					row(label("Имя"), d.LineEdit{AssignTo: &a.label, MaxLength: 48, CueBanner: "Можно оставить пустым"}),
