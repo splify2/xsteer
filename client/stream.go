@@ -564,6 +564,9 @@ func (c *Client) streamPort() int {
 	if c.opt.StreamPort > 0 {
 		return c.opt.StreamPort
 	}
+	if port := c.updatedPort.Load(); port != 0 {
+		return int(port)
+	}
 	return c.hub.port
 }
 

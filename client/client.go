@@ -45,8 +45,9 @@ import (
 
 // Options — что нужно клиенту, чтобы подняться.
 type Options struct {
-	Conf *conf.Conf
-	Sec  *conf.Secrets
+	Credentials func(conf.Credentials) error
+	Conf        *conf.Conf
+	Sec         *conf.Secrets
 	// Device — имя устройства. Пустое означает «выбери сам» (xs0).
 	Device string
 	// Conns — сколько соединений открыть к хабу. Ноль означает «по одному на ядро, но не больше
@@ -145,6 +146,8 @@ type Options struct {
 
 // Client — поднятый туннель.
 type Client struct {
+	updating             atomic.Bool
+	updatedPort          atomic.Uint32
 	trust                *conf.TrustStore
 	carrier              transport.Client
 	paths                xlink.Book
@@ -646,6 +649,9 @@ func Run(ctx context.Context, opt Options) error {
 	}
 	if opt.Conf.RevokedFile != "" {
 		c.wg.Go(func() { c.trust.Watch(ctx, c.logf) })
+	}
+	if c.opt.Conf.Provider && len(c.opt.Conf.SignedNodes) >= 4 && string(c.opt.Conf.SignedNodes[:4]) == "XSN4" {
+		c.wg.Go(func() { c.updates(ctx) })
 	}
 	if opt.Ready != nil {
 		opt.Ready(c)
