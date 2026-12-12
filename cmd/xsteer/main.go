@@ -722,6 +722,25 @@ func cmdCheck(args []string) error {
 	}
 	defer sec.Wipe()
 
+	if conf.IsLink(strings.TrimSpace(path)) {
+		path = "xs://"
+	}
+	if c.Provider {
+		fmt.Printf("xsteer 2, корень %s, отзывов %d\n", conf.KeyFP(c.Trust.Root), len(c.Trust.Revoked))
+		if len(c.Trust.Chain) == 0 {
+			fmt.Println("без сертификата доступны заявка xlink и публичный xdown")
+		} else {
+			key, e := curve25519.X25519(sec.Priv[:], curve25519.Basepoint)
+			if e != nil {
+				return e
+			}
+			cert, e := c.Trust.Verify(c.Trust.Chain, [32]byte(key), c.ListenPort != 0, 0, uint64(time.Now().Unix()))
+			if e != nil {
+				return e
+			}
+			fmt.Printf("цепочка %d, роль %d, службы 0x%04x, действует до %d Unix\n", len(c.Trust.Chain)/128, cert.Role, cert.Rights, cert.End)
+		}
+	}
 	fmt.Printf("%s: %s, разбор прошёл\n", path, role)
 	fmt.Printf("адрес в туннеле %s/%d", ip4str(c.Addr), c.AddrPlen)
 	if c.MTU > 0 {
