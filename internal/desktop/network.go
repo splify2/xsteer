@@ -123,7 +123,7 @@ func (p Profile) Enroll(ctx context.Context) (Profile, error) {
 		if !a.Addr().IsGlobalUnicast() || a.Bits() == 0 {
 			return p, errors.New("недопустимый адрес или префикс устройства")
 		}
-		if p.Policy.Routes == "" && len(p.Policy.Apps) == 0 {
+		if !p.Policy.Full && p.Policy.Routes == "" && len(p.Policy.Apps) == 0 {
 			p.Policy.Routes = a.Masked().String()
 		}
 		p.AwaitingAddress = false
@@ -185,7 +185,7 @@ func (p Profile) Download(ctx context.Context, id [32]byte, path string) error {
 
 func (p Profile) TunnelConfig() (*conf.Conf, *conf.Secrets, error) {
 	if p.AwaitingAddress {
-		return nil, nil, errors.New("сначала завершите регистрацию в разделе «Доступ»")
+		return nil, nil, errors.New("сначала дождитесь одобрения устройства")
 	}
 	if _, e := p.Policy.Prefixes(); e != nil {
 		return nil, nil, e
@@ -201,6 +201,9 @@ func (p Profile) TunnelConfig() (*conf.Conf, *conf.Secrets, error) {
 	if c.Provider {
 		if _, e = c.Trust.Local(s.Priv, false, provider.Tun|provider.DNS, uint64(time.Now().Unix())); e != nil {
 			s.Wipe()
+			if chain := c.Trust.Chain; len(chain) >= provider.Size && binary.BigEndian.Uint64(chain[8:]) > uint64(time.Now().Unix()) {
+				return nil, nil, ErrClock
+			}
 			return nil, nil, errors.New("проверьте срок, отзыв и права xtun и xdns у сертификата")
 		}
 	}

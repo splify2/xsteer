@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/png"
@@ -30,28 +31,33 @@ var UpdateKey string
 var Build = "0"
 
 type app struct {
-	mw                                                    *walk.MainWindow
-	tray                                                  *walk.NotifyIcon
-	tabs                                                  *walk.TabWidget
-	title, summary, detail, routeState, activity          *walk.Label
-	connect, stopJob                                      *walk.PushButton
-	profiles, nodes, transport, sni                       *walk.ComboBox
-	link, root, label, key, routes, host, hash, invitePIN *walk.LineEdit
-	children, kill, auto, login, doh                      *walk.CheckBox
-	scope, running                                        *walk.ComboBox
-	apps                                                  *walk.ListBox
-	hint                                                  *walk.TextLabel
-	addExe, fromFile, refreshExe, removeExe               *walk.PushButton
-	paths, processPaths                                   []string
-	info, results, log                                    lines
-	store                                                 desktop.Store
-	vault                                                 desktop.Vault
-	report                                                desktop.Report
-	state                                                 desktop.Status
-	changing, online, first, autostart, modern            bool
-	cancel                                                context.CancelFunc
+	mw                                                                                 *walk.MainWindow
+	tray                                                                               *walk.NotifyIcon
+	trayNodes, trayConnect                                                             *walk.Action
+	tabs, advanced                                                                     *walk.TabWidget
+	welcome, pinRow, notice                                                            *walk.Composite
+	expand, connect, stopJob, more, dismiss                                            *walk.PushButton
+	title, speeds, activity, summary                                                   *walk.Label
+	message, detail, routeState, hint                                                  *walk.TextLabel
+	profiles, nodes, transport, sni, scope, extra                                      *walk.ComboBox
+	link, manual, root, label, key, routes, host, hash, downloadID, invitePIN, exeName *walk.LineEdit
+	children, kill, auto, login, doh                                                   *walk.CheckBox
+	apps                                                                               *walk.TableView
+	programs                                                                           programList
+	fromFile, refreshExe, saveApps                                                     *walk.PushButton
+	info, results, log                                                                 lines
+	store                                                                              desktop.Store
+	vault                                                                              desktop.Vault
+	report                                                                             desktop.Report
+	state                                                                              desktop.Status
+	lastSample                                                                         time.Time
+	expanded, changing, online, first, autostart, modern, guest                        bool
+	problem, serviceError                                                              error
+	cancel                                                                             context.CancelFunc
 }
 
+func accessible(name string) d.Accessibility { return d.Accessibility{Name: name} }
+func font(size int) d.Font                   { return d.Font{Family: "Segoe UI", PointSize: size, Bold: true} }
 func row(w ...d.Widget) d.Widget {
 	return d.Composite{Layout: d.HBox{MarginsZero: true, Spacing: 9}, Children: w}
 }
@@ -104,48 +110,42 @@ func output(to *lines) d.Widget {
 func (a *app) window(icon *walk.Icon) error {
 	return (d.MainWindow{
 		AssignTo: &a.mw, Title: "xsteer", Icon: icon,
-		Font:    d.Font{Family: "Segoe UI", PointSize: 10},
-		MinSize: d.Size{Width: 740, Height: 555}, Size: d.Size{Width: 825, Height: 635},
-		Layout: d.VBox{Spacing: 12, Margins: d.Margins{Left: 21, Right: 21, Top: 16, Bottom: 12}},
+		Font:       d.Font{Family: "Segoe UI", PointSize: 10},
+		Background: d.SystemColorBrush{Color: walk.SysColorWindow},
+		MinSize:    d.Size{Width: 555, Height: 360}, Size: d.Size{Width: 620, Height: 412},
+		Layout: d.VBox{Spacing: 14, Margins: d.Margins{Left: 24, Right: 24, Top: 18, Bottom: 16}},
 		Children: []d.Widget{
-			row(d.Label{AssignTo: &a.title, Text: "xsteer", Font: d.Font{Family: "Segoe UI", PointSize: 21, Bold: true}}, d.HSpacer{},
-				d.PushButton{AssignTo: &a.connect, Text: "Подключить", MinSize: d.Size{Width: 170, Height: 43}, OnClicked: a.toggle}),
-			d.Label{AssignTo: &a.summary, Text: "Проверяем службу…"},
-			d.TabWidget{AssignTo: &a.tabs, StretchFactor: 1, Pages: []d.TabPage{
-				page("Подключение",
-					head("Сеть и нода"),
-					row(label("Профиль"), d.ComboBox{AssignTo: &a.profiles, StretchFactor: 5}, button("Добавить", func() { a.tabs.SetCurrentIndex(1) }), button("Удалить", a.remove)),
-					row(label("Нода"), d.ComboBox{AssignTo: &a.nodes, StretchFactor: 5}, button("Сравнить", func() { a.tabs.SetCurrentIndex(3) })),
-					row(label("Транспорт"), d.ComboBox{AssignTo: &a.transport, Model: []string{"Авто · QUIC, затем TCP", "TCP", "QUIC"}}, label("SNI"), d.ComboBox{AssignTo: &a.sni, StretchFactor: 2}),
-					d.Label{AssignTo: &a.detail, Text: "Добавьте профиль в разделе «Доступ»."},
-					d.Label{AssignTo: &a.routeState, Text: "Замедление и перестроение маршрута — нет данных"},
-					d.VSpacer{},
-					row(d.CheckBox{AssignTo: &a.login, Text: "Открывать xsteer при входе в Windows", OnClicked: a.onLogin}, d.HSpacer{}, button("Снять защиту", a.unlock)),
-					row(d.CheckBox{AssignTo: &a.auto, Text: "Подключать выбранный профиль при запуске", OnClicked: a.onAuto}, d.HSpacer{})),
-				page("Доступ",
-					head("Добавить сеть"),
-					row(label("Имя"), d.LineEdit{AssignTo: &a.label, MaxLength: 48, CueBanner: "Можно оставить пустым"}),
-					row(label("Ссылка"), d.LineEdit{AssignTo: &a.link, MaxLength: invite.MaxLength, PasswordMode: true, CueBanner: "xs2://2/… или старая ссылка"}, button("Добавить", a.importLink), button("Файл или QR", a.importFile)),
-					row(label("PIN ссылки"), d.LineEdit{AssignTo: &a.invitePIN, MaxLength: 128, PasswordMode: true, CueBanner: "Если передан отдельно"}),
-					row(label("Корень CA"), d.LineEdit{AssignTo: &a.root, MaxLength: 90, CueBanner: "Публичный ключ в base64 для сверки или импорта"}, button("Из файла", a.importRoot)),
-					head("Устройство выбранного профиля"),
-					row(label("Открытый ключ"), d.LineEdit{AssignTo: &a.key, ReadOnly: true}, button("Копировать", func() { walk.Clipboard().SetText(a.key.Text()) })),
-					output(&a.info),
-					row(button("Регистрация / продление", a.enroll), button("Получить отзывы", a.revokeList), button("Заблокировать здесь", a.revoke), d.HSpacer{})),
-				a.tunnelPage(),
-				page("Проверка",
-					row(label("Имя для xdns"), d.LineEdit{AssignTo: &a.host, Text: "example.com", MaxLength: 253}),
-					row(label("Объект xdown"), d.LineEdit{AssignTo: &a.hash, CueBanner: "SHA-256 тестовой публикации, иначе загрузка пропускается", MaxLength: 64}),
-					d.TextLabel{MinSize: d.Size{Width: 580}, Text: "Проверка занимает слот туннеля. Для xlossless нужен эхо-сервер у провайдера. xlink может создать заявку. Отчёт содержит адреса нод и отпечатки сертификатов."},
-					output(&a.results),
-					row(button("Проверить все ноды", a.check), d.HSpacer{}, button("Сохранить JSON", func() { a.export(true) }), button("Сохранить текст", func() { a.export(false) }))),
-				page("Журнал", output(&a.log), row(d.HSpacer{}, button("Сохранить журнал", func() { a.saveFile("xsteer.log", []byte(a.log.Text())) }))),
-				page("Обновление", head("Сборка "+Build),
-					d.TextLabel{MinSize: d.Size{Width: 580}, Text: "Выберите манифест JSON от издателя xsteer. Подпись, версия и SHA-256 установщика проверяются для обоих способов загрузки."},
-					d.TextLabel{MinSize: d.Size{Width: 580}, Text: updateNotice()},
-					row(button("Через xdown", func() { a.update(true) }), button("Скачать по HTTPS", func() { a.update(false) }), d.HSpacer{}), d.VSpacer{}),
+			row(d.ImageView{Image: icon, Mode: d.ImageViewModeZoom, MinSize: d.Size{Width: 38, Height: 38}, MaxSize: d.Size{Width: 38, Height: 38}}, d.Label{Text: "xsteer", Font: font(18)}, d.HSpacer{}, d.PushButton{AssignTo: &a.expand, MinSize: d.Size{Width: 142}, Text: "Дополнительно…", OnClicked: func() { a.showAdvanced(!a.expanded) }}),
+			d.Composite{AssignTo: &a.welcome, StretchFactor: 1, Layout: d.VBox{Spacing: 15, Margins: d.Margins{Left: 16, Right: 16}}, Children: []d.Widget{
+				d.VSpacer{},
+				d.TextLabel{MinSize: d.Size{Width: 440}, Text: "Вставьте ссылку-приглашение или откройте QR", Font: font(15)},
+				row(d.LineEdit{AssignTo: &a.link, Accessibility: accessible("Ссылка-приглашение"), MaxLength: invite.MaxLength, PasswordMode: true, CueBanner: "xs2://2/…", Font: d.Font{Family: "Segoe UI", PointSize: 13}, StretchFactor: 1, OnTextChanged: func() {
+					if a.pinRow != nil {
+						a.pinRow.SetVisible(false)
+						a.invitePIN.SetText("")
+					}
+				}, OnKeyDown: a.enterLink}, button("Открыть QR…", a.openQR)),
+				d.Composite{AssignTo: &a.pinRow, Visible: false, Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
+					d.Label{Text: "PIN приглашения"}, d.LineEdit{AssignTo: &a.invitePIN, Accessibility: accessible("PIN приглашения"), PasswordMode: true, MaxLength: 128, OnKeyDown: a.enterLink}}},
+				d.PushButton{Text: "Подключиться", Font: font(14), MinSize: d.Size{Height: 52}, OnClicked: a.importLink},
+				d.VSpacer{},
 			}},
-			row(d.Label{AssignTo: &a.activity, Text: "Готово", StretchFactor: 1}, d.HSpacer{}, d.PushButton{AssignTo: &a.stopJob, Text: "Отменить", Enabled: false, OnClicked: func() {
+			d.TabWidget{AssignTo: &a.tabs, Visible: false, StretchFactor: 1, Pages: []d.TabPage{
+				page("Главная", d.VSpacer{},
+					d.Label{AssignTo: &a.title, Font: font(20), TextAlignment: d.AlignCenter, Text: "Отключено"},
+					d.Label{AssignTo: &a.summary, TextAlignment: d.AlignCenter, Text: "Сеть"},
+					d.Label{AssignTo: &a.speeds, TextAlignment: d.AlignCenter, Font: font(11)},
+					d.VSpacer{},
+					d.PushButton{AssignTo: &a.connect, Text: "Подключить", Font: font(16), MinSize: d.Size{Height: 60}, OnClicked: a.toggle},
+					row(d.Label{Text: "Нода"}, d.ComboBox{AssignTo: &a.nodes, Accessibility: accessible("Нода"), StretchFactor: 1})),
+				a.appsPage(), a.downloadsPage(),
+			}},
+			a.advancedPages(),
+			d.Composite{AssignTo: &a.notice, Visible: false, Layout: d.HBox{MarginsZero: true}, Children: []d.Widget{
+				d.TextLabel{AssignTo: &a.message, MinSize: d.Size{Width: 350}, StretchFactor: 1},
+				d.PushButton{AssignTo: &a.more, Text: "Подробнее", OnClicked: a.details},
+				d.PushButton{AssignTo: &a.dismiss, Text: "Закрыть", OnClicked: func() { a.problem = nil; a.showProblem() }}}},
+			row(d.Label{AssignTo: &a.activity, StretchFactor: 1}, d.HSpacer{}, d.PushButton{AssignTo: &a.stopJob, Text: "Отменить", Visible: false, OnClicked: func() {
 				if a.cancel != nil {
 					a.cancel()
 				}
@@ -154,6 +154,64 @@ func (a *app) window(icon *walk.Icon) error {
 	}).Create()
 }
 
+func (a *app) advancedPages() d.Widget {
+	return d.TabWidget{AssignTo: &a.advanced, Visible: false, StretchFactor: 1, Pages: []d.TabPage{
+		page("Сети",
+			row(label("Профиль"), d.ComboBox{AssignTo: &a.profiles, Accessibility: accessible("Профиль"), StretchFactor: 1}, button("Удалить", a.remove)),
+			row(label("Имя сети"), d.LineEdit{AssignTo: &a.label, Accessibility: accessible("Имя новой сети"), MaxLength: 48, CueBanner: "Можно оставить пустым"}),
+			row(label("Корень CA"), d.LineEdit{AssignTo: &a.root, Accessibility: accessible("Корень CA"), MaxLength: 90, CueBanner: "Для ручной сверки или старых ссылок"}, button("Из файла", a.importRoot)),
+			row(label("Новая ссылка"), d.LineEdit{AssignTo: &a.manual, Accessibility: accessible("Ссылка для импорта"), MaxLength: invite.MaxLength, PasswordMode: true}, button("Добавить", func() { a.add(a.manual.Text(), false) }), button("Файл или QR", a.importFile)),
+			row(label("Открытый ключ"), d.LineEdit{AssignTo: &a.key, Accessibility: accessible("Открытый ключ"), ReadOnly: true}, button("Копировать", func() { walk.Clipboard().SetText(a.key.Text()) })),
+			output(&a.info),
+			row(button("Регистрация / продление", a.enroll), button("Получить отзывы", a.revokeList), button("Заблокировать здесь", a.revoke), d.HSpacer{})),
+		page("Туннель",
+			row(label("Транспорт"), d.ComboBox{AssignTo: &a.transport, Accessibility: accessible("Транспорт"), Model: []string{"Авто · QUIC, затем TCP", "TCP", "QUIC"}}, d.Label{Text: "SNI"}, d.ComboBox{AssignTo: &a.sni, Accessibility: accessible("SNI"), StretchFactor: 2}),
+			d.TextLabel{AssignTo: &a.detail, MinSize: d.Size{Width: 460}}, d.TextLabel{AssignTo: &a.routeState, MinSize: d.Size{Width: 460}},
+			a.extraModes(),
+			d.VSpacer{},
+			d.CheckBox{AssignTo: &a.login, Text: "Открывать xsteer при входе в Windows", OnClicked: a.onLogin},
+			row(d.CheckBox{AssignTo: &a.auto, Text: "Подключаться при запуске", OnClicked: a.onAuto}, d.HSpacer{}, button("Снять защиту", a.unlock))),
+		page("Диагностика",
+			row(label("Имя для xdns"), d.LineEdit{AssignTo: &a.host, Accessibility: accessible("Имя для xdns"), Text: "example.com", MaxLength: 253}),
+			row(label("Объект xdown"), d.LineEdit{AssignTo: &a.hash, Accessibility: accessible("Объект xdown"), CueBanner: "SHA-256, иначе пропустить", MaxLength: 64}),
+			d.TextLabel{MinSize: d.Size{Width: 460}, Text: "Проверка занимает слот туннеля. Для xlossless нужен эхо-сервер. xlink может создать заявку. Отчёт содержит адреса нод и отпечатки сертификатов."},
+			output(&a.results), row(button("Проверить все ноды", a.check), d.HSpacer{}, button("Сохранить JSON", func() { a.export(true) }), button("Сохранить текст", func() { a.export(false) }))),
+		page("Журнал", output(&a.log), row(d.HSpacer{}, button("Сохранить журнал", func() { a.saveFile("xsteer.log", []byte(a.log.Text())) }))),
+		page("Обновление", head("Сборка "+Build),
+			d.TextLabel{MinSize: d.Size{Width: 460}, Text: "Выберите манифест JSON от издателя xsteer. Подпись, версия и SHA-256 установщика проверяются для обоих способов загрузки."},
+			d.TextLabel{MinSize: d.Size{Width: 460}, Text: updateNotice()},
+			row(button("Через xdown", func() { a.update(true) }), button("Скачать по HTTPS", func() { a.update(false) }), d.HSpacer{}), d.VSpacer{}),
+	}}
+}
+
+func (a *app) showAdvanced(open bool) {
+	a.expanded = open
+	_, ok := a.selected()
+	a.welcome.SetVisible(!open && !ok)
+	a.tabs.SetVisible(!open && ok)
+	a.advanced.SetVisible(open)
+	if open {
+		a.expand.SetText("Назад")
+		size := a.mw.Size()
+		a.mw.SetSize(walk.Size{Width: max(size.Width, 735), Height: max(size.Height, 610)})
+	} else {
+		a.expand.SetText("Дополнительно…")
+		if ok {
+			size := a.mw.Size()
+			a.mw.SetSize(walk.Size{Width: max(size.Width, 620), Height: max(size.Height, 485)})
+			a.connect.SetFocus()
+		} else {
+			a.link.SetFocus()
+		}
+	}
+	a.showProblem()
+}
+
+func startupError(message string, err error) {
+	if walk.MsgBox(nil, "xsteer", message+"\n\nПодробнее?", walk.MsgBoxIconWarning|walk.MsgBoxYesNo) == walk.DlgCmdYes {
+		walk.MsgBox(nil, "Подробнее", err.Error(), walk.MsgBoxIconInformation)
+	}
+}
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--help" {
 		fmt.Println("xsteer — профили, подключение и проверка сети. Для туннеля установите службу xsteer.")
@@ -161,34 +219,47 @@ func main() {
 	}
 	dir, e := os.UserConfigDir()
 	if e != nil {
-		walk.MsgBox(nil, "xsteer", e.Error(), walk.MsgBoxIconError)
+		startupError("Не удалось открыть приложение — проверьте установку", e)
 		return
 	}
 	a := &app{first: true, store: desktop.UserStore(filepath.Join(dir, "xsteer", "profiles.dpapi"))}
 	a.vault, e = a.store.Load()
 	if e != nil {
-		walk.MsgBox(nil, "xsteer", "Не удалось расшифровать профили. Файл сохранён без изменений.\n"+e.Error(), walk.MsgBoxIconError)
+		startupError("Не удалось открыть профили — войдите с исходной учётной записью Windows. Файл сохранён.", e)
 		return
 	}
 	img, _, _ := image.Decode(bytes.NewReader(iconPNG))
 	icon, _ := walk.NewIconFromImage(img)
 	if e = a.window(icon); e != nil {
-		walk.MsgBox(nil, "xsteer", e.Error(), walk.MsgBoxIconError)
+		startupError("Не удалось открыть приложение — проверьте установку", e)
 		return
 	}
 	a.login.SetChecked(loginEnabled())
 	a.auto.SetChecked(a.vault.AutoConnect)
 	a.autostart = a.vault.AutoConnect && len(a.vault.Profiles) > 0
-	a.scope.CurrentIndexChanged().Attach(a.modeChanged)
+	a.scope.CurrentIndexChanged().Attach(a.simpleMode)
+	a.extra.CurrentIndexChanged().Attach(a.advancedMode)
+	a.tabs.CurrentIndexChanged().Attach(func() {
+		a.showProblem()
+		if a.tabs.CurrentIndex() == 1 {
+			a.refreshProcesses()
+		}
+	})
 	a.profiles.CurrentIndexChanged().Attach(a.selectProfile)
 	a.nodes.CurrentIndexChanged().Attach(a.selectNode)
 	a.transport.CurrentIndexChanged().Attach(a.selectNode)
 	a.sni.CurrentIndexChanged().Attach(a.selectNode)
-	a.refresh()
-	if len(a.vault.Profiles) == 0 {
-		a.tabs.SetCurrentIndex(1)
-	}
 	a.setupTray(icon)
+	a.refresh()
+	a.showAdvanced(false)
+	if len(a.vault.Profiles) == 0 {
+		if text, err := walk.Clipboard().Text(); err == nil {
+			if link := strings.TrimSpace(text); strings.HasPrefix(link, "xs2://") && len(link) <= invite.MaxLength {
+				a.link.SetText(link)
+			}
+		}
+		a.link.SetFocus()
+	}
 	a.mw.Closing().Attach(func(cancel *bool, reason walk.CloseReason) {
 		if reason == walk.CloseReasonUser && a.tray != nil {
 			*cancel = true
@@ -232,15 +303,27 @@ func (a *app) setupTray(icon *walk.Icon) {
 			show()
 		}
 	})
-	add := func(name string, fn func()) {
+	add := func(name string, fn func()) *walk.Action {
 		act := walk.NewAction()
 		act.SetText(name)
 		act.Triggered().Attach(fn)
 		ni.ContextMenu().Actions().Add(act)
+		return act
 	}
-	add("Показать", show)
+	add("Открыть окно", show)
+	a.trayConnect = add("Подключить", func() {
+		if _, ok := a.selected(); !ok && !a.state.Active {
+			show()
+			return
+		}
+		a.toggle()
+	})
+	if menu, err := walk.NewMenu(); err == nil {
+		a.trayNodes = walk.NewMenuAction(menu)
+		a.trayNodes.SetText("Нода")
+		ni.ContextMenu().Actions().Add(a.trayNodes)
+	}
 	add("Снять защиту", a.unlock)
-	add("Подключить / отключить", a.toggle)
 	add("Выйти из интерфейса", func() {
 		if a.cancel != nil {
 			a.cancel()
@@ -250,8 +333,28 @@ func (a *app) setupTray(icon *walk.Icon) {
 	})
 }
 
+func (a *app) nodeMenu(names []string, selected int) {
+	if a.trayNodes == nil {
+		return
+	}
+	list := a.trayNodes.Menu().Actions()
+	list.Clear()
+	for i, name := range names {
+		act := walk.NewAction()
+		act.SetText(strings.ReplaceAll(name, "&", "&&"))
+		act.SetChecked(i == selected)
+		act.Triggered().Attach(func() {
+			if !a.state.Active && a.cancel == nil {
+				a.nodes.SetCurrentIndex(i)
+			}
+		})
+		list.Add(act)
+	}
+}
+
 func (a *app) display(st desktop.Status, err error) {
 	old := a.state
+	wasOnline := a.online
 	a.online = err == nil
 	if err == nil {
 		a.state = st
@@ -263,54 +366,77 @@ func (a *app) display(st desktop.Status, err error) {
 			}
 		}
 	}
-	word := "Отключено"
-	color := walk.RGB(70, 80, 98)
-	line := "Добавьте профиль или выберите существующий"
-	if p, ok := a.selected(); ok {
-		line = p.Name + "   ·   " + p.Nodes[p.Selected].Endpoint
+	if old.Active && !a.state.Active {
+		a.refresh()
 	}
-	if err != nil {
+	word := "Отключено"
+	line := ""
+	p, ok := a.selected()
+	if ok {
+		line = "Сеть «" + p.Name + "»"
+	}
+	if err == nil && st.Error != "" {
+		err = errors.New(st.Error)
+	}
+	a.serviceError = err
+	if !a.online {
 		word = "Служба недоступна"
-		line = err.Error()
+	} else if st.Stopping {
+		word = "Отключение…"
 	} else if st.Active {
-		line = st.Endpoint
 		word = "Подключение…"
 		if st.Connected {
 			word = "Подключено"
-			color = walk.RGB(23, 123, 93)
-			line += fmt.Sprintf("   ·   %s   ·   %s   ·   MTU %d   ·   ↓ %.2f   ↑ %.2f МиБ", strings.ToUpper(st.Transport), st.Cipher, st.MTU, float64(st.Received)/(1<<20), float64(st.Sent)/(1<<20))
+			if ok {
+				line = "к сети «" + p.Name + "» · нода " + st.Endpoint
+			} else {
+				line = "Нода " + st.Endpoint
+			}
+			if st.Path.RTTUS > 0 {
+				line += fmt.Sprintf(" · %d мс", max(1, (uint64(st.Path.RTTUS)+500)/1000))
+			}
 		} else if st.Error != "" {
-			word = "Сбой туннеля"
-			line = st.Error
-		} else if st.Stopping {
-			word = "Отключение…"
+			word = "Нет соединения"
 		}
-	} else if st.Error != "" {
-		line = st.Error
+	} else if ok && p.AwaitingAddress {
+		word = "Ожидаем одобрения"
+	} else if a.guest {
+		word = "Доступны загрузки"
 	}
 	a.title.SetText(word)
-	a.title.SetTextColor(color)
+	a.summary.SetToolTipText(line)
+	if letters := []rune(line); len(letters) > 60 {
+		line = string(letters[:28]) + "…" + string(letters[len(letters)-28:])
+	}
 	a.summary.SetText(line)
-	if st.Path.Slowdown != "" || st.Path.Reroute != "" {
-		a.routeState.SetText("Замедление — " + st.Path.Slowdown + "   ·   Маршрут — " + st.Path.Reroute)
+	now := time.Now()
+	down, up := desktop.Rates(old, st, now.Sub(a.lastSample))
+	a.lastSample = now
+	a.speeds.SetText("↓ Приём   " + down + "          ↑ Отправка   " + up)
+	a.showProblem()
+	if st.Active {
+		a.routeState.SetText(fmt.Sprintf("%s · %s · MTU %d · %s %s", strings.ToUpper(st.Transport), st.Cipher, st.MTU, st.Path.Slowdown, st.Path.Reroute))
 	} else {
-		a.routeState.SetText("Замедление и перестроение маршрута — нет данных")
+		a.routeState.SetText("Сведения о маршруте появятся после подключения.")
 	}
 	if a.tray != nil {
 		a.tray.SetToolTip("xsteer — " + word)
-		if !a.first && err == nil && (old.Connected != st.Connected || old.Active && !st.Active) {
+		if !a.first && a.online && (old.Connected != st.Connected || old.Active && !st.Active) {
 			a.tray.ShowInfo("xsteer", word+"\n"+line)
 		}
 	}
+	wasFirst := a.first
 	a.first = false
 	log := strings.Join(st.Log, "\r\n")
 	if st.Error != "" {
 		log += "\r\n" + st.Error
 	}
-	if err == nil && log != a.log.Text() {
+	if a.online && log != a.log.Text() {
 		a.log.SetText(log)
 	}
-	a.buttons()
+	if wasFirst || old.Active != st.Active || old.Stopping != st.Stopping || wasOnline != a.online {
+		a.buttons()
+	}
 	if a.autostart && a.online && a.cancel == nil {
 		a.autostart = false
 		if !st.Active {
@@ -320,20 +446,35 @@ func (a *app) display(st desktop.Status, err error) {
 }
 
 func (a *app) buttons() {
-	active := a.state.Active
+	active, busy := a.state.Active, a.cancel != nil
+	p, ok := a.selected()
+	text := "Подключить"
 	if active {
-		a.connect.SetText("Отключить")
-	} else {
-		a.connect.SetText("Подключить")
+		text = "Отключить"
+	} else if p.AwaitingAddress {
+		text = "Проверить одобрение"
+	} else if a.guest {
+		text = "Открыть загрузки"
 	}
-	_, ok := a.selected()
-	a.connect.SetEnabled(a.online && !a.state.Stopping && a.cancel == nil && (active || ok))
-	a.tabs.SetEnabled(a.cancel == nil)
+	a.connect.SetText(text)
+	enabled := !busy && !a.state.Stopping && (a.online || !active && (p.AwaitingAddress || a.guest))
+	a.connect.SetEnabled(enabled && (active || ok))
+	a.tabs.SetEnabled(!busy)
+	a.advanced.SetEnabled(!busy)
+	a.welcome.SetEnabled(!busy)
+	a.expand.SetEnabled(!busy)
 	a.profiles.SetEnabled(!active)
 	a.scope.SetEnabled(!active)
 	a.tunnelControls()
 	a.nodes.SetEnabled(ok && !active)
 	a.transport.SetEnabled(ok && !active && a.modern)
 	a.sni.SetEnabled(ok && !active && a.sni.CurrentIndex() >= 0)
-	a.stopJob.SetEnabled(a.cancel != nil)
+	a.stopJob.SetVisible(busy)
+	if a.trayConnect != nil {
+		a.trayConnect.SetText(text)
+		a.trayConnect.SetEnabled(enabled || !ok && !busy)
+	}
+	if a.trayNodes != nil {
+		a.trayNodes.SetEnabled(ok && !active && !busy)
+	}
 }

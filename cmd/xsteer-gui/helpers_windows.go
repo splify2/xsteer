@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/splify2/xsteer/xlink"
+
 	"io"
 	"os"
 	"path/filepath"
@@ -13,13 +13,36 @@ import (
 	"time"
 
 	"github.com/lxn/walk"
+	d "github.com/lxn/walk/declarative"
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/internal/desktop"
+	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/service"
+	"github.com/splify2/xsteer/xlink"
 	"golang.org/x/sys/windows/registry"
 )
 
-func (a *app) warn(e error) { walk.MsgBox(a.mw, "xsteer", e.Error(), walk.MsgBoxIconWarning) }
+func (a *app) warn(e error) { a.problem = e; a.showProblem() }
+func (a *app) currentProblem() error {
+	if a.problem != nil {
+		return a.problem
+	}
+	if _, ok := a.selected(); ok && !a.expanded && a.tabs.CurrentIndex() == 0 {
+		return a.serviceError
+	}
+	return nil
+}
+func (a *app) showProblem() {
+	err := a.currentProblem()
+	a.message.SetText(desktop.FriendlyError(err))
+	a.dismiss.SetVisible(a.problem != nil)
+	a.notice.SetVisible(err != nil)
+}
+func (a *app) details() {
+	if e := a.currentProblem(); e != nil {
+		walk.MsgBox(a.mw, "Подробнее", e.Error(), walk.MsgBoxIconInformation)
+	}
+}
 func (a *app) confirm(question string) bool {
 	return walk.MsgBox(a.mw, "xsteer", question, walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes
 }
@@ -44,6 +67,8 @@ func (a *app) job(title string, work func(context.Context) (func(), error)) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
+	a.problem = nil
+	a.showProblem()
 	a.activity.SetText(title)
 	a.buttons()
 	go func() {
@@ -55,10 +80,10 @@ func (a *app) job(title string, work func(context.Context) (func(), error)) {
 			case ctx.Err() != nil:
 				a.activity.SetText("Отменено")
 			case e != nil:
-				a.activity.SetText("Операция прервана")
+				a.activity.SetText("")
 				a.warn(e)
 			default:
-				a.activity.SetText("Готово")
+				a.activity.SetText("")
 				if done != nil {
 					done()
 				}
@@ -76,21 +101,25 @@ func (a *app) toggle() {
 	if !a.state.Active {
 		p, ok := a.selected()
 		if !ok {
-			a.tabs.SetCurrentIndex(1)
+			a.showAdvanced(false)
 			return
 		}
 		if p.AwaitingAddress {
-			a.tabs.SetCurrentIndex(1)
-			a.warn(errors.New("сначала завершите регистрацию устройства"))
+			a.requestApproval(true)
+			return
+		}
+		if a.guest {
+			a.showAdvanced(false)
+			a.tabs.SetCurrentIndex(2)
 			return
 		}
 		if !a.saveSettings() {
 			return
 		}
 		p, _ = a.selected()
+		p.Selected = p.ChooseNode(a.report, a.transportMode(), time.Now())
 		_, s, e := p.TunnelConfig()
 		if e != nil {
-			a.tabs.SetCurrentIndex(1)
 			a.warn(e)
 			return
 		}
@@ -132,12 +161,15 @@ func (a *app) refresh() {
 	if !ok {
 		a.info.SetText("Для регистрации добавьте ссылку или откройте профиль провайдера.")
 		a.nodes.SetModel([]string{})
+		a.nodeMenu(nil, -1)
+		a.guest = false
+		a.modern = false
 		a.key.SetText("")
-		a.detail.SetText("Добавьте профиль в разделе «Доступ».")
+		a.detail.SetText("Добавьте профиль в разделе «Сети».")
 		a.routes.SetText("")
 		a.setApps(nil)
 		a.results.SetText("")
-		a.scope.SetCurrentIndex(onlyApps)
+		a.setMode(allTraffic)
 		a.children.SetChecked(false)
 		a.kill.SetChecked(false)
 		a.modeChanged()
@@ -151,18 +183,18 @@ func (a *app) refresh() {
 	}
 	defer s.Wipe()
 	a.modern = c.Provider
-	nodes := []string{}
+	a.guest = c.Provider && len(c.Trust.Chain) == 0 && !p.AwaitingAddress && c.TokenLabel != ""
+	nodes := []string{"Автоматически"}
 	for _, n := range p.Nodes {
-		text := n.Endpoint
-		for _, v := range a.report.Results {
-			if v.Node == n.Endpoint && v.Service == "xtun" && v.Mbps > 0 {
-				text += fmt.Sprintf("   %s %.0f мс / %.1f Мбит/с", strings.ToUpper(v.Transport), v.RTTms, v.Mbps)
-			}
-		}
-		nodes = append(nodes, text)
+		nodes = append(nodes, n.Endpoint)
+	}
+	idx := p.Selected + 1
+	if p.AutoNode {
+		idx = 0
 	}
 	a.nodes.SetModel(nodes)
-	a.nodes.SetCurrentIndex(p.Selected)
+	a.nodes.SetCurrentIndex(idx)
+	a.nodeMenu(nodes, idx)
 	mode := map[string]int{"tcp": 1, "quic": 2}[c.Transport]
 	if !c.Provider {
 		mode = 1
@@ -181,13 +213,13 @@ func (a *app) refresh() {
 	a.info.SetText(crlf(text))
 	desc := fmt.Sprintf("xsteer %d   ·   %s", r.Version, r.KeyExchange)
 	if c.Provider && len(c.Trust.Chain) == 0 {
-		desc += "   ·   Нужна регистрация в разделе «Доступ»"
+		desc += "   ·   Нужна регистрация в разделе «Сети»"
 	}
 	if !c.Provider && len(c.DNS) == 0 {
 		desc += "   ·   Системный DNS без xdns"
 	}
 	a.detail.SetText(desc)
-	a.scope.SetCurrentIndex(scopeOf(p.Policy))
+	a.setMode(scopeOf(p.Policy))
 	a.children.SetChecked(p.Policy.Children)
 	a.doh.SetChecked(p.Policy.BlockDoH)
 	a.kill.SetChecked(p.Policy.Kill)
@@ -226,11 +258,19 @@ func (a *app) selectNode() {
 		return
 	}
 	idx, mode := a.nodes.CurrentIndex(), a.transport.CurrentIndex()
-	if idx < 0 || idx >= len(p.Nodes) || mode < 0 {
+	if idx < 0 || idx > len(p.Nodes) || mode < 0 || a.state.Active {
 		return
 	}
-	p.Selected = idx
-	p, e := p.SetTransport([]string{"auto", "tcp", "quic"}[mode])
+	if p.PreferredKey == "" {
+		p.PreferredKey = p.Nodes[p.Selected].Key
+	}
+	p.AutoNode = idx == 0
+	if p.AutoNode {
+		p.Selected = p.ChooseNode(a.report, a.transportMode(), time.Now())
+	} else {
+		p.Selected = idx - 1
+	}
+	p, e := p.SetTransport(a.transportMode())
 	if e == nil && a.sni.CurrentIndex() >= 0 {
 		p, e = p.SetSNI(a.sni.Text())
 	}
@@ -240,6 +280,15 @@ func (a *app) selectNode() {
 		a.replace(p)
 	}
 	a.refresh()
+}
+func (a *app) transportMode() string {
+	switch a.transport.CurrentIndex() {
+	case 1:
+		return "tcp"
+	case 2:
+		return "quic"
+	}
+	return "auto"
 }
 func (a *app) savePolicy() {
 	if a.offline() && a.saveSettings() {
@@ -260,6 +309,9 @@ func (a *app) remove() {
 		a.auto.SetChecked(false)
 		a.report = desktop.Report{}
 		a.refresh()
+		if len(v.Profiles) == 0 {
+			a.showAdvanced(false)
+		}
 	}
 }
 
@@ -275,12 +327,55 @@ func (a *app) file(title, filter string) string {
 	return dlg.FilePath
 }
 
-func (a *app) importLink() { a.add(a.link.Text(), "") }
-func (a *app) importFile() {
-	path := a.file("Импорт профиля или QR", "Профили и QR|*.conf;*.link;*.txt;*.png;*.jpg;*.jpeg|Все файлы|*.*")
-	if path != "" {
-		a.add("", path)
+func (a *app) enterLink(k walk.Key) {
+	if k == walk.KeyReturn {
+		a.importLink()
 	}
+}
+func (a *app) importLink() { a.add(a.link.Text(), true) }
+func (a *app) openQR()     { a.openImport(true) }
+func (a *app) importFile() { a.openImport(false) }
+func (a *app) openImport(quick bool) {
+	filter := "Профили и QR|*.conf;*.link;*.txt;*.png;*.jpg;*.jpeg|Все файлы|*.*"
+	if quick {
+		filter = "QR-код|*.png;*.jpg;*.jpeg"
+	}
+	path := a.file("Открыть приглашение", filter)
+	if path == "" || !a.offline() {
+		return
+	}
+	a.job("Читаем приглашение…", func(ctx context.Context) (func(), error) {
+		f, e := os.Open(path)
+		if e != nil {
+			return nil, e
+		}
+		defer f.Close()
+		raw, e := desktop.ReadImport(f)
+		return func() {
+			if quick {
+				a.link.SetText(raw)
+			} else {
+				a.manual.SetText(raw)
+			}
+			a.add(raw, quick)
+		}, e
+	})
+}
+
+func (a *app) askPIN() string {
+	var dlg *walk.Dialog
+	var input *walk.LineEdit
+	var ok, cancel *walk.PushButton
+	var pin string
+	_, e := (d.Dialog{AssignTo: &dlg, Title: "PIN приглашения", DefaultButton: &ok, CancelButton: &cancel, MinSize: d.Size{Width: 350}, Layout: d.VBox{}, Children: []d.Widget{
+		d.Label{Text: "Введите PIN, переданный вместе со ссылкой"},
+		d.LineEdit{AssignTo: &input, Accessibility: accessible("PIN приглашения"), PasswordMode: true, MaxLength: 128},
+		row(d.HSpacer{}, d.PushButton{AssignTo: &ok, Text: "Продолжить", OnClicked: func() { pin = input.Text(); dlg.Accept() }}, d.PushButton{AssignTo: &cancel, Text: "Отмена", OnClicked: func() { dlg.Cancel() }}),
+	}}).Run(a.mw)
+	if e != nil {
+		a.warn(e)
+	}
+	return pin
 }
 func readSmall(path string, max int64) ([]byte, error) {
 	f, e := os.Open(path)
@@ -311,25 +406,38 @@ func (a *app) importRoot() {
 	}
 	a.root.SetText(conf.KeyEncode(key))
 }
-func (a *app) add(raw, path string) {
+func (a *app) add(raw string, quick bool) {
 	if !a.offline() {
 		return
 	}
-	pin, name := a.root.Text(), strings.TrimSpace(a.label.Text())
-	password := a.invitePIN.Text()
-	a.invitePIN.SetText("")
-	a.job("Импорт профиля…", func(ctx context.Context) (func(), error) {
-		if path != "" {
-			f, e := os.Open(path)
-			if e != nil {
-				return nil, e
+	raw = strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff"))
+	var pin, name, password string
+	if quick {
+		if !strings.HasPrefix(raw, invite.Prefix) {
+			a.warn(invite.ErrLink)
+			a.link.SetFocus()
+			return
+		}
+	} else {
+		pin, name = a.root.Text(), strings.TrimSpace(a.label.Text())
+	}
+	if invite.MayNeedPIN(raw) {
+		if quick {
+			password = a.invitePIN.Text()
+			a.invitePIN.SetText("")
+			if password == "" {
+				a.pinRow.SetVisible(true)
+				a.invitePIN.SetFocus()
+				return
 			}
-			defer f.Close()
-			raw, e = desktop.ReadImport(f)
-			if e != nil {
-				return nil, e
+		} else {
+			password = a.askPIN()
+			if password == "" {
+				return
 			}
 		}
+	}
+	a.job("Проверяем приглашение…", func(ctx context.Context) (func(), error) {
 		p, e := desktop.ImportWithPIN(ctx, raw, pin, password, nil)
 		if e != nil {
 			return nil, e
@@ -344,16 +452,19 @@ func (a *app) add(raw, path string) {
 				if err == nil && len(merged.Nodes) > len(current.Nodes) && a.confirm("Добавить ноды провайдера в профиль «"+current.Name+"» и сохранить ключ устройства? Если выбрать «Нет», будет создан отдельный профиль.") {
 					if a.replace(merged) {
 						a.afterImport()
+						a.showAdvanced(false)
 						a.tabs.SetCurrentIndex(0)
 					}
 					return
 				}
 			}
-			for _, prev := range v.Profiles {
-				if strings.EqualFold(prev.Name, p.Name) {
-					a.warn(errors.New("такое имя уже занято, укажите другое"))
-					return
+			// Повторно запросить одноразовый токен из-за совпадения меток нельзя.
+			base := p.Name
+			for n := 2; slices.ContainsFunc(v.Profiles, func(prev desktop.Profile) bool { return strings.EqualFold(prev.Name, p.Name) }); n++ {
+				if len(base) > 240 {
+					base = "Сеть xsteer"
 				}
+				p.Name = fmt.Sprintf("%s (%d)", base, n)
 			}
 			v.Current = len(v.Profiles)
 			v.Profiles = append(v.Profiles, p)
@@ -361,10 +472,12 @@ func (a *app) add(raw, path string) {
 			if a.save(v) {
 				a.auto.SetChecked(false)
 				a.afterImport()
-				if a.modern {
-					a.tabs.SetCurrentIndex(1)
-				} else {
-					a.tabs.SetCurrentIndex(0)
+				a.showAdvanced(false)
+				a.tabs.SetCurrentIndex(0)
+				if a.guest {
+					a.tabs.SetCurrentIndex(2)
+				} else if quick {
+					a.toggle()
 				}
 			}
 		}, nil
@@ -374,12 +487,15 @@ func (a *app) add(raw, path string) {
 func (a *app) afterImport() {
 	a.report = desktop.Report{}
 	a.link.SetText("")
+	a.manual.SetText("")
+	a.invitePIN.SetText("")
 	a.root.SetText("")
 	a.label.SetText("")
 	a.refresh()
 }
 
-func (a *app) enroll() {
+func (a *app) enroll() { a.requestApproval(false) }
+func (a *app) requestApproval(connect bool) {
 	p, ok := a.selected()
 	if !ok || !a.offline() {
 		return
@@ -391,12 +507,15 @@ func (a *app) enroll() {
 				return func() {
 					if a.replace(next) {
 						a.refresh()
-						a.activity.SetText("Сертификат и адрес получены")
+						a.activity.SetText("Доступ получен")
+						if connect {
+							a.toggle()
+						}
 					}
 				}, e
 			}
 			a.mw.Synchronize(func() {
-				a.activity.SetText("Ожидаем одобрения. Сверьте ключ у провайдера. Повтор через 15 с.")
+				a.activity.SetText("Ждём одобрения администратора. Проверяем каждые 15 с.")
 			})
 			select {
 			case <-ctx.Done():
