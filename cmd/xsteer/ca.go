@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/splify2/xsteer/conf"
@@ -26,14 +27,21 @@ func cmdCA(a []string) error {
 	if len(a) > 0 && a[0] == "nodes" {
 		return signNodes(a[1:])
 	}
-	usage := errors.New("ca init ФАЙЛ | ca {intermediate|rotate|device|hub|admin} ФАЙЛ КЛЮЧ МАСКА СРОК [ЦЕПОЧКА_HEX] | ca revoke КЛЮЧ | ca nodes КЛЮЧ_CA ФАЙЛ СРОК ЗАПИСЬ...")
-	if len(a) == 2 && a[0] == "init" {
+	usage := errors.New("ca init ФАЙЛ [ДОМЕН] | ca {intermediate|rotate|device|hub|admin} ФАЙЛ КЛЮЧ МАСКА СРОК [ИМЯ.xst] [ЦЕПОЧКА_HEX] | ca revoke КЛЮЧ | ca nodes КЛЮЧ_CA ФАЙЛ СРОК ЗАПИСЬ...")
+	if (len(a) == 2 || len(a) == 3) && a[0] == "init" {
+		var domain string
+		if len(a) == 3 {
+			domain = a[2]
+			if !provider.Domain(domain) {
+				return usage
+			}
+		}
 		pub, priv, e := ed25519.GenerateKey(nil)
 		if e != nil {
 			return e
 		}
 		defer clear(priv)
-		if e = exclusive(a[1], priv.Seed()); e != nil {
+		if e = exclusive(a[1], append(priv.Seed(), domain...)); e != nil {
 			return e
 		}
 		fmt.Println(conf.KeyEncode([32]byte(pub)))
@@ -47,7 +55,7 @@ func cmdCA(a []string) error {
 		fmt.Println("Revoked = " + conf.KeyEncode(k))
 		return nil
 	}
-	if len(a) != 5 && len(a) != 6 {
+	if len(a) < 5 || len(a) > 7 {
 		return usage
 	}
 	role := map[string]byte{"intermediate": provider.Intermediate, "rotate": provider.Cross, "device": provider.Device, "hub": provider.Hub, "admin": provider.Admin}[a[0]]
@@ -68,17 +76,33 @@ func cmdCA(a []string) error {
 		return e
 	}
 	defer clear(seed)
-	if len(seed) != ed25519.SeedSize {
+	domain, ok := keyDomain(seed)
+	if !ok {
 		return errors.New("нужен 32-байтовый ключ CA")
 	}
-	sk := ed25519.NewKeyFromSeed(seed)
+	sk := ed25519.NewKeyFromSeed(seed[:32])
 	defer clear(sk)
 	now := uint64(time.Now().Unix())
 	c := provider.Cert{Role: role, Key: key, Rights: uint16(rights), Start: now, End: now + uint64(ttl/time.Second)}
 	var parent []byte
-	if len(a) == 6 {
-		parent, e = hex.DecodeString(a[5])
+	for _, arg := range a[5:] {
+		if strings.HasSuffix(arg, ".xst") && c.Name == "" {
+			c.Name = arg
+			continue
+		}
+		if parent != nil {
+			return usage
+		}
+		parent, e = hex.DecodeString(arg)
 		if e != nil || len(parent) == 0 {
+			return provider.ErrCert
+		}
+	}
+	if domain != "" && (role == provider.Hub || role == provider.Intermediate || role == provider.Cross) {
+		if role != provider.Hub && c.Name == "" {
+			c.Name = domain + ".xst"
+		}
+		if !strings.HasSuffix(c.Name, "."+domain+".xst") && !(role != provider.Hub && c.Name == domain+".xst") {
 			return provider.ErrCert
 		}
 	}
@@ -88,4 +112,12 @@ func cmdCA(a []string) error {
 	}
 	fmt.Printf("%x\n", b)
 	return nil
+}
+
+func keyDomain(seed []byte) (string, bool) {
+	if len(seed) < 32 {
+		return "", false
+	}
+	d := string(seed[32:])
+	return d, d == "" || provider.Domain(d)
 }
