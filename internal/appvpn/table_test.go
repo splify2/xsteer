@@ -139,7 +139,7 @@ func TestПолитикаПакетов(t *testing.T) {
 		}
 		k.Proto = TCP
 		tab.Observe(Event{Key: k}, Tunnel, now)
-		if action := tab.Outbound(packet(k, 120), k, nic, 0, 1400, now); action != Drop {
+		if action := tab.Outbound(packet(k, 120), k, nic, 0, 1400, now); action != want {
 			t.Fatal(port, action)
 		}
 	}

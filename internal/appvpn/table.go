@@ -26,6 +26,7 @@ type flow struct {
 }
 
 type Table struct {
+	BlockDoH bool
 	mu       sync.Mutex
 	boundary [65536]int64 // Последний bind или закрытие неприсоединённого UDP-сокета.
 	addr     netip.Addr
@@ -40,6 +41,9 @@ func NewTable(addr netip.Addr) *Table {
 }
 func (t *Table) translated(k Key, port uint16) Key {
 	k.Local = netip.AddrPortFrom(t.addr, port)
+	if k.Remote.Port() == 53 && k.Proto == TCP {
+		k.Remote = dnsEndpoint
+	}
 	return k
 }
 func (t *Table) forget(k Key, f flow) {
@@ -150,7 +154,10 @@ func (t *Table) Outbound(b []byte, k Key, iface Interface, stamp int64, mtu int,
 		if k.Proto == UDP {
 			return DNS
 		}
-		return Drop
+	case 443:
+		if t.BlockDoH && dohAddress(k.Remote.Addr()) {
+			return Drop
+		}
 	case 853, 5353, 5355, 137:
 		return Drop
 	}
@@ -180,12 +187,22 @@ func (t *Table) Outbound(b []byte, k Key, iface Interface, stamp int64, mtu int,
 	f.iface = iface
 	t.flows[k] = f
 	rewrite(b, netip.AddrPortFrom(t.addr, f.port), false)
+	if k.Remote.Port() == 53 {
+		rewrite(b, dnsEndpoint, true)
+		return DNS
+	}
 	return Tunnel
 }
 
 func (t *Table) Inbound(b []byte, now time.Time) (Interface, bool) {
+	return t.inbound(b, now, false)
+}
+func (t *Table) dnsReply(b []byte, now time.Time) (Interface, bool) {
+	return t.inbound(b, now, true)
+}
+func (t *Table) inbound(b []byte, now time.Time, dns bool) (Interface, bool) {
 	packet, ok := Parse(b)
-	if !ok || packet.Remote.Addr() != t.addr {
+	if !ok || packet.Remote.Addr() != t.addr || (packet.Local == dnsEndpoint && packet.Proto == TCP) != dns {
 		return Interface{}, false
 	}
 	t.mu.Lock()
@@ -200,6 +217,18 @@ func (t *Table) Inbound(b []byte, now time.Time) (Interface, bool) {
 	}
 	f.last = now
 	t.flows[k] = f
+	if dns {
+		rewrite(b, k.Remote, false)
+	}
 	rewrite(b, k.Local, true)
 	return f.iface, true
+}
+
+// Блокировка адресов для HTTPS и HTTP/3 не разбирает содержимое TLS.
+func dohAddress(a netip.Addr) bool {
+	switch a.As4() {
+	case [4]byte{1, 1, 1, 1}, [4]byte{1, 0, 0, 1}, [4]byte{8, 8, 8, 8}, [4]byte{8, 8, 4, 4}, [4]byte{9, 9, 9, 9}, [4]byte{149, 112, 112, 112}:
+		return true
+	}
+	return false
 }

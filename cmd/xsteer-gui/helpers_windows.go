@@ -189,6 +189,7 @@ func (a *app) refresh() {
 	a.detail.SetText(desc)
 	a.scope.SetCurrentIndex(scopeOf(p.Policy))
 	a.children.SetChecked(p.Policy.Children)
+	a.doh.SetChecked(p.Policy.BlockDoH)
 	a.kill.SetChecked(p.Policy.Kill)
 	a.routes.SetText(p.Policy.Routes)
 	a.setApps(p.Policy.Apps)

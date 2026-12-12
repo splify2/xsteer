@@ -13,6 +13,7 @@ import (
 )
 
 type Options struct {
+	BlockDoH   bool
 	Rules      Rules
 	Address    netip.Addr
 	Node       netip.AddrPort
@@ -32,6 +33,13 @@ func Open(parent context.Context, dev tun.Device, opt Options) (*Device, func(),
 	ctx, cancel := context.WithCancel(parent)
 	d := newDevice(dev, opt.Address)
 	d.guard, d.send, d.fail = opt.Guard, drv.inject, opt.Fail
+	d.table.BlockDoH = opt.BlockDoH
+	stopDNS, err := d.startTCPDNS(ctx, opt.Query)
+	if err != nil {
+		cancel()
+		drv.release()
+		return nil, nil, err
+	}
 	self := uint32(os.Getpid())
 	observe := func(e Event) {
 		if e.Local.Port() == 0 || e.Remote.Port() == 0 && e.Proto != UDP {
@@ -42,6 +50,12 @@ func Open(parent context.Context, dev tun.Device, opt Options) (*Device, func(),
 			if e.PID == self {
 				if e.Remote == opt.Node {
 					action = Direct
+				}
+			} else if e.Remote.Port() == 53 && opt.Rules.Mode == Except {
+				if p, ok := process(e.PID); ok && strings.EqualFold(p.Path, opt.SystemHost) {
+					action = Direct
+				} else {
+					action = opt.Rules.Route(e.PID, process)
 				}
 			} else if e.Proto == UDP && e.Local.Port() == 68 && e.Remote.Port() == 67 && e.Local.Addr().Is4() {
 				// Исключение DHCP не должно открывать произвольный UDP-сокет.
@@ -137,6 +151,7 @@ func Open(parent context.Context, dev tun.Device, opt Options) (*Device, func(),
 		cancel()
 		drv.stop()
 		wg.Wait()
+		stopDNS()
 		drv.release()
 	}, nil
 }

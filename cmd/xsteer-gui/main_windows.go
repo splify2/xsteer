@@ -37,7 +37,7 @@ type app struct {
 	connect, stopJob                                      *walk.PushButton
 	profiles, nodes, transport, sni                       *walk.ComboBox
 	link, root, label, key, routes, host, hash, invitePIN *walk.LineEdit
-	children, kill, auto, login                           *walk.CheckBox
+	children, kill, auto, login, doh                      *walk.CheckBox
 	scope, running                                        *walk.ComboBox
 	apps                                                  *walk.ListBox
 	hint                                                  *walk.TextLabel

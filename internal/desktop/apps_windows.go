@@ -133,29 +133,21 @@ func runApps(ctx context.Context, c *Controller, p Profile, cfg *conf.Conf, sec 
 	defer cancel(nil)
 	traffic, closeTraffic, err := appvpn.Open(ctx, dev, appvpn.Options{
 		Rules: g.rules, Address: addr, Node: ep, SystemHost: g.systemHost,
-		Query: resolver.query, Guard: g.refresh, Fail: cancel,
+		BlockDoH: policy.BlockDoH, Query: resolver.query, Guard: g.refresh, Fail: cancel,
 	})
 	if err != nil {
 		return fmt.Errorf("WinDivert недоступен. Выберите SOCKS5 в разделе «Туннель». Причина — %w", err)
 	}
-	stopDNS, err := startDNS(ctx, "127.0.0.1:53", resolver)
-	if err != nil {
-		closeTraffic()
-		return fmt.Errorf("xdns или порт 53 — %w", err)
-	}
-	defer stopDNS()
+	defer resolver.close()
 	closeTraffic = sync.OnceFunc(closeTraffic)
 	defer closeTraffic()
 	defer tun.TeardownRoutes(dev.Name())
-	if err = tun.SetDNS(dev.Name(), []string{"127.0.0.1"}); err != nil {
-		return fmt.Errorf("системный DNS — %w", err)
-	}
 	if g.dynamic {
 		var wg sync.WaitGroup
 		wg.Go(func() { g.watch(ctx, cancel) })
 		defer wg.Wait()
 	}
-	c.Logf("WinDivert включён. TCP и UDP, блокировка IPv6 и защита при обрыве для приложений VPN. Системный DNS через xdns")
+	c.Logf("WinDivert включён. TCP и UDP, блокировка IPv6 и защита при обрыве для приложений VPN. Собственные запросы приложений VPN по TCP/UDP 53 идут через xdns")
 	err = c.runClient(live, cfg, sec, traffic, false, true, physical)
 	if ctx.Err() == nil {
 		if cause := context.Cause(live); cause != nil {

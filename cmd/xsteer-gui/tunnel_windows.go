@@ -51,7 +51,7 @@ func (a *app) tunnelPage() d.TabPage {
 				a.apps.SetToolTipText(a.paths[i])
 			}
 		}},
-		row(d.CheckBox{AssignTo: &a.children, Text: "Включать дочерние процессы"}, d.HSpacer{}, d.PushButton{AssignTo: &a.removeExe, Text: "Убрать", OnClicked: a.removeApp}),
+		row(d.CheckBox{AssignTo: &a.children, Text: "Включать дочерние процессы"}, d.CheckBox{AssignTo: &a.doh, Text: "Блокировать известные адреса DoH"}, d.HSpacer{}, d.PushButton{AssignTo: &a.removeExe, Text: "Убрать", OnClicked: a.removeApp}),
 		row(label("Подсети"), d.LineEdit{AssignTo: &a.routes, CueBanner: "10.77.0.0/24, 192.168.10.0/24"}),
 		row(d.CheckBox{AssignTo: &a.kill, Text: "Блокировать прямой выход при обрыве связи"}, d.HSpacer{}, d.PushButton{Text: "Сохранить настройки", MinSize: d.Size{Width: 160, Height: 30}, OnClicked: a.savePolicy}))
 }
@@ -126,6 +126,7 @@ func (a *app) tunnelControls() {
 	a.routes.SetEnabled(editable && (mode == subnets || mode == socks))
 	a.kill.SetEnabled(editable && !transparent)
 	a.children.SetEnabled(editable && transparent)
+	a.doh.SetEnabled(editable && transparent)
 	a.running.SetEnabled(apps)
 	a.apps.SetEnabled(apps)
 	for _, b := range []*walk.PushButton{a.addExe, a.fromFile, a.removeExe, a.refreshExe} {
@@ -152,7 +153,7 @@ func (a *app) modeChanged() {
 			if mode == exceptApps {
 				direction = "Приложения из списка выходят напрямую."
 			}
-			a.hint.SetText(direction + " Выберите процесс или введите имя EXE. WinDivert защищает TCP и UDP, блокирует IPv6 для VPN. Системный DNS общий через xdns.")
+			a.hint.SetText(direction + " Выберите процесс или введите имя EXE. WinDivert защищает TCP и UDP, блокирует IPv6 для VPN. Собственные запросы на порт 53 идут через xdns. Общий DNS Windows не меняется.")
 		}
 	case socks:
 		a.hint.SetText("Выберите EXE и укажите в программе SOCKS5 127.0.0.1:10808. Работает только TCP. Прямой выход выбранных программ заблокирован. Подсети действуют для всех.")
@@ -183,6 +184,7 @@ func (a *app) saveSettings() bool {
 		}
 		policy.Kill = true
 		policy.Children = a.children.Checked()
+		policy.BlockDoH = a.doh.Checked()
 		policy.Apps = slices.Clone(a.paths)
 	case socks:
 		if len(a.paths) == 0 {
