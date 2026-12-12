@@ -6,11 +6,13 @@ import (
 	"encoding/hex"
 	"fmt"
 	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/xlink"
 	"net"
 	"net/netip"
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Пределы. Совпадают с движком на C (XS_PEERS_MAX и прочие) — конфигурация носится между
@@ -30,7 +32,7 @@ const (
 	// разумный список исключений; таблица маршрутов — просто срез, платить за запас нечем.
 	AllowedMax = 64
 	// ConfMax — предел файла. Больший отвергается, а не читается частично.
-	ConfMax = 16 * 1024
+	ConfMax = 96 * 1024
 	// LinkMax повторяет предел канала из пакета wire; продублирован здесь, чтобы разбор не
 	// зависел от него импортом: conf обязан собираться сам по себе, его читают утилиты.
 	LinkMax = 1500
@@ -251,14 +253,18 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 		if label, ok := strings.CutPrefix(rawLine, "# XToken "); ok && len(label) <= 64 {
 			c.TokenLabel = label
 		}
-		if v, ok := strings.CutPrefix(rawLine, "# XNodes64 "); ok && len(v) <= 624 {
-			if b, e := base64.StdEncoding.Strict().DecodeString(v); e == nil {
-				c.SignedNodes = b
+		if strings.HasPrefix(rawLine, "# XNodes64 ") || strings.HasPrefix(rawLine, "# XNodesHex ") {
+			if len(c.SignedNodes) > 0 {
+				return nil, nil, provider.ErrCert
 			}
-		}
-		if v, ok := strings.CutPrefix(rawLine, "# XNodesHex "); ok && len(v) <= 936 {
-			if b, e := hex.DecodeString(v); e == nil {
-				c.SignedNodes = b
+			var err error
+			if v, ok := strings.CutPrefix(rawLine, "# XNodes64 "); ok {
+				c.SignedNodes, err = base64.StdEncoding.Strict().DecodeString(v)
+			} else {
+				c.SignedNodes, err = hex.DecodeString(strings.TrimPrefix(rawLine, "# XNodesHex "))
+			}
+			if err != nil || len(c.SignedNodes) == 0 || len(c.SignedNodes) > xlink.DirectoryMax {
+				return nil, nil, provider.ErrCert
 			}
 		}
 		line := strings.Trim(rawLine, " \t")
@@ -511,6 +517,16 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 				pe.Allowed = append(pe.Allowed, a)
 			}
 		case ieq(key, "Endpoint"):
+			if _, _, ok := provider.SplitName(val); ok {
+				if pe.Endpoint != "" {
+					return nil, nil, provider.ErrCert
+				}
+				pe.Endpoint = val
+				continue
+			}
+			if pe.Endpoint != "" {
+				return nil, nil, provider.ErrCert
+			}
 			colon := strings.LastIndexByte(val, ':')
 			if colon < 0 {
 				return nil, nil, fmt.Errorf("строка %d: Endpoint должен быть вида адрес:порт", lineNo)
@@ -539,6 +555,34 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 		}
 	}
 
+	// Внутреннее имя разрешается исключительно из каталога, до проверки TLS.
+	if len(c.SignedNodes) > 0 {
+		d, e := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+		if !c.Provider || e != nil {
+			return nil, nil, provider.ErrCert
+		}
+		d.Bind(&c.Trust)
+		if role == RoleSpoke && len(c.Peers) == 1 {
+			p := &c.Peers[0]
+			if c.Trust.Names != nil {
+				n, ok := d.Named(p.Endpoint)
+				if !ok || p.Pub != n.Key {
+					return nil, nil, provider.ErrCert
+				}
+				if c.TLSName == n.Name {
+					c.TLSName = n.Addr.Addr().String()
+				}
+				p.Endpoint, p.EndpointPort = n.Addr.Addr().String(), int(n.Addr.Port())
+			} else if n, ok := d.Find(p.Pub); !ok || p.Endpoint != n.Addr.Addr().String() || p.EndpointPort != int(n.Addr.Port()) {
+				return nil, nil, provider.ErrCert
+			}
+		}
+	}
+	for _, p := range c.Peers {
+		if p.Endpoint != "" && p.EndpointPort == 0 {
+			return nil, nil, provider.ErrCert
+		}
+	}
 	// ---- проверки целого файла ----
 	if err := c.ValidateTLS(role); err != nil {
 		return nil, nil, err

@@ -82,8 +82,8 @@ func Post(ctx context.Context, t invite.Target, path string, body []byte, roots 
 	if resp.StatusCode != 200 {
 		return nil, ErrAccess
 	}
-	b, e := io.ReadAll(io.LimitReader(resp.Body, 65537))
-	if e != nil || len(b) > 65536 {
+	b, e := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
+	if e != nil || len(b) > 2<<20 {
 		return nil, ErrAccess
 	}
 	return b, nil
@@ -121,7 +121,7 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 	}
 	pub := [32]byte(key.PublicKey().Bytes())
 	r, e := Post(ctx, target, "/v2/bootstrap", pub[:], roots)
-	if e != nil || len(r) < 38 || string(r[:4]) != "XSB2" || [32]byte(r[4:]) != target.Root || len(r) < 38+int(r[37]) {
+	if e != nil || len(r) < 38 || (string(r[:4]) != "XSB2" && string(r[:4]) != "XSB3") || [32]byte(r[4:]) != target.Root || len(r) < 38+int(r[37]) {
 		return nil, ErrAccess
 	}
 	label := string(r[38 : 38+int(r[37])])
@@ -129,6 +129,14 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 		return nil, ErrAccess
 	}
 	list := r[38+int(r[37]):]
+	index := r[36] & 0x3f
+	named := string(r[:4]) == "XSB3"
+	if named {
+		if len(list) == 0 || index != 0 {
+			return nil, ErrAccess
+		}
+		index, list = list[0], list[1:]
+	}
 	var ca []byte
 	if r[36]&0x40 != 0 {
 		if len(list) < 2 {
@@ -140,17 +148,26 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 		}
 		ca, list = list[2:2+size], list[2+size:]
 	}
-	nodes, e := Verify(target.Root, list, uint64(time.Now().Unix()))
-	index := r[36] & 0x3f
-	if e != nil || int(index) >= len(nodes) {
+	trust := provider.Trust{Root: target.Root}
+	d, e := xlink.Verify(list, trust, uint64(time.Now().Unix()))
+	if e != nil || int(index) >= len(d.Nodes) {
 		return nil, ErrAccess
 	}
-	hub := nodes[index]
+	d.Bind(&trust)
+	if named != (trust.Names != nil) || target.Name != "" && !named {
+		return nil, ErrAccess
+	}
+	if target.Name != "" {
+		if _, ok := d.Named(target.Name); !ok {
+			return nil, ErrAccess
+		}
+	}
+	hub := d.Nodes[index]
 	if hub.Modes&1 == 0 {
 		return nil, ErrAccess
 	}
-	cfg := &conf.Conf{Provider: true, TLSName: hub.Address.Addr().String(), TLSCA: ca, Transport: "auto", Addr: 0x0a4d0002, AddrPlen: 24, Trust: provider.Trust{Root: target.Root},
-		Peers: []conf.Peer{{Pub: hub.Key, Endpoint: hub.Address.Addr().String(), EndpointPort: int(hub.Address.Port()), Allowed: []conf.Allowed{{Net: 0x0a4d0000, Mask: 0xffffff00, Plen: 24}}}}}
+	cfg := &conf.Conf{Provider: true, TLSName: hub.Addr.Addr().String(), TLSCA: ca, Transport: "auto", Addr: 0x0a4d0002, AddrPlen: 24, Trust: trust,
+		Peers: []conf.Peer{{Pub: hub.Key, Endpoint: hub.Addr.Addr().String(), EndpointPort: int(hub.Addr.Port()), Allowed: []conf.Allowed{{Net: 0x0a4c0000, Mask: 0xfffc0000, Plen: 14}}}}}
 	sec := &conf.Secrets{HasPriv: true, Priv: [32]byte(key.Bytes())}
 	defer sec.Wipe()
 	cfg.TokenLabel, cfg.SignedNodes = label, list
@@ -165,7 +182,7 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 	if e != nil {
 		return nil, ErrAccess
 	}
-	nc, e := carrier.DialTCP(ctx, &net.Dialer{Timeout: 5 * time.Second}, hub.Address.String())
+	nc, e := carrier.DialTCP(ctx, &net.Dialer{Timeout: 5 * time.Second}, hub.Addr.String())
 	if e != nil {
 		return nil, ErrAccess
 	}
