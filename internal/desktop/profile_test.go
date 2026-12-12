@@ -1,0 +1,98 @@
+package desktop
+
+import (
+	"bytes"
+	"encoding/json"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/makiuchi-d/gozxing"
+	"github.com/makiuchi-d/gozxing/qrcode"
+	"github.com/splify2/xsteer/conf"
+)
+
+func TestИмпортИХранилище(t *testing.T) {
+	key := conf.KeyEncodeURL([32]byte{4})
+	link := "xsboot://127.0.0.1:9000?pk=" + key
+	code, e := qrcode.NewQRCodeWriter().EncodeWithoutHint(link, gozxing.BarcodeFormat_QR_CODE, 320, 320)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var buf bytes.Buffer
+	if e = png.Encode(&buf, code); e != nil {
+		t.Fatal(e)
+	}
+	raw, e := ReadImport(&buf)
+	if e != nil || raw != link {
+		t.Fatal(e)
+	}
+	p, e := Import(t.Context(), raw, key, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, bad := range []string{raw, raw + "&pk=x", raw + "&root=none", "xsboot://127.0.0.1:0?token=secret", "xs://secret"} {
+		if _, e := Import(t.Context(), bad, "", nil); e == nil || strings.Contains(e.Error(), "secret") {
+			t.Fatal(e)
+		}
+	}
+	transform := func(b []byte) ([]byte, error) {
+		o := bytes.Clone(b)
+		for i := range o {
+			o[i] ^= 0x55
+		}
+		return o, nil
+	}
+	store := Store{filepath.Join(t.TempDir(), "state"), transform, transform}
+	if e = store.Save(Vault{Profiles: []Profile{p}}); e != nil {
+		t.Fatal(e)
+	}
+	data, _ := os.ReadFile(store.Path)
+	if bytes.Contains(data, []byte("PrivateKey")) {
+		t.Fatal("открытый ключевой файл")
+	}
+	v, e := store.Load()
+	if e != nil || v.Profiles[0].Config != p.Config {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(store.Path, []byte("!"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = store.Load(); e == nil {
+		t.Fatal("повреждение не замечено")
+	}
+}
+
+func TestТокен(t *testing.T) {
+	k := conf.KeyEncodeURL([32]byte{2})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.String() != "/.well-known/xsteer/bootstrap" || r.Header.Get("Authorization") != "Bearer abc" {
+			t.Error("контракт")
+		}
+		json.NewEncoder(w).Encode(Network{k, []Node{{"127.0.0.1:8080", k}}})
+	}))
+	defer server.Close()
+	link := "xsboot" + strings.TrimPrefix(server.URL, "https") + "?token=abc"
+	p, e := Import(t.Context(), link, k, server.Client())
+	if e != nil || strings.Contains(p.Config, "token=") {
+		t.Fatal(e)
+	}
+	if _, e = Import(t.Context(), link, conf.KeyEncodeURL([32]byte{3}), server.Client()); e == nil {
+		t.Fatal("подмена корня")
+	}
+}
+func TestМаршруты(t *testing.T) {
+	for _, p := range []Policy{{}, {Routes: "::/0"}, {Routes: "0.0.0.0/0"}, {Apps: []string{"\\\\server\\app.exe"}}, {Apps: []string{".."}}} {
+		if _, e := p.Prefixes(); e == nil {
+			t.Fatal(p)
+		}
+	}
+	routes, e := (Policy{Routes: "10.1.1.4/24, 10.77.0.0/16", Apps: []string{"C:\\Apps\\app.exe"}}).Prefixes()
+	if e != nil || len(routes) != 2 || routes[0] != "10.1.1.0/24" {
+		t.Fatal(e, routes)
+	}
+}
