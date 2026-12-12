@@ -4,13 +4,16 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -56,5 +59,36 @@ func TestПодписанноеОбновление(t *testing.T) {
 	b, _ = json.Marshal(m)
 	if _, e = ParsePackage(b, pin, 1); e == nil {
 		t.Fatal("подмена манифеста")
+	}
+}
+
+func TestSignManifestScript(t *testing.T) {
+	if _, err := exec.LookPath("openssl"); err != nil || runtime.GOOS == "windows" {
+		t.Skip("нужен OpenSSL и sh")
+	}
+	pub, private, _ := ed25519.GenerateKey(nil)
+	der, _ := x509.MarshalPKCS8PrivateKey(private)
+	key := filepath.Join(t.TempDir(), "update.pem")
+	if err := os.WriteFile(key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pin := base64.StdEncoding.EncodeToString(pub)
+	cmd := exec.Command("sh", "../../packaging/windows/sign-manifest.sh", runtime.GOARCH, "42", "update_test.go", "https://example.org/setup.exe")
+	cmd.Env = append(os.Environ(), "XSTEER_UPDATE_KEY="+key, "UPDATE_PUBLIC_KEY="+pin)
+	raw, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v %s", err, raw)
+	}
+	m, err := ParsePackage(raw, pin, 41)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open("update_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err = m.Verify(file); err != nil {
+		t.Fatal(err)
 	}
 }

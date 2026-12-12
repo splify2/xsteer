@@ -28,8 +28,23 @@ c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2  x64/WinDivert.
 14a0cb5214d536e4fdae6aa3f5696f981eeda106cd026e9794bba489ee79d628  LICENSE
 SUMS
 )
+if [ -n "${XSTEER_SIGN_CERT:-}${XSTEER_SIGN_KEY:-}" ]; then
+ : "${XSTEER_SIGN_CERT:?Задайте путь к сертификату}" "${XSTEER_SIGN_KEY:?Задайте путь к ключу}"
+ command -v osslsigncode >/dev/null
+elif [ -z "${SIGN_EXE:-}" ]; then
+ echo "Предупреждение: сборка без подписи Authenticode" >&2
+fi
 sign() {
- if [ -n "${SIGN_EXE:-}" ]; then "$SIGN_EXE" "$1"; fi
+ if [ -n "${XSTEER_SIGN_CERT:-}" ]; then
+  tmp=$(mktemp -d "$(dirname "$1")/.sign.XXXXXX")
+  trap 'rm -f "$tmp/signed.exe"; rmdir "$tmp"' EXIT
+  osslsigncode sign -certs "$XSTEER_SIGN_CERT" -key "$XSTEER_SIGN_KEY" \
+   -ts "${XSTEER_TIMESTAMP_URL:-http://timestamp.digicert.com}" -h sha256 \
+   -in "$1" -out "$tmp/signed.exe"
+  mv "$tmp/signed.exe" "$1"
+  rmdir "$tmp"
+  trap - EXIT
+ elif [ -n "${SIGN_EXE:-}" ]; then "$SIGN_EXE" "$1"; fi
 }
 for arch in amd64 arm64; do
  export GOARCH="$arch"
