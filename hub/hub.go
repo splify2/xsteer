@@ -605,13 +605,15 @@ func Run(ctx context.Context, opt Options) error {
 
 	// Правило против RST собственного ядра. Хабу оно нужнее, чем пиру: на его порту нет
 	// слушающего сокета, поэтому ядро отвечает RST на КАЖДОЕ рукопожатие пира.
-	if g, err := link.GuardUpServer(opt.Conf.ListenPort); err != nil {
-		h.logf("правило против RST не встало (%v): если порт %d не закрыт политикой firewall, "+
-			"ядро будет рвать сессии", err, opt.Conf.ListenPort)
-	} else {
-		h.guard = g
+	if !opt.StreamOnly {
+		if g, err := link.GuardUpServer(opt.Conf.ListenPort); err != nil {
+			h.logf("правило против RST не встало (%v): если порт %d не закрыт политикой firewall, "+
+				"ядро будет рвать сессии", err, opt.Conf.ListenPort)
+		} else {
+			h.guard = g
+		}
+		defer h.guard.Down()
 	}
-	defer h.guard.Down()
 
 	// Воркеры. В обычном режиме у каждого свой сырой сокет (поддельный TCP); в режиме потока сырых
 	// сокетов нет вовсе, НО воркер с очередью устройства нужен и там: без него некому читать ОТВЕТЫ

@@ -339,6 +339,8 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 		return
 	}
 	if hs.Provider {
+		stop := context.AfterFunc(ctx, func() { nc.Close() })
+		defer stop()
 		ch := noise.Channel{}
 		if _, ok := nc.(noise.DatagramConn); ok && found >= 0 && h.opt.Conf.LosslessPort != 0 {
 			ch.Mask |= provider.Lossless
