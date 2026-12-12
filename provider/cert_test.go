@@ -12,7 +12,7 @@ func TestTrust(t *testing.T) {
 	k := [32]byte{42}
 	ca := Trust{Root: [32]byte(a)}
 	sign := func(role byte, key [32]byte, sk ed25519.PrivateKey) []byte {
-		x, e := (Cert{role, 3, 10, 20, key}).Sign(sk)
+		x, e := (Cert{Role: role, Rights: 3, Start: 10, End: 20, Key: key}).Sign(sk)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -57,8 +57,43 @@ func FuzzIssue(f *testing.F) {
 	f.Fuzz(func(t *testing.T, b []byte) {
 		x := Cert{Role: Device, Rights: Tun, Start: 2, End: 7, Key: [32]byte{3}}
 		chain, e := x.Issue(priv, b)
-		if e == nil && (len(chain) != len(b)+Size || len(chain)%Size != 0 || len(chain) > Size*3 || !ed25519.Verify(pub, chain[len(b):len(b)+64], chain[len(b)+64:])) {
+		if e == nil && (len(chain) != len(b)+Size || len(chain) > MaxChain || !ed25519.Verify(pub, chain[len(b):len(b)+64], chain[len(b)+64:])) {
 			t.Fatal("неверный результат выпуска")
 		}
 	})
+}
+
+func TestNames(t *testing.T) {
+	root, sk, _ := ed25519.GenerateKey(nil)
+	mid, mk, _ := ed25519.GenerateKey(nil)
+	p := Cert{Role: Intermediate, Start: 1, End: 10, Rights: 31, Name: "sub.domain.xst", Key: [32]byte(mid)}
+	prefix, e := p.Sign(sk)
+	if e != nil {
+		t.Fatal(e)
+	}
+	c := Cert{Role: Hub, Start: 1, End: 10, Rights: Tun, Key: [32]byte{1}, Name: "aa.sub.domain.xst"}
+	chain, e := c.Issue(mk, prefix)
+	tr := Trust{Root: [32]byte(root), Names: map[[32]byte]string{c.Key: c.Name}, NamesUntil: 9}
+	got, err := tr.Verify(chain, c.Key, true, Tun, 5)
+	if e != nil || err != nil || got != c || tr.CheckHub(got, 5) != nil {
+		t.Fatal(e, err, got)
+	}
+	tr.Names[c.Key] = "bb.sub.domain.xst"
+	if tr.CheckHub(got, 5) == nil {
+		t.Fatal("подмена имени")
+	}
+	chain[len(prefix)+64] ^= 1
+	if _, e = tr.Verify(chain, c.Key, true, Tun, 5); e == nil {
+		t.Fatal("подмена подписи")
+	}
+	for _, bad := range []string{"", "a.domain.xst", "a.badsub.domain.xst", "-a.sub.domain.xst", "a-.sub.domain.xst", "A.sub.domain.xst", "a..sub.domain.xst", "*.sub.domain.xst"} {
+		c.Name = bad
+		if _, e = c.Issue(mk, prefix); e == nil {
+			t.Fatal(bad)
+		}
+		leaf, _ := c.Sign(mk)
+		if _, e = tr.Verify(append(prefix, leaf...), c.Key, true, Tun, 5); e == nil {
+			t.Fatal(bad)
+		}
+	}
 }
