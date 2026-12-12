@@ -209,6 +209,7 @@ func (s *Network) selectDefaults(names []string) {
 // Управляющая нода получает только открытые сертификаты и каталог.
 // Главная использует уже проверенные ключи участников своего снимка.
 type tlsUpdate struct {
+	Roster []byte
 	Certs  [][]byte
 	Signed []byte
 }
@@ -228,7 +229,7 @@ func (n *Node) signTLSRequest(s Network, msg []byte) []byte {
 	if s.reissue(k, names) != nil {
 		return nil
 	}
-	out := tlsUpdate{Signed: s.Signed}
+	out := tlsUpdate{Signed: s.Signed, Roster: s.Roster}
 	for _, m := range s.Members {
 		out.Certs = append(out.Certs, m.TLSCert)
 	}
@@ -252,7 +253,7 @@ func (n *Node) refreshTLS(s *Network, names []string) error {
 	if err != nil || json.Unmarshal(b, &update) != nil || len(update.Certs) != len(s.Members) {
 		return denied
 	}
-	s.SNI, s.Signed = names, update.Signed
+	s.SNI, s.Signed, s.Roster = names, update.Signed, update.Roster
 	for i, der := range update.Certs {
 		s.Members[i].TLSCert = der
 		s.Members[i].ServerName = names[0]

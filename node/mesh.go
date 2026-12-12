@@ -102,6 +102,7 @@ func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 			return e
 		}
 		m.Name = t.NodeName
+		m.Disabled, m.Port, m.Load, m.LinkKbps, m.Override = false, 0, 0, 0, 0
 		if s.Main != n.id {
 			return n.delegate(s, m)
 		}
@@ -245,13 +246,17 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 		}
 		return
 	}
-	if op == refresh || op == signMember || op == signTLS {
+	if op == refresh || op == signMember || op == signTLS || op == signDirectory {
 		n.mu.Lock()
 		s := n.data.Network
 		m := s.member(s.Manager)
 		ok := m != nil && m.Key == key && s.Manager != n.id
 		n.mu.Unlock()
 		if !ok {
+			return
+		}
+		if op == signDirectory {
+			n.signDirectory(x, s, p)
 			return
 		}
 		if op == signTLS {
@@ -450,6 +455,7 @@ func (n *Node) Run(ctx context.Context) error {
 	hubDone := make(chan struct{})
 	go func() { defer close(hubDone); failures <- hub.Run(ctx, opt) }()
 	defer func() { cancel(); <-hubDone }()
+	go n.maintain(ctx)
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	go func() {
@@ -546,6 +552,7 @@ func meshRPC(m Member, ca []byte, priv Key, trust provider.Trust, op byte, msg [
 
 // Главная нода подписывает членство по запросу управляющей. Ключ корня остаётся у неё.
 type delegation struct {
+	Roster []byte
 	Member Member
 	Signed []byte
 }
@@ -570,7 +577,7 @@ func (n *Node) signMember(x *noise.Session, s Network, b []byte) {
 	} else if s.add(m, k) != nil {
 		return
 	}
-	answer, _ := json.Marshal(delegation{*s.member(m.ID), s.Signed})
+	answer, _ := json.Marshal(delegation{s.Roster, *s.member(m.ID), s.Signed})
 	sendParts(x, answer)
 }
 func (n *Node) delegate(s *Network, m Member) error {
@@ -585,7 +592,7 @@ func (n *Node) delegate(s *Network, m Member) error {
 	} else {
 		s.Members = append(s.Members, d.Member)
 	}
-	s.Signed = d.Signed
+	s.Signed, s.Roster = d.Signed, d.Roster
 	return s.validate()
 }
 
@@ -606,7 +613,8 @@ func (n *Node) load(slot, delta int) {
 	default:
 	}
 	m := n.stats[n.id]
-	m.Load = min(100, 100*n.active/hub.DeviceSlots)
+	m.Connections = n.active
+	m.Load = min(100, (100*n.active+n.data.Network.capacity()-1)/n.data.Network.capacity())
 	n.stats[n.id] = m
 }
 
