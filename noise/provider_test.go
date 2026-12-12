@@ -48,10 +48,10 @@ func TestVersions(t *testing.T) {
 }
 
 func TestChannelModes(t *testing.T) {
-	for mode := byte(0); mode <= 3; mode++ {
+	for mode := byte(0); mode <= 5; mode++ {
 		for mask := uint16(0); mask <= 32; mask++ {
 			want := mode == 0 && (mask == 1 || mask == 2 || mask == 4 || mask == 8 || mask == 16) ||
-				mode == 1 && mask == provider.Link || mode == 2 && mask == provider.Down
+				mode == 1 && mask == provider.Link || mode == 2 && mask == provider.Down || mode == PathMode && mask == provider.Tun || (mode == MeshMode || mode == ProbeMode) && mask == provider.Link
 			if (Channel{Mode: mode, Mask: mask}).allowed() != want {
 				t.Fatal(mode, mask)
 			}

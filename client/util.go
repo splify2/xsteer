@@ -35,20 +35,21 @@ func ip4str(v uint32) string {
 // Секретов здесь нет ни одного, и это не обещание, а следствие: собирается снимок из счётчиков и
 // из conf.Conf, до приватного ключа отсюда не дотянуться.
 type State struct {
-	Schema       int    `json:"schema"`
-	Device       string `json:"device"`
-	Up           bool   `json:"up"`
-	Conns        int    `json:"conns"`
-	MTU          int    `json:"mtu"`
-	MTUConfirmed int    `json:"mtu_confirmed"`
-	Hub          string `json:"hub"`
-	HubKey       string `json:"hub_key"`
-	HandshakeAge int64  `json:"handshake_age"`
-	TXPackets    uint64 `json:"tx_packets"`
-	TXBytes      uint64 `json:"tx_bytes"`
-	RXPackets    uint64 `json:"rx_packets"`
-	RXBytes      uint64 `json:"rx_bytes"`
-	Dropped      uint64 `json:"dropped"`
+	Paths        []PathStatus `json:"xlink,omitempty"`
+	Schema       int          `json:"schema"`
+	Device       string       `json:"device"`
+	Up           bool         `json:"up"`
+	Conns        int          `json:"conns"`
+	MTU          int          `json:"mtu"`
+	MTUConfirmed int          `json:"mtu_confirmed"`
+	Hub          string       `json:"hub"`
+	HubKey       string       `json:"hub_key"`
+	HandshakeAge int64        `json:"handshake_age"`
+	TXPackets    uint64       `json:"tx_packets"`
+	TXBytes      uint64       `json:"tx_bytes"`
+	RXPackets    uint64       `json:"rx_packets"`
+	RXBytes      uint64       `json:"rx_bytes"`
+	Dropped      uint64       `json:"dropped"`
 }
 
 // Snapshot собирает состояние. Счётчики читаются без общего замка: они только растут, и
@@ -62,8 +63,14 @@ func (c *Client) Snapshot(devName string) State {
 	// Одно чтение на оба поля: между двумя Load последняя сессия может уйти, и наружу уехала бы
 	// пара «поднят, соединений ноль», по смыслу невозможная.
 	up := c.stats.up.Load()
+	var paths []PathStatus
+	for i := range c.pathStatus {
+		if p := c.pathStatus[i].Load(); p != nil {
+			paths = append(paths, *p)
+		}
+	}
 	return State{
-		Schema:       1,
+		Paths: paths, Schema: 1,
 		Device:       devName,
 		Up:           up > 0,
 		Conns:        int(up),

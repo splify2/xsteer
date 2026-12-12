@@ -345,6 +345,9 @@ func render(c *Conf, s *Secrets) (string, error) {
 		if c.Transport != "" {
 			fmt.Fprintf(&b, "Transport = %s\n", c.Transport)
 		}
+		if c.LinkKbps > 0 {
+			fmt.Fprintf(&b, "LinkKbps = %d\n", c.LinkKbps)
+		}
 		if c.BrutalBPS > 0 {
 			fmt.Fprintf(&b, "BrutalBPS = %d\n", c.BrutalBPS)
 		}

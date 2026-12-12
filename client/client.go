@@ -38,6 +38,7 @@ import (
 	"github.com/splify2/xsteer/route"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
+	"github.com/splify2/xsteer/xlink"
 )
 
 // Options — что нужно клиенту, чтобы подняться.
@@ -126,11 +127,15 @@ type Options struct {
 
 // Client — поднятый туннель.
 type Client struct {
-	retryUDP [wire.ConnsMax]time.Time
-	opt      Options
-	hub      hubInfo
-	devs     []tun.Device
-	guard    *link.Guard
+	paths                xlink.Book
+	probing              atomic.Bool
+	pathStatus           [wire.ConnsMax]atomic.Pointer[PathStatus]
+	logAfter, probeAfter [wire.ConnsMax]time.Time
+	retryUDP             [wire.ConnsMax]time.Time
+	opt                  Options
+	hub                  hubInfo
+	devs                 []tun.Device
+	guard                *link.Guard
 
 	// dialControl — хук, привязывающий НАШ сокет к физическому интерфейсу, чтобы соединение к
 	// хабу не уходило в туннель. nil означает «привязки нет»: либо система её не требует

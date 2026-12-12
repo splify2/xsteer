@@ -1,0 +1,257 @@
+package client
+
+import (
+	"context"
+	"encoding/binary"
+	"net"
+	"net/netip"
+	"sort"
+	"sync/atomic"
+	"time"
+
+	"github.com/splify2/xsteer/noise"
+	"github.com/splify2/xsteer/tun"
+	"github.com/splify2/xsteer/wire"
+	"github.com/splify2/xsteer/xlink"
+)
+
+type PathStatus struct {
+	Connection     int
+	Local, Peer    xlink.Report
+	Entry, Summary string
+}
+type prepared struct {
+	nc                    net.Conn
+	st                    *wire.Stream
+	tx, rx                *noise.Keys
+	mtu                   int
+	enabled               bool
+	path                  xlink.Path
+	action, result, shelf uint32
+}
+
+func (p *prepared) close() { p.nc.Close(); p.tx.Close(); p.rx.Close() }
+
+type monitor struct {
+	current  *prepared
+	home     xlink.Path
+	meter    xlink.Meter
+	list     xlink.Directory
+	id       int
+	seq      atomic.Uint32
+	at       atomic.Int64
+	sent     atomic.Uint64
+	report   atomic.Pointer[xlink.Report]
+	lastID   uint32
+	requests chan search
+}
+type search struct {
+	report    xlink.Report
+	remote    xlink.Capacity
+	list      xlink.Directory
+	candidate bool
+}
+
+func (c *Client) startMonitor(p *prepared, home xlink.Path, id int) *monitor {
+	if !p.enabled {
+		return nil
+	}
+	m := &monitor{current: p, home: home, id: id, requests: make(chan search, 1)}
+	r := &xlink.Report{Capacity: xlink.Capacity{CPU: noise.CipherKbps(p.tx.Kind()), Limit: c.opt.Conf.LinkKbps},
+		EntryIP: binary.BigEndian.Uint32(p.path.Addr.Addr().AsSlice()), Port: uint32(p.path.Addr.Port()), Transport: uint32(p.path.Transport),
+		Action: p.action, Result: p.result, Shelf: p.shelf}
+	if p.path.Transport == 2 {
+		r.Limit = xlink.Limit(r.Limit, c.opt.Conf.BrutalBPS)
+	}
+	m.report.Store(r)
+	return m
+}
+func (m *monitor) send() error {
+	id := m.seq.Add(1)
+	m.sent.Store(m.current.st.TxNext())
+	m.at.Store(nowMS())
+	return m.current.tx.WriteLink(m.current.st, xlink.ReportOp, id, m.report.Load().Encode())
+}
+func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
+	f, b, e := wire.ParseFrame(pt, 2)
+	if e != nil || f.Op != xlink.ReplyOp || f.ID <= m.lastID || f.ID > m.seq.Load() || len(b) < xlink.ReportSize || m.current.st.Expired() {
+		return noise.ErrChannel
+	}
+	peer, ok := xlink.Decode(b[:xlink.ReportSize])
+	if !ok || peer.Received > m.sent.Load()+wire.MaxRecord {
+		return noise.ErrChannel
+	}
+	m.lastID = f.ID
+	now := time.Now()
+	if len(b) > xlink.ReportSize {
+		list, e := xlink.ReadDirectory(b[xlink.ReportSize:], c.opt.Conf.Trust, uint64(now.Unix()))
+		if e == nil && list.Start >= m.list.Start {
+			m.list = list
+		}
+	}
+	stats := xlink.Stats(m.current.nc)
+	if stats.RTT == 0 || m.current.path.Key != m.home.Key {
+		stats.RTT = uint32(max(int64(1), nowMS()-m.at.Load()) * 1000)
+	}
+	r := m.meter.Measure(now, peer.Received, rel, stats)
+	prev := m.report.Load()
+	r.EntryIP, r.Port, r.Transport = prev.EntryIP, prev.Port, prev.Transport
+	r.Action, r.Result = prev.Action, prev.Result
+	r.Capacity = prev.Capacity
+	r.Uplink, r.Busy = c.paths.Update(now, xlink.ID{Key: m.home.Key, Conn: m.id}, m.meter.Outgoing, peer)
+	r.Loss = max(r.Loss, peer.Loss)
+	r.Class, r.Confidence, r.Shelf = m.meter.Push(xlink.Sample{Rate: r.Rate, RTT: r.RTT, Loss: r.Loss}, r.Capacity, peer.Capacity)
+	if r.Shelf == 0 && r.Action != 0 {
+		r.Shelf = m.current.shelf
+	}
+	m.report.Store(&r)
+	st := &PathStatus{m.id, r, peer, m.current.path.Addr.String(), xlink.Describe(r, peer.Capacity)}
+	c.pathStatus[m.id].Store(st)
+	if (r.Class != prev.Class && r.Class != 0 || r.Action != 0 && prev.Received == 0) && now.After(c.logAfter[m.id]) {
+		c.logf("xlink %d — %s %s", m.id, st.Entry, st.Summary)
+		c.logAfter[m.id] = now.Add(time.Minute)
+	}
+	if c.opt.Conf.Transport == "auto" {
+		select {
+		case m.requests <- search{r, peer.Capacity, m.list, m.meter.Candidate}:
+		default:
+		}
+	}
+	return nil
+}
+
+// Сначала измеряем весь маршрут. Для другой ноды это включает плечо до выхода.
+func candidates(current, home xlink.Path, list xlink.Directory, now uint64, round int) []xlink.Path {
+	other := home
+	other.Transport = 3 - home.Transport
+	out := []xlink.Path{}
+	if current != home {
+		out = append(out, home)
+	}
+	if current != other {
+		out = append(out, other)
+	}
+	if list.End <= now || list.Start > now {
+		return out
+	}
+	nodes := append([]xlink.Node{}, list.Nodes...)
+	sort.SliceStable(nodes, func(i, j int) bool {
+		a, b := nodes[i], nodes[j]
+		return uint64(a.Rate)*uint64(100-a.Load)*(100000+uint64(b.RTT)) > uint64(b.Rate)*uint64(100-b.Load)*(100000+uint64(a.RTT))
+	})
+	var pool []xlink.Path
+	for pass := 0; pass < 2; pass++ {
+		for _, n := range nodes {
+			if n.Load >= 100 || n.Addr == home.Addr {
+				continue
+			}
+			tr := home.Transport
+			if n.Modes&tr == 0 {
+				tr = 3 - tr
+			}
+			if pass == 1 {
+				tr = 3 - tr
+			}
+			p := xlink.Path{Key: n.Key, Addr: n.Addr, Transport: tr}
+			if n.Modes&tr != 0 && p != current {
+				pool = append(pool, p)
+			}
+		}
+	}
+	// Не тратим весь бюджет на первый вход с двумя транспортами.
+	for i := 0; i < len(pool) && len(out) < 3; i++ {
+		out = append(out, pool[(round+i)%len(pool)])
+	}
+	return out
+}
+func (c *Client) change(ctx context.Context, m *monitor, ready chan<- *prepared) {
+	cfg := c.opt.Conf
+	dial := xlink.Dialer{Priv: c.opt.Sec.Priv, Exit: m.home.Key, Trust: cfg.Trust, SNI: cfg.SNI, Brutal: cfg.BrutalBPS, Control: c.dialControl}
+	forPath := func(p xlink.Path) xlink.Dialer {
+		d := dial
+		if d.Control == nil && !c.opt.Managed && c.opt.Routes && p.Addr.Addr() != m.home.Addr.Addr() {
+			d.Control = tun.AlternateControl(c.devs[0].Name(), m.home.Addr.Addr())
+		}
+		return d
+	}
+	cur := m.current
+	round := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case req := <-m.requests:
+			now := time.Now()
+			if now.Before(c.probeAfter[m.id]) {
+				continue
+			}
+			r := req.report
+			back := cur.path != m.home && r.Class != xlink.Plateau
+			if !back && !req.candidate {
+				continue
+			}
+			if !c.probing.CompareAndSwap(false, true) {
+				continue
+			}
+			c.probeAfter[m.id] = now.Add(2 * time.Minute)
+			paths := candidates(cur.path, m.home, req.list, uint64(now.Unix()), round)
+			if !back && len(req.list.Nodes) > 0 {
+				round++
+			}
+			if back {
+				paths = paths[:1]
+			}
+			best, q, ok := xlink.Choose(cur.path, paths, xlink.Quality{Rate: r.Rate, RTT: r.RTT}, r.Class == xlink.Plateau, back, cur.shelf, func(p xlink.Path) (xlink.Quality, error) {
+				v, _, e := forPath(p).Probe(ctx, p, false, r)
+				return v, e
+			})
+			c.probing.Store(false)
+			if !ok || ctx.Err() != nil {
+				continue
+			}
+			if !back && (r.CPU == 0 || req.remote.CPU == 0 || uint64(min(r.CPU, req.remote.CPU)) < 2*uint64(r.Rate)) {
+				continue
+			}
+			if best.Addr != m.home.Addr && req.list.End <= uint64(time.Now().Unix()) {
+				continue
+			}
+			nc, e := forPath(best).Dial(ctx, best)
+			if e != nil {
+				continue
+			}
+			next, e := c.prepare(ctx, m.id, nc, best)
+			if e != nil {
+				nc.Close()
+				continue
+			}
+			if !next.enabled {
+				next.close()
+				continue
+			}
+			next.action = 1
+			if best.Key != m.home.Key {
+				next.action = 2
+			}
+			if best == m.home {
+				next.action = 3
+			}
+			next.result, next.shelf = q.Rate, r.Rate
+			if back {
+				next.shelf = cur.shelf
+			}
+			select {
+			case ready <- next:
+			case <-ctx.Done():
+				next.close()
+			}
+			return
+		}
+	}
+}
+func (c *Client) homePath(nc net.Conn) xlink.Path {
+	p := xlink.Path{Key: c.hub.pub, Addr: netip.AddrPortFrom(netip.AddrFrom4(c.hub.addr), uint16(c.streamPort())), Transport: 1}
+	if _, ok := nc.(noise.DatagramConn); ok {
+		p.Transport = 2
+	}
+	return p
+}

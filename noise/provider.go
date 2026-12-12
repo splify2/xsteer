@@ -14,6 +14,15 @@ import (
 )
 
 const FlagProvider = 0x10
+const FlagPath = 0x20
+const PathMode = 3
+const MeshMode = 4
+const ProbeMode = 5
+
+func SupportsPath(t provider.Trust) bool {
+	n := len(t.Chain)
+	return n >= provider.Size && t.Chain[n-provider.Size+7]&byte(provider.Link) != 0
+}
 
 func (hs *HS) providerFlag() byte {
 	if hs.Provider {
@@ -35,6 +44,10 @@ func (c Channel) allowed() bool {
 	case 0:
 		return c.Mask == provider.Tun || c.Mask == provider.Link || c.Mask == provider.Down || c.Mask == provider.DNS || c.Mask == provider.Lossless
 	case 1:
+		return c.Mask == provider.Link
+	case PathMode:
+		return c.Mask == provider.Tun
+	case MeshMode, ProbeMode:
 		return c.Mask == provider.Link
 	case 2:
 		return c.Mask == provider.Down
@@ -100,8 +113,13 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 	if !c.allowed() {
 		return nil, nil, ErrChannel
 	}
-	if server || c.Mode == 0 {
-		me, e := t.Verify(t.Chain, local, server, c.Mask, now)
+	cert := c.Mode == 0 || c.Mode >= PathMode
+	need := c.Mask
+	if c.Mode == PathMode {
+		need |= provider.Link
+	}
+	if server || cert {
+		me, e := t.Verify(t.Chain, local, server || c.Mode == MeshMode, need, now)
 		if e != nil {
 			return nil, nil, e
 		}
@@ -111,8 +129,8 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 	}
 	if server {
 		chain := offer[4+mlkem.EncapsulationKeySize768:]
-		if c.Mode == 0 {
-			c.Peer, e = t.Verify(chain, hs.PeerStatic, false, c.Mask, now)
+		if cert {
+			c.Peer, e = t.Verify(chain, hs.PeerStatic, c.Mode == MeshMode, need, now)
 			if e != nil {
 				return nil, nil, e
 			}
@@ -137,7 +155,7 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 			return nil, nil, e
 		}
 		offer = append([]byte{2, c.Mode, byte(c.Mask >> 8), byte(c.Mask)}, dk.EncapsulationKey().Bytes()...)
-		if c.Mode == 0 {
+		if cert {
 			offer = append(offer, t.Chain...)
 		}
 		if e = sendInner(s, tx, 1, offer); e != nil {
@@ -150,7 +168,7 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 		if len(reply) < 4+mlkem.CiphertextSize768 || [4]byte(reply) != [4]byte(offer) {
 			return nil, nil, ErrChannel
 		}
-		c.Peer, e = t.Verify(reply[4+mlkem.CiphertextSize768:], hs.rs, true, c.Mask, now)
+		c.Peer, e = t.Verify(reply[4+mlkem.CiphertextSize768:], hs.rs, true, need, now)
 		if e != nil {
 			return nil, nil, e
 		}
@@ -222,4 +240,15 @@ func (k *Keys) WriteTun(s *wire.Stream, row []byte, n int) error {
 		return e
 	}
 	return s.WriteRaw(r)
+}
+
+// Вызывает владелец передающего направления xtun. Отдельного счётчика нет.
+func (k *Keys) WriteLink(s *wire.Stream, op byte, id uint32, b []byte) error {
+	if s.Expired() || len(b) > wire.MaxPlain-wire.ChannelHeader {
+		return ErrChannel
+	}
+	row := make([]byte, wire.RecHdr+wire.ChannelHeader+len(b)+wire.Tag)
+	(wire.Frame{Service: 2, Op: op, ID: id}).Put(row[wire.RecHdr:])
+	copy(row[wire.RecHdr+wire.ChannelHeader:], b)
+	return sealRecord(s, k, s.TxNext(), row)
 }

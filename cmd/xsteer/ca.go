@@ -23,7 +23,10 @@ func exclusive(path string, data []byte) error {
 }
 
 func cmdCA(a []string) error {
-	usage := errors.New("ca init ФАЙЛ | ca {intermediate|rotate|device|hub|admin} ФАЙЛ КЛЮЧ МАСКА СРОК [ЦЕПОЧКА_HEX] | ca revoke КЛЮЧ")
+	if len(a) > 0 && a[0] == "nodes" {
+		return signNodes(a[1:])
+	}
+	usage := errors.New("ca init ФАЙЛ | ca {intermediate|rotate|device|hub|admin} ФАЙЛ КЛЮЧ МАСКА СРОК [ЦЕПОЧКА_HEX] | ca revoke КЛЮЧ | ca nodes КЛЮЧ_CA ФАЙЛ СРОК ЗАПИСЬ...")
 	if len(a) == 2 && a[0] == "init" {
 		pub, priv, e := ed25519.GenerateKey(nil)
 		if e != nil {

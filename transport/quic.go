@@ -124,3 +124,9 @@ func (l *Listener) Accept(ctx context.Context) (func(context.Context) (net.Conn,
 
 func (c *conn) SendDatagram(p []byte) error                         { return c.q.SendDatagram(p) }
 func (c *conn) ReceiveDatagram(ctx context.Context) ([]byte, error) { return c.q.ReceiveDatagram(ctx) }
+
+// Метрики снимаются через атомарный снимок quic-go, без доступа к внутреннему состоянию BBR.
+func (c *conn) PathStats() (uint32, uint64, uint64) {
+	s := c.q.ConnectionStats()
+	return uint32(s.SmoothedRTT.Microseconds()), s.PacketsSent, s.PacketsLost
+}

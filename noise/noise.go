@@ -120,6 +120,7 @@ func (p Payload) CanSplit() bool { return p.Flags&FlagSplit != 0 }
 // HS — состояние рукопожатия. Живёт от начала до Split и обнуляется сразу после.
 type HS struct {
 	Provider bool
+	PathFlag byte
 	h        [32]byte // транскрипт
 	ck       [32]byte // цепочка ключей
 	k        *Keys    // ключ текущего шага
@@ -782,7 +783,7 @@ func (hs *HS) ServerWrite(mtu int) (out []byte, tx, rx *Keys, err error) {
 	body := sidPlain + wire.Tag + pad
 	out = append(out, 0x17, 0x03, 0x03, byte(body>>8), byte(body))
 	var plain [sidPlain]byte
-	mine := Payload{Ver: ProtoVer, Flags: FlagSplit | hs.providerFlag(), MTU: uint16(mtu), Stamp: uint64(time.Now().Unix())}
+	mine := Payload{Ver: ProtoVer, Flags: FlagSplit | hs.providerFlag() | hs.PathFlag, MTU: uint16(mtu), Stamp: uint64(time.Now().Unix())}
 	if err := mine.pack(plain[:], hs.rnd); err != nil {
 		return nil, nil, nil, err
 	}

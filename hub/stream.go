@@ -14,6 +14,7 @@ import (
 	"github.com/splify2/xsteer/service"
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/wire"
+	"github.com/splify2/xsteer/xlink"
 )
 
 // Режим потока на хабе: слушающий сокет ядра вместо поддельного TCP.
@@ -245,7 +246,8 @@ func (h *Hub) streamProxy(nc net.Conn, hello []byte) bool {
 const decoyIdle = 30 * time.Second
 
 // streamConn обслуживает одно соединение: рукопожатие, потом данные.
-func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
+func (h *Hub) streamConn(ctx context.Context, nc net.Conn) { h.streamInner(ctx, nc, 0) }
+func (h *Hub) streamInner(ctx context.Context, nc net.Conn, outerUntil uint64) {
 	defer nc.Close()
 	if tc, ok := nc.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
@@ -271,7 +273,9 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 		// Присланного целиком у нас здесь нет — только заголовок записи, — и отдавать прикрытию
 		// заголовок без тела было бы хуже, чем не отдавать ничего: настоящий сервер ответил бы
 		// на такое ошибкой. Поэтому у этой развилки прикрытия нет, и она отвечает как alert.
-		h.streamStranger(nc, nil)
+		if outerUntil == 0 {
+			h.streamStranger(nc, nil)
+		}
 		return
 	}
 	rec := make([]byte, wire.RecHdr+n)
@@ -283,7 +287,9 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 	hs := &noise.HS{Provider: h.opt.Conf.Provider}
 	defer hs.Wipe()
 	if err := hs.ServerRead(h.opt.Sec.Priv, rec, nil); err != nil {
-		h.streamStranger(nc, rec)
+		if outerUntil == 0 {
+			h.streamStranger(nc, rec)
+		}
 		return
 	}
 	found := h.findPeer(hs.PeerStatic)
@@ -291,7 +297,9 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 	if found < 0 && !services {
 		h.logf("поток с %s: пир %s не описан в конфигурации — отказ", peerAddr,
 			conf.KeyFP(hs.PeerStatic))
-		h.streamStranger(nc, rec)
+		if outerUntil == 0 {
+			h.streamStranger(nc, rec)
+		}
 		return
 	}
 	// Защита от воспроизведения — та же и та же общая: пир приходит с разных портов, а метка
@@ -304,13 +312,19 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 		// молчанием там, где три соседние развилки отвечают оповещением. Та же правка и по той же
 		// причине сделана на половине поддельного TCP (worker.go, handshake) и в реализации на C
 		// (xshub.c, hs_step).
-		h.streamStranger(nc, rec)
+		if outerUntil == 0 {
+			h.streamStranger(nc, rec)
+		}
 		return
 	}
 
 	own := wire.MTUDefault
 	if c := h.opt.Conf.MTU; c > 0 && c < own {
 		own = c
+	}
+	var meter *xlink.Meter
+	if hs.Provider && found >= 0 && noise.SupportsPath(h.opt.Conf.Trust) {
+		hs.PathFlag = noise.FlagPath
 	}
 	out, tx, rx, err := hs.ServerWrite(own)
 	if err != nil {
@@ -349,7 +363,7 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 			ch.Mask |= provider.DNS
 		}
 		if found >= 0 {
-			ch.Mask |= provider.Tun
+			ch.Mask |= provider.Tun | provider.Link
 		}
 		if services {
 			ch.Mask |= provider.Link | provider.Down
@@ -359,11 +373,24 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 			h.logf("проверка провайдера с %s — %v", peerAddr, err)
 			return
 		}
+		if outerUntil > 0 {
+			if ch.Mask != provider.Tun && ch.Mode != noise.ProbeMode {
+				return
+			}
+			ch.Until = min(ch.Until, outerUntil)
+		}
+		if ch.Mode == noise.PathMode {
+			meter = &xlink.Meter{}
+		}
 		if ch.Mask != provider.Tun {
 			key := hs.PeerStatic
 			hs.Wipe()
 			_ = nc.SetDeadline(time.Now().Add(2 * time.Minute))
 			sess := noise.NewSession(st, tx, rx, ch)
+			if ch.Mode == noise.ProbeMode || ch.Mode == noise.MeshMode {
+				h.servePath(ctx, nc, sess, key, outerUntil != 0)
+				return
+			}
 			if ch.Mask == provider.Lossless {
 				service.Lossless(ctx, sess, nc, h.opt.Conf.LosslessPort, true)
 				return
@@ -405,8 +432,13 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 	rx.EnableEpochs()
 	defer func() { s.mu.Lock(); s.phase = phFree; s.mu.Unlock() }()
 	h.commitStamp(found, stamp)
-	h.peerSess[found][connID].Store(s)
-	defer h.peerSess[found][connID].CompareAndSwap(s, nil)
+	// Подготовка запасного пути ещё не переводит на него обратный трафик.
+	slot := &h.peerSess[found][connID]
+	pending := meter != nil
+	if !pending {
+		slot.Store(s)
+	}
+	defer slot.CompareAndSwap(s, nil)
 
 	kind := "ChaCha20-Poly1305"
 	if tx.Kind() == noise.AEADAES128 {
@@ -460,6 +492,17 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 			s.phase = phFree
 			s.mu.Unlock()
 			return
+		}
+		if pending {
+			slot.Store(s)
+			pending = false
+		}
+		if meter != nil && len(pt) > 0 && pt[0] == 2 {
+			req, id, e := readReport(pt)
+			if e != nil || h.replyPath(s, meter, req, rel, id) != nil {
+				return
+			}
+			continue
 		}
 		pt, err = st.TunPayload(pt)
 		if err != nil {

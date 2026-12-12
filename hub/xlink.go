@@ -1,0 +1,256 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/noise"
+	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/wire"
+	"github.com/splify2/xsteer/xlink"
+)
+
+type pathState struct {
+	book   xlink.Book
+	local  xlink.Book
+	mu     sync.Mutex
+	budget map[[32]byte]bucket
+	links  xlink.Book
+}
+type bucket struct {
+	at time.Time
+	n  int
+}
+
+func (p *pathState) admit(k [32]byte) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.budget == nil {
+		p.budget = make(map[[32]byte]bucket)
+	}
+	now := time.Now()
+	for id, b := range p.budget {
+		if now.Sub(b.at) >= time.Minute {
+			delete(p.budget, id)
+		}
+	}
+	b := p.budget[k]
+	if b.n >= 12 || b.n == 0 && len(p.budget) >= 256 {
+		return false
+	}
+	if b.n == 0 {
+		b.at = now
+	}
+	b.n++
+	p.budget[k] = b
+	return true
+}
+func (h *Hub) PathStatus() map[string]xlink.Report {
+	out := make(map[string]xlink.Report)
+	for id, r := range h.paths.book.Snapshot() {
+		out[fmt.Sprintf("%s/%d", conf.KeyEncode(id.Key), id.Conn)] = r
+	}
+	for id, r := range h.paths.local.Snapshot() {
+		out[fmt.Sprintf("локально/%s/%d", conf.KeyEncode(id.Key), id.Conn)] = r
+	}
+	for id, r := range h.paths.links.Snapshot() {
+		out[fmt.Sprintf("хаб/%s/%d", conf.KeyEncode(id.Key), id.Conn)] = r
+	}
+	return out
+}
+
+// В файле состояния оставляем числовые поля и понятный оператору вывод.
+func (h *Hub) statusJSON() ([]byte, error) {
+	type view struct {
+		xlink.Report
+		Summary string `json:"summary,omitempty"`
+	}
+	reports := h.PathStatus()
+	rows := make(map[string]view, len(reports))
+	for k, r := range reports {
+		v := view{Report: r}
+		if local, ok := reports["локально/"+k]; ok {
+			v.Summary = xlink.Describe(r, local.Capacity)
+		}
+		rows[k] = v
+	}
+	return json.Marshal(rows)
+}
+func (h *Hub) pathLoop(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	c := h.opt.Conf
+	var next time.Time
+	var index int
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			data, e := h.statusJSON()
+			path := filepath.Join(c.ServiceDir, "xlink.json")
+			if e == nil && os.WriteFile(path+".tmp", data, 0600) == nil {
+				_ = os.Rename(path+".tmp", path)
+			}
+			if now.Before(next) {
+				continue
+			}
+			next = now.Add(time.Minute)
+			d, _ := xlink.Load(c.ServiceDir, c.Trust)
+			if len(d.Nodes) == 0 {
+				continue
+			}
+			n := d.Nodes[index%len(d.Nodes)]
+			index++
+			me, e := c.Trust.Local(h.opt.Sec.Priv, true, provider.Link, uint64(now.Unix()))
+			if _, known := d.Find(me.Key); e != nil || !known || n.Key == me.Key {
+				continue
+			}
+			dial := xlink.Dialer{Priv: h.opt.Sec.Priv, Exit: n.Key, Trust: c.Trust, SNI: c.SNI, Brutal: c.BrutalBPS}
+			q, remote, e := dial.Probe(ctx, xlink.Path{Key: n.Key, Addr: n.Addr, Transport: n.Modes & -n.Modes}, true, h.paths.links.Snapshot()[xlink.ID{Key: n.Key}])
+			if e == nil {
+				h.paths.links.Update(time.Now(), xlink.ID{Key: n.Key}, q.Rate, xlink.Report{Rate: q.Rate, RTT: q.RTT})
+				if remote.Rate > 0 && remote.RTT > 0 {
+					h.paths.links.Update(time.Now(), xlink.ID{Key: n.Key, Conn: 1}, 0, remote)
+				}
+			}
+		}
+	}
+}
+
+func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key [32]byte, nested bool) {
+	c := h.opt.Conf
+	f, p, e := s.Read()
+	if e != nil || f.ID != 0 || !h.paths.admit(key) {
+		return
+	}
+	mesh := s.Channel.Mode == noise.MeshMode
+	var d xlink.Directory
+	if mesh || f.Op == xlink.RelayOp {
+		d, _ = xlink.Load(c.ServiceDir, c.Trust)
+		me, err := c.Trust.Local(h.opt.Sec.Priv, true, provider.Link, uint64(time.Now().Unix()))
+		if err != nil {
+			return
+		}
+		if _, ok := d.Find(me.Key); !ok {
+			return
+		}
+		if mesh {
+			if _, ok := d.Find(key); !ok || me.Key == key {
+				return
+			}
+		}
+	}
+	if f.Op == xlink.ProbeOp {
+		remote, ok := xlink.Decode(p)
+		if !ok {
+			return
+		}
+		local := xlink.Report{Capacity: xlink.Capacity{CPU: noise.CipherKbps(s.Tx.Kind()), Limit: c.LinkKbps}}
+		if mesh {
+			if remote.Rate > 0 && remote.RTT > 0 {
+				h.paths.links.Update(time.Now(), xlink.ID{Key: key, Conn: 1}, 0, remote)
+			}
+			q := h.paths.links.Snapshot()[xlink.ID{Key: key}]
+			local.Rate, local.RTT = q.Rate, q.RTT
+		}
+		nc.SetDeadline(time.Now().Add(4 * time.Second))
+		_ = xlink.ServeProbe(s, local)
+		return
+	}
+	if nested || f.Op != xlink.RelayOp || len(p) != 32 || s.Channel.Peer.Rights&provider.Tun == 0 {
+		return
+	}
+	exit := [32]byte(p)
+	target, ok := d.Find(exit)
+	if !ok {
+		return
+	}
+	me, err := c.Trust.Local(h.opt.Sec.Priv, true, provider.Tun|provider.Link, uint64(time.Now().Unix()))
+	if err != nil {
+		return
+	}
+	if mesh {
+		if exit != me.Key || s.Write(xlink.ReadyOp, 0, nil) != nil {
+			return
+		}
+		// Только один переход. Внутренний IK заново удостоверяет устройство и его AllowedIPs.
+		h.streamInner(ctx, nc, min(s.Channel.Until, d.End))
+		return
+	}
+	if exit == me.Key {
+		return
+	}
+	dial := xlink.Dialer{Priv: h.opt.Sec.Priv, Exit: exit, Trust: c.Trust, SNI: c.SNI, Brutal: c.BrutalBPS}
+	upstream, e := dial.Dial(ctx, xlink.Path{Key: exit, Addr: target.Addr, Transport: target.Modes & -target.Modes})
+	if e != nil {
+		return
+	}
+	defer upstream.Close()
+	stop := context.AfterFunc(ctx, func() { upstream.Close() })
+	defer stop()
+	session, e := noise.Connect(upstream, dial.Priv, exit, c.SNI, c.Trust, noise.Channel{Mode: noise.MeshMode, Mask: provider.Link})
+	if e != nil {
+		return
+	}
+	defer session.Close()
+	upstream.SetDeadline(time.Now().Add(5 * time.Second))
+	if xlink.Open(session, exit) != nil || s.Write(xlink.ReadyOp, 0, nil) != nil {
+		return
+	}
+	until := time.Unix(int64(min(s.Channel.Until, session.Channel.Until, d.End)), 0)
+	nc.SetDeadline(until)
+	upstream.SetDeadline(until)
+	done := make(chan struct{})
+	go func() { defer close(done); io.Copy(upstream, nc); upstream.Close(); nc.Close() }()
+	io.Copy(nc, upstream)
+	nc.Close()
+	upstream.Close()
+	<-done
+}
+
+func (h *Hub) replyPath(s *session, m *xlink.Meter, req xlink.Report, rel uint64, id uint32) error {
+	now := time.Now()
+	if now.Sub(m.Last()) < time.Second {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.phase != phEst || s.st.Expired() || req.Received > s.st.TxNext() {
+		return noise.ErrChannel
+	}
+	nc, _ := s.nc.(net.Conn)
+	stats := xlink.Stats(nc)
+	r := m.Measure(now, req.Received, rel, stats)
+	c := h.opt.Conf
+	r.CPU = noise.CipherKbps(s.tx.Kind())
+	r.Limit = c.LinkKbps
+	if _, ok := s.nc.(noise.DatagramConn); ok {
+		r.Limit = xlink.Limit(r.Limit, c.BrutalBPS)
+	}
+	r.Uplink, r.Busy = h.paths.book.Update(now, xlink.ID{Key: c.Peers[s.peer].Pub, Conn: s.connID}, m.Outgoing, req)
+	r.Class, r.Confidence, r.Shelf = m.Push(xlink.Sample{Rate: r.Rate, RTT: max(r.RTT, req.RTT), Loss: max(r.Loss, req.Loss)}, r.Capacity, req.Capacity)
+	h.paths.local.Update(now, xlink.ID{Key: c.Peers[s.peer].Pub, Conn: s.connID}, 0, r)
+	b := r.Encode()
+	if id%15 == 1 {
+		_, list := xlink.Load(c.ServiceDir, c.Trust)
+		b = append(b, xlink.UpdateDirectory(list, h.paths.links.Snapshot())...)
+	}
+	return s.tx.WriteLink(s.st, xlink.ReplyOp, id, b)
+}
+func readReport(b []byte) (xlink.Report, uint32, error) {
+	f, p, e := wire.ParseFrame(b, 2)
+	r, ok := xlink.Decode(p)
+	if e != nil || !ok || f.Op != xlink.ReportOp || f.ID == 0 {
+		return r, 0, noise.ErrChannel
+	}
+	return r, f.ID, nil
+}

@@ -223,6 +223,7 @@ type Options struct {
 
 // Hub — поднятый хаб.
 type Hub struct {
+	paths  pathState
 	opt    Options
 	router *route.Router
 	dev    []tun.Device
@@ -664,6 +665,10 @@ func Run(ctx context.Context, opt Options) error {
 
 	if opt.StreamOnly && len(h.dev) == 0 && !opt.NoTUN {
 		return errors.New("устройство не поднялось, а потокам оно нужно для выхода наружу")
+	}
+	if opt.Conf.Provider && opt.Conf.ServiceDir != "" {
+		h.wg.Add(1)
+		go func() { defer h.wg.Done(); h.pathLoop(ctx) }()
 	}
 	if opt.Conf.Provider && opt.Conf.Transport != "tcp" {
 		h.wg.Add(1)

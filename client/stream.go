@@ -14,6 +14,7 @@ import (
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
+	"github.com/splify2/xsteer/xlink"
 )
 
 // Режим потока: записи по НАСТОЯЩЕМУ соединению TCP вместо поддельного.
@@ -55,7 +56,8 @@ const streamWatchMS = 200
 // Отдельно от c.stats.lastRx, и это не дублирование: тот общий на все соединения клиента, и живое
 // соседнее соединение скрывало бы мёртвое.
 type streamLive struct {
-	tx, rx atomic.Int64
+	monitor *monitor
+	tx, rx  atomic.Int64
 }
 
 // streamJudge — решение «путь мёртв» для потока: мы отправили ПОСЛЕ последнего приёма, и тишина
@@ -113,7 +115,6 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 	if err != nil {
 		return err
 	}
-	defer nc.Close()
 	if tc, ok := nc.(*net.TCPConn); ok {
 		// Без задержки Нейгла: мелкий кадр (внутреннее подтверждение, проба, keepalive) не должен
 		// ждать, пока наберётся сегмент. Задержка здесь стоила бы кругов внутреннему TCP.
@@ -123,6 +124,26 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 	}
 	c.logf("соединение %d: поток к %s открыт", id, addr)
 
+	home := c.homePath(nc)
+	p, err := c.prepare(ctx, id, nc, home)
+	if err != nil {
+		nc.Close()
+		return err
+	}
+	defer c.pathStatus[id].Store(nil)
+	for {
+		next, err := c.runPrepared(ctx, id, dev, netCh, p, home)
+		p.close()
+		if next == nil {
+			return err
+		}
+		p = next
+	}
+}
+
+func (c *Client) prepare(ctx context.Context, id int, nc net.Conn, path xlink.Path) (*prepared, error) {
+	stop := context.AfterFunc(ctx, func() { nc.Close() })
+	defer stop()
 	st := wire.NewStream(nc)
 	hs := &noise.HS{Provider: c.opt.Conf.Provider}
 	defer hs.Wipe()
@@ -138,25 +159,24 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 	_ = nc.SetDeadline(time.Now().Add(15 * time.Second))
 	hres, err := c.doClientHandshake(hs, &streamHello{st: st}, mtuSay, id, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tx, rx := hres.tx, hres.rx
+	enabled := false
 	if hs.Provider {
 		ch := noise.Channel{Mask: 1}
+		if hres.peer.Flags&noise.FlagPath != 0 && noise.SupportsPath(c.opt.Conf.Trust) {
+			ch.Mode = noise.PathMode
+			enabled = true
+		}
 		tx, rx, err = hs.Upgrade(st, tx, rx, c.opt.Conf.Trust, false, &ch)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		st.Until = ch.Until
 	}
 	hs.Wipe()
 	_ = nc.SetDeadline(time.Time{})
-	// Отсчёт тишины — от рукопожатия: ответ хаба на него и есть последний приём. Так же в C
-	// (stream_rx = handshake_at).
-	live := &streamLive{}
-	live.rx.Store(nowMS())
-	defer func() { tx.Close(); rx.Close() }()
-
 	// Согласование MTU: первая ступень та же — минимум пределов сторон. Второй (проб пути) в
 	// потоке нет: сегментацией распоряжается ядро.
 	mtu := mtuSay
@@ -168,6 +188,14 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 	// noise/epoch.go). На проводе от этого не меняется ни один байт.
 	tx.EnableEpochs()
 	rx.EnableEpochs()
+
+	return &prepared{nc: nc, st: st, tx: tx, rx: rx, mtu: mtu, enabled: enabled, path: path}, nil
+}
+
+func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, netCh <-chan struct{}, p *prepared, home xlink.Path) (*prepared, error) {
+	nc, st, tx, rx, mtu := p.nc, p.st, p.tx, p.rx, p.mtu
+	live := &streamLive{monitor: c.startMonitor(p, home, id)}
+	live.rx.Store(nowMS())
 	c.logf("соединение %d: рукопожатие прошло, шифр %s, MTU %d (поток), ключи меняются каждые %d МиБ",
 		id, tx.Kind(), mtu, noise.EpochBytes>>20)
 	if id == 0 {
@@ -200,11 +228,27 @@ func (c *Client) streamSession(ctx context.Context, id int, dev tun.Device) erro
 	go func() { done <- c.streamIn(sctx, id, st, rx, dev, live) }()
 	go func() { done <- c.streamOut(sctx, id, st, tx, dev, mtu, live) }()
 	go func() { done <- c.streamWatch(sctx, netCh, live) }()
-	err = <-done
+	ready := make(chan *prepared)
+	joined := make(chan struct{})
+	if live.monitor != nil && c.opt.Conf.Transport == "auto" {
+		go func() { defer close(joined); c.change(sctx, live.monitor, ready) }()
+	} else {
+		close(joined)
+	}
+	var next *prepared
+	var err error
+	count := 3
+	select {
+	case err = <-done:
+		count--
+	case next = <-ready:
+	}
 	stop()
-	<-done
-	<-done
-	return err
+	for i := 0; i < count; i++ {
+		<-done
+	}
+	<-joined
+	return next, err
 }
 
 // streamWatch — сторож сессии потока: возвращает причину, по которой её надо оборвать, или
@@ -257,6 +301,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 	keep := int64(c.opt.Conf.Peers[0].Keepalive) * 1000
 	last := nowMS()
 	lastProbe := int64(0)
+	lastReport := nowMS()
 	for ctx.Err() == nil {
 		// Проба живости. В потоке согласовывать MTU нечем — сегментацией распоряжается ядро, — но
 		// проба нужна не ради размера: хаб отвечает на неё эхом, и это ЕДИНСТВЕННЫЙ признак того,
@@ -272,6 +317,13 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 		// всегда — проб не было вовсе: хаб не присылал эха, сторож маршрута слеп, а правило
 		// «тишина при активной отправке» (streamWatch) оборвало бы живую сессию. В C она уходит
 		// из тела цикла безусловно — теперь и здесь.
+		if now := nowMS(); live.monitor != nil && now-lastReport >= streamProbeMS {
+			if err := live.monitor.send(); err != nil {
+				return err
+			}
+			lastReport = now
+			live.tx.Store(now)
+		}
 		if now := nowMS(); now-lastProbe >= streamProbeMS {
 			if n, ok := wire.ProbeBuild(row[wire.HdrRoom:wire.HdrRoom+wire.ProbeMin], wire.ProbeMin); ok {
 				if err := c.streamSend(st, tx, row, n); err != nil {
@@ -388,6 +440,13 @@ func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *nois
 			return fmt.Errorf("запись не расшифровалась: %w", err)
 		}
 		// Любая расшифрованная запись — ответ хаба, включая keepalive и эхо на пробу.
+		if live.monitor != nil && len(pt) > 0 && pt[0] == 2 {
+			if err := c.observe(live.monitor, pt, rel); err != nil {
+				return err
+			}
+			live.rx.Store(nowMS())
+			continue
+		}
 		pt, err = st.TunPayload(pt)
 		if err != nil {
 			return err

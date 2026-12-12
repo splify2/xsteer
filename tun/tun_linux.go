@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -330,6 +331,27 @@ func SetupRoutes(name string, cidrs, endpoints []string) (bool, error) {
 		}
 	}
 	return full, nil
+}
+
+// AlternateControl удерживает сокет нового входа на физическом интерфейсе
+// основного хаба. Не добавляем в таблицу маршрутов исключения для чужого трафика.
+func AlternateControl(name string, home netip.Addr) func(string, string, syscall.RawConn) error {
+	return func(_, _ string, raw syscall.RawConn) error {
+		out, err := exec.Command("ip", "-4", "route", "get", home.String()).CombinedOutput()
+		if err != nil {
+			return err
+		}
+		_, dev := parseRouteGet(string(out))
+		if dev == "" || dev == name {
+			return fmt.Errorf("нет внешнего маршрута до %s", home)
+		}
+		var bindErr error
+		err = raw.Control(func(fd uintptr) { bindErr = unix.BindToDevice(int(fd), dev) })
+		if err != nil {
+			return err
+		}
+		return bindErr
+	}
 }
 
 // addBypassFn — подмена для проверок.
