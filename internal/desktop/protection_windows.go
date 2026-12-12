@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"encoding/json"
 	"errors"
 	"sync"
 	"syscall"
@@ -80,6 +81,15 @@ func persist(rules []rule) error {
 		}
 		ids[i] = id.String()
 	}
+	// В журнале только параметры WFP, без ключей и профиля. При аварии
+	// во время установки повторяем весь план до снятия прежних запретов.
+	plan, err := json.Marshal(rules)
+	if err != nil {
+		return err
+	}
+	if err = key.SetBinaryValue("Plan", plan); err != nil {
+		return err
+	}
 	if err = key.SetStringsValue("Filters", append(old, ids...)); err != nil {
 		return err
 	}
@@ -95,8 +105,8 @@ func persist(rules []rule) error {
 	return key.SetStringsValue("Filters", ids)
 }
 
-// RecoverProtection сохраняет запреты после аварии. Пустой журнал означает,
-// что ранее было явно запрошено отключение.
+// RecoverProtection восстанавливает и частично записанную группу. Пустое
+// значение Plan сохраняется перед снятием защиты и означает явную команду.
 func RecoverProtection() error {
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE, guardPath, registry.READ)
 	if errors.Is(err, registry.ErrNotExist) {
@@ -105,16 +115,22 @@ func RecoverProtection() error {
 	if err != nil {
 		return err
 	}
-	ids, err := savedFilters(key)
+	data, _, err := key.GetBinaryValue("Plan")
 	key.Close()
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if len(ids) == 0 {
+	var rules []rule
+	if err = json.Unmarshal(data, &rules); err != nil {
+		return err
+	}
+	if len(rules) == 0 {
 		return ReleaseProtection()
 	}
-	// BFE сам восстанавливает постоянные объекты при запуске Windows.
-	return nil
+	return persist(rules)
 }
 
 func ReleaseProtection() error {
@@ -130,6 +146,9 @@ func ReleaseProtection() error {
 	defer key.Close()
 	ids, err := savedFilters(key)
 	if err != nil {
+		return err
+	}
+	if err = key.SetBinaryValue("Plan", []byte("[]")); err != nil {
 		return err
 	}
 	fw, err := wf.New(&wf.Options{Name: "xsteer cleanup"})
@@ -149,5 +168,5 @@ func ReleaseProtection() error {
 	if err = fw.DeleteProvider(guardProvider); err != nil && !errors.Is(err, syscall.Errno(windows.FWP_E_PROVIDER_NOT_FOUND)) {
 		return err
 	}
-	return nil
+	return key.DeleteValue("Plan")
 }

@@ -29,47 +29,50 @@ func install(s *wf.Session, luid uint64, rules []rule, persistent []string) erro
 		if e != nil {
 			return e
 		}
-		filter := &wf.Rule{ID: wf.RuleID(id), Provider: guardProvider, Sublayer: guardLayer, Persistent: persistent != nil, Name: "xsteer", Weight: r.priority, Layer: wf.LayerALEAuthConnectV4, Action: wf.ActionBlock}
-		if r.v6 {
+		filter := &wf.Rule{ID: wf.RuleID(id), Provider: guardProvider, Sublayer: guardLayer, Persistent: persistent != nil, Name: "xsteer", Weight: r.Priority, Layer: wf.LayerALEAuthConnectV4, Action: wf.ActionBlock}
+		if r.V6 {
 			filter.Layer = wf.LayerALEAuthConnectV6
 		}
-		if r.allow {
+		if r.Allow {
 			filter.Action = wf.ActionPermit
 		}
 		add := func(f wf.FieldID, v any) {
 			filter.Conditions = append(filter.Conditions, &wf.Match{Field: f, Op: wf.MatchTypeEqual, Value: v})
 		}
-		if r.app != "" {
-			root, e := windows.UTF16PtrFromString(r.app[:3])
+		if r.App != "" {
+			if len(r.App) < 3 {
+				return errors.New("неверный путь WFP")
+			}
+			root, e := windows.UTF16PtrFromString(r.App[:3])
 			if e != nil || windows.GetDriveType(root) != windows.DRIVE_FIXED {
 				return errors.New("приложение должно быть на локальном диске")
 			}
-			app, e := wf.AppID(r.app)
+			app, e := wf.AppID(r.App)
 			if e != nil {
 				return e
 			}
 			add(wf.FieldALEAppID, app)
 		}
-		if r.loop {
+		if r.Loop {
 			filter.Conditions = append(filter.Conditions, &wf.Match{Field: wf.FieldFlags, Op: wf.MatchTypeFlagsAllSet, Value: wf.ConditionFlagIsLoopback})
 		}
-		if r.remote.IsValid() {
-			add(wf.FieldIPRemoteAddress, r.remote)
+		if r.Remote.IsValid() {
+			add(wf.FieldIPRemoteAddress, r.Remote)
 		}
-		if r.tunnel {
+		if r.Tunnel {
 			add(wf.FieldIPLocalInterface, luid)
 		}
-		if r.protocol != 0 {
-			add(wf.FieldIPProtocol, r.protocol)
+		if r.Protocol != 0 {
+			add(wf.FieldIPProtocol, r.Protocol)
 		}
-		if r.port != 0 {
-			add(wf.FieldIPRemotePort, r.port)
+		if r.Port != 0 {
+			add(wf.FieldIPRemotePort, r.Port)
 		}
-		if r.localPort != 0 {
-			add(wf.FieldIPLocalPort, r.localPort)
+		if r.LocalPort != 0 {
+			add(wf.FieldIPLocalPort, r.LocalPort)
 		}
 		if e = s.AddRule(filter); e != nil {
-			return fmt.Errorf("фильтр %d — %w", r.priority, e)
+			return fmt.Errorf("фильтр %d — %w", r.Priority, e)
 		}
 	}
 	return nil
