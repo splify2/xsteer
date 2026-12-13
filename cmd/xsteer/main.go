@@ -421,6 +421,7 @@ func cmdUp(args []string) error {
 	// защиты нет вовсе, — а гарантия того, что ключ не останется в куче после остановки.
 	defer s.Wipe()
 	opt.Conf, opt.Sec = c, s
+	receiveHistory(c)
 	if c.Provider && len(c.SignedNodes) > 0 {
 		opt.Credentials = persistCredentials(path, s)
 	}

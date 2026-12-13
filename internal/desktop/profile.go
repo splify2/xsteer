@@ -43,6 +43,7 @@ type Network struct {
 }
 
 type Profile struct {
+	History         conf.ReceiveHistory `json:",omitzero"`
 	live            *atomic.Pointer[Profile]
 	Name            string
 	Config          string // Содержит секрет. Только для DPAPI и канала к службе.
@@ -108,6 +109,7 @@ func (p Profile) Open() (*conf.Conf, *conf.Secrets, error) {
 		s.Wipe()
 		return nil, nil, errProfile
 	}
+	c.History = p.History
 	return c, s, nil
 }
 

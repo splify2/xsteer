@@ -196,6 +196,7 @@ func (a *app) refresh() {
 	}
 	defer s.Wipe()
 	a.modern = c.Provider
+	a.receive.SetText(desktop.ReceiveText(c.ReceiveKbps))
 	a.guest = c.Provider && len(c.Trust.Chain) == 0 && !p.AwaitingAddress && c.TokenLabel != ""
 	dir, _ := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
 	a.showServers(p, dir)
@@ -253,6 +254,22 @@ func (a *app) selectProfile() {
 	a.report = desktop.Report{}
 	a.latencies = nil
 	a.refresh()
+}
+func (a *app) applyReceive() bool {
+	p, ok := a.selected()
+	if !ok || !a.modern || a.state.Active {
+		return true
+	}
+	next, e := p.SetReceive(a.receive.Text())
+	if e != nil {
+		a.warn(e)
+		return false
+	}
+	if next.Config != p.Config && !a.replace(next) {
+		return false
+	}
+	a.activity.SetText("Скорость приёма сохранена")
+	return true
 }
 func (a *app) selectNode() {
 	if a.changing {

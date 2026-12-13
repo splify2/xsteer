@@ -131,7 +131,8 @@ func cmdService(a []string) error {
 			return usage
 		}
 		copy(id[:], b)
-		ch = noise.Channel{Mask: provider.Down, Mode: 2}
+		receiveHistory(cfg)
+		ch = noise.Channel{Mask: provider.Down, Mode: 2, ReceiveKbps: cfg.ReceiveRate()}
 		rand.Read(sec.Priv[:])
 	}
 	key, e := ecdh.X25519().NewPrivateKey(sec.Priv[:])

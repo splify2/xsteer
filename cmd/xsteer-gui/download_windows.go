@@ -26,6 +26,9 @@ func (a *app) downloadsPage() d.TabPage {
 		d.Label{AssignTo: &a.speed, Text: "При паузе проверенные части сохраняются рядом с файлом."}, d.VSpacer{})
 }
 func (a *app) download(resume bool) {
+	if !a.applyReceive() {
+		return
+	}
 	p, ok := a.selected()
 	if !ok || !a.modern {
 		a.warn(errors.New("выберите профиль xsteer 2"))
@@ -58,7 +61,8 @@ func (a *app) download(resume bool) {
 	a.job("Загрузка через xdown…", func(ctx context.Context) (func(), error) {
 		var at time.Time
 		var prev int64
-		e := p.Down(ctx, src, path, service.Options{Progress: func(done, total int64) {
+		var measured uint32
+		e := p.Down(ctx, src, path, service.Options{Measured: func(v uint32) { measured = v }, Progress: func(done, total int64) {
 			dt := time.Since(at)
 			if dt < 200*time.Millisecond && done != total {
 				return
@@ -70,7 +74,17 @@ func (a *app) download(resume bool) {
 				a.speed.SetText(fmt.Sprintf("%.2f из %.2f МБ   ·   %.2f МБ/с", float64(done)/1e6, float64(total)/1e6, speed))
 			})
 		}})
-		return func() { a.downFile = ""; a.bar.SetValue(100); a.speed.SetText("Сохранено в " + path) }, e
+		return func() {
+			if measured > 0 {
+				if current, ok := a.selected(); ok {
+					current.History = current.History.Record(time.Now(), measured)
+					a.replace(current)
+				}
+			}
+			a.downFile = ""
+			a.bar.SetValue(100)
+			a.speed.SetText("Сохранено в " + path)
+		}, e
 	})
 }
 func (a *app) checkUpdates(auto bool) {

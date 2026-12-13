@@ -229,6 +229,9 @@ func (a *app) modeChanged() {
 }
 
 func (a *app) saveSettings() bool {
+	if !a.applyReceive() {
+		return false
+	}
 	p, ok := a.selected()
 	if !ok {
 		return false

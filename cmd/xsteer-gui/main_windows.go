@@ -31,6 +31,8 @@ var UpdateKey string
 var Build = "0"
 
 type app struct {
+	receive                *walk.ComboBox
+	saveReceive            *walk.PushButton
 	servers                serverList
 	serverTitle            *walk.CustomWidget
 	latencies              map[string]time.Duration
@@ -180,6 +182,7 @@ func (a *app) advancedPages() d.Widget {
 			output(&a.info, "Параметры профиля"),
 			row(button("Регистрация / продление", a.enroll), button("Получить отзывы", a.revokeList), button("Заблокировать здесь", a.revoke), d.HSpacer{})),
 		page("Туннель",
+			row(label("Скорость приёма"), d.ComboBox{AssignTo: &a.receive, Accessibility: accessible("Скорость приёма"), Editable: true, Model: []string{desktop.AutoReceive, "10", "25", "50", "100", "250", "500", "1000"}, MaxLength: 20, StretchFactor: 2}, d.Label{Text: "Мбит/с"}, d.PushButton{AssignTo: &a.saveReceive, Text: "Сохранить", OnClicked: func() { a.applyReceive() }}),
 			row(label("Транспорт"), d.ComboBox{AssignTo: &a.transport, Accessibility: accessible("Транспорт"), Model: []string{"Авто · QUIC, затем TCP", "TCP", "QUIC"}}, d.Label{Text: "SNI"}, d.ComboBox{AssignTo: &a.sni, Accessibility: accessible("SNI"), StretchFactor: 2}),
 			d.TextLabel{AssignTo: &a.detail, MinSize: d.Size{Width: 460}}, d.TextLabel{AssignTo: &a.routeState, MinSize: d.Size{Width: 460}},
 			a.extraModes(),
@@ -506,6 +509,8 @@ func (a *app) buttons() {
 	a.scope.SetEnabled(!active)
 	a.tunnelControls()
 	a.servers.box.SetEnabled(ok && !active)
+	a.receive.SetEnabled(ok && !active && a.modern)
+	a.saveReceive.SetEnabled(ok && !active && a.modern)
 	a.transport.SetEnabled(ok && !active && a.modern)
 	a.sni.SetEnabled(ok && !active && a.sni.CurrentIndex() >= 0)
 	a.stopJob.SetVisible(busy)

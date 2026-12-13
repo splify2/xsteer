@@ -48,6 +48,7 @@ func cmdDown(args []string) error {
 	defer stop()
 	last := int64(-1)
 	start := time.Now()
+	opt.Measured = receiveHistory(c)
 	opt.Progress = func(n, total int64) {
 		if last < 0 {
 			last = n
