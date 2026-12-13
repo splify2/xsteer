@@ -220,7 +220,7 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 		if !ok {
 			return
 		}
-		local := xlink.Report{Capacity: xlink.Capacity{CPU: noise.CipherKbps(s.Tx.Kind()), Limit: c.LinkKbps}}
+		local := xlink.Report{Capacity: xlink.Capacity{CPU: noise.CipherKbps(s.Tx.Kind()), Limit: h.linkLimit()}}
 		if mesh {
 			if remote.Rate > 0 && remote.RTT > 0 {
 				h.paths.links.Update(time.Now(), xlink.ID{Key: key, Conn: 1}, 0, remote)
@@ -305,7 +305,7 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 	r := m.Measure(now, req.Received, rel+received, stats)
 	c := h.opt.Conf
 	r.CPU = noise.CipherKbps(s.tx.Kind())
-	r.Limit = c.LinkKbps
+	r.Limit = h.linkLimit()
 	if _, ok := s.nc.(noise.DatagramConn); ok {
 		r.Limit = xlink.Limit(r.Limit, c.BrutalBPS)
 	}
@@ -326,4 +326,11 @@ func readReport(b []byte) (xlink.Report, uint32, error) {
 		return r, 0, noise.ErrChannel
 	}
 	return r, f.ID, nil
+}
+
+func (h *Hub) linkLimit() uint32 {
+	if p, ok := h.opt.Policy.(interface{ LinkKbps() uint32 }); ok {
+		return p.LinkKbps()
+	}
+	return h.opt.Conf.LinkKbps
 }

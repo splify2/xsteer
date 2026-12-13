@@ -14,6 +14,9 @@ import (
 
 func signNodes(args []string) error {
 	usage := errors.New("ca nodes КЛЮЧ_CA ФАЙЛ СРОК [ИМЯ.xst,]КЛЮЧ,IPv4:ПОРТ,tcp|quic|auto,ЗАГРУЗКА,КБИТ,МКС[,IPv4,IPv6,ТУННЕЛЬ] ...")
+	if len(args) >= 3 && strings.Contains(args[2], ",") {
+		args = append([]string{args[0], args[1], provider.DirectoryTTL.String()}, args[2:]...)
+	}
 	if len(args) < 4 || len(args) > 3+xlink.MaxNodes {
 		return usage
 	}
@@ -21,13 +24,16 @@ func signNodes(args []string) error {
 	if e != nil || ttl < time.Second {
 		return usage
 	}
-	sk, domain, e := readCA(args[0])
+	sk, domain, end, e := readCA(args[0])
 	if e != nil {
 		return e
 	}
 	defer clear(sk)
 	now := time.Now()
 	d := xlink.Directory{Start: uint64(now.Unix()), End: uint64(now.Add(ttl).Unix())}
+	if d.End > end {
+		return provider.ErrCert
+	}
 	for _, a := range args[3:] {
 		p := strings.Split(a, ",")
 		var node xlink.Node

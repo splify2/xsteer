@@ -71,7 +71,11 @@ func (c *Client) startMonitor(p *prepared, home xlink.Path, id int) *monitor {
 		return nil
 	}
 	m := &monitor{current: p, home: home, id: id, requests: make(chan search, 1)}
-	m.list, _ = xlink.Verify(c.opt.Conf.SignedNodes, c.opt.Conf.Trust, uint64(time.Now().Unix()))
+	cfg := c.updatedProfile.Load()
+	if cfg == nil {
+		cfg = c.opt.Conf
+	}
+	m.list, _ = xlink.Verify(cfg.SignedNodes, cfg.Trust, uint64(time.Now().Unix()))
 	r := &xlink.Report{Capacity: xlink.Capacity{CPU: noise.CipherKbps(p.tx.Kind()), Limit: c.opt.Conf.LinkKbps},
 		EntryIP: binary.BigEndian.Uint32(p.path.Addr.Addr().AsSlice()), Port: uint32(p.path.Addr.Port()), Transport: uint32(p.path.Transport),
 		Action: p.action, Result: p.result, Shelf: p.shelf}
@@ -187,7 +191,7 @@ func (c *Client) change(ctx context.Context, m *monitor, ready chan<- *prepared)
 	dial := xlink.Dialer{Carrier: c.carrier, Priv: c.opt.Sec.Priv, Exit: m.home.Key, Trust: trust, SNI: cfg.SNI, Brutal: cfg.BrutalBPS, Control: c.dialControl}
 	forPath := func(p xlink.Path) xlink.Dialer {
 		d := dial
-		if p.Key != m.home.Key && len(m.list.SNI) == 0 {
+		if p.Key != m.home.Key && (len(cfg.SignedNodes) < 4 || cfg.SignedNodes[3] != '4') {
 			d.Carrier = d.Carrier.ForPeer(p.Addr.Addr())
 		}
 		if d.Control == nil && !c.opt.Managed && c.opt.Routes && p.Addr.Addr() != m.home.Addr.Addr() {
@@ -203,7 +207,7 @@ func (c *Client) change(ctx context.Context, m *monitor, ready chan<- *prepared)
 			return
 		case req := <-m.requests:
 			now := time.Now()
-			if now.Before(c.probeAfter[m.id]) {
+			if c.parallel.Load() || now.Before(c.probeAfter[m.id]) {
 				continue
 			}
 			r := req.report

@@ -269,12 +269,21 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 		}
 		return n.issue(Grant{Full: f("full") == "yes", Exit: f("exit"), SNI: f("sni"), NodeName: f("node_label"), Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
 	}
-	actions := map[string]string{"egress": "Изменение выхода", "revoke": "Отзыв токена", "ban": "Отзыв устройства", "approve": "Одобрение заявки", "transfer": "Передача управления", "rotate": "Ротация издателя", "main": "Назначение главной ноды", "publish": "Публикация xdown", "remove": "Удаление публикации"}
+	actions := map[string]string{"rotate-root": "Смена корня", "directory": "Изменение каталога", "egress": "Изменение выхода", "revoke": "Отзыв токена", "ban": "Отзыв устройства", "approve": "Одобрение заявки", "transfer": "Передача управления", "rotate": "Ротация издателя", "main": "Назначение главной ноды", "publish": "Публикация xdown", "remove": "Удаление публикации"}
 	if actions[op] == "" || len(key) > 64 || strings.Trim(key, "0123456789abcdef") != "" {
 		return "", denied
 	}
 	return "", n.change("администратор", actions[op]+" · "+key, src, func(s *Network) error {
 		switch op {
+		case "directory":
+			m := s.member(key)
+			port, e := strconv.ParseUint(f("port"), 10, 16)
+			limit, err := strconv.ParseUint(f("link"), 10, 32)
+			if m == nil || e != nil || err != nil || port == 0 {
+				return denied
+			}
+			m.Port, m.Override, m.Disabled = uint16(port), uint32(limit), f("disabled") == "yes"
+			return n.publishDirectory(s)
 		case "egress":
 			i, ok := s.index.devices[key]
 			limit, err := strconv.ParseUint(f("kbps"), 10, 32)
@@ -306,6 +315,11 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 			}
 			s.Main = n.id
 			return nil
+		case "rotate-root":
+			if f("confirm") != "yes" || key != n.id {
+				return denied
+			}
+			return n.rotateRoot(s)
 		case "rotate":
 			if f("confirm") != "yes" {
 				return denied
@@ -400,11 +414,12 @@ var page = template.Must(template.New("panel").Funcs(template.FuncMap{
 			return "Нет оценки"
 		}
 	},
-	"expires": func(b []byte) int64 { return int64(be.Uint64(b[12:])) },
-	"expired": func(until int64) bool { return until <= now() },
-	"date":    func(t int64) string { return time.Unix(t, 0).UTC().Format("02.01.2006 15:04") },
-	"online":  func(t int64) bool { return now()-t < 12 },
-	"hex":     func(k Key) string { return hex.EncodeToString(k[:]) },
+	"expires":  func(b []byte) int64 { return int64(be.Uint64(b[12:])) },
+	"expired":  func(until int64) bool { return until <= now() },
+	"rootDate": func(t uint64) string { return time.Unix(int64(t), 0).UTC().Format("02.01.2006 15:04") },
+	"date":     func(t int64) string { return time.Unix(t, 0).UTC().Format("02.01.2006 15:04") },
+	"online":   func(t int64) bool { return now()-t < 12 },
+	"hex":      func(k Key) string { return hex.EncodeToString(k[:]) },
 	"expiry": func(b []byte) int64 {
 		chain, err := provider.ParseChain(b)
 		if err != nil || len(chain) == 0 {

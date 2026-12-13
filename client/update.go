@@ -1,0 +1,124 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"net/netip"
+	"time"
+
+	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/noise"
+	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/xlink"
+)
+
+func (c *Client) updates(ctx context.Context) {
+	cfg := c.opt.Conf
+	saved := cfg
+	var revision uint64
+	timer := time.NewTicker(time.Minute)
+	defer timer.Stop()
+	for {
+		c.updating.Store(true)
+		if c.stats.up.Load() >= 4 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+		data, e := c.fetchUpdate(ctx)
+		c.updating.Store(false)
+		if e == nil {
+			next, rev, e := c.acceptUpdate(cfg, data, revision)
+			if e == nil {
+				cfg, revision = next, rev
+				if c.opt.Credentials != nil && (!bytes.Equal(saved.SignedNodes, cfg.SignedNodes) || !bytes.Equal(saved.Trust.Chain, cfg.Trust.Chain)) {
+					proof, _, _, _, _ := xlink.DecodeUpdate(data)
+					u := conf.Credentials{Cross: bytes.Clone(proof), Chain: cfg.Trust.Chain, Nodes: cfg.SignedNodes}
+					if err := c.opt.Credentials(u); err == nil {
+						saved = cfg
+					} else {
+						c.logf("профиль xlink применён в памяти, повторю сохранение через минуту: %v", err)
+					}
+				}
+			} else {
+				c.logf("xlink отклонил обновление профиля: %v", e)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+	}
+}
+func (c *Client) fetchUpdate(ctx context.Context) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	t, _ := c.trust.Snapshot()
+	cfg := c.opt.Conf
+	d := xlink.Dialer{Carrier: c.carrier, Control: c.dialControl, Trust: t, Priv: c.opt.Sec.Priv, Exit: c.hub.pub, Brutal: cfg.BrutalBPS, SNI: cfg.SNI}
+	path := xlink.Path{Key: c.hub.pub, Addr: netip.AddrPortFrom(netip.AddrFrom4(c.hub.addr), uint16(c.streamPort())), Transport: 1}
+	if cfg.Transport == "quic" {
+		path.Transport = 2
+	}
+	nc, e := d.Dial(ctx, path)
+	if e != nil && cfg.Transport == "auto" {
+		path.Transport = 2
+		nc, e = d.Dial(ctx, path)
+	}
+	if e != nil {
+		return nil, e
+	}
+	defer nc.Close()
+	stop := context.AfterFunc(ctx, func() { nc.Close() })
+	defer stop()
+	session, e := noise.Connect(nc, d.Priv, d.Exit, d.SNI, t, noise.Channel{Mode: 1, Mask: provider.Link})
+	if e != nil {
+		return nil, e
+	}
+	defer session.Close()
+	if e = session.Write(xlink.UpdateOp, 0, nil); e != nil {
+		return nil, e
+	}
+	var data []byte
+	for {
+		f, b, e := session.Read()
+		if e != nil || f.ID != 0 || len(data)+len(b) > xlink.UpdateMax || len(b) == 0 || len(b) > 8000 || !(f.Op == 34 || f.Op == 33 && len(b) == 8000) {
+			return nil, noise.ErrChannel
+		}
+		data = append(data, b...)
+		if f.Op == 34 {
+			session.Write(4, 0, nil)
+			return data, nil
+		}
+	}
+}
+func (c *Client) acceptUpdate(cfg *conf.Conf, data []byte, revision uint64) (*conf.Conf, uint64, error) {
+	cross, chain, nodes, raw, e := xlink.DecodeUpdate(data)
+	if e != nil {
+		return nil, 0, e
+	}
+	u := conf.Credentials{Cross: bytes.Clone(cross), Chain: bytes.Clone(chain), Nodes: bytes.Clone(nodes)}
+	current, _ := c.trust.Snapshot()
+	base := *cfg
+	base.Trust = current
+	next, e := base.WithCredentials(u, c.opt.Sec.Priv)
+	if e != nil {
+		return nil, 0, e
+	}
+	_, domain, _ := provider.SplitName(cfg.Peers[0].Name)
+	now := uint64(time.Now().Unix())
+	r, e := next.Trust.VerifyRevocations(raw, domain, now)
+	if e != nil || r.Revision < revision {
+		return nil, 0, provider.ErrCert
+	}
+	next.Trust = r.Apply(next.Trust, now)
+	c.updatedProfile.Store(next)
+	c.trust.Publish(next.Trust)
+	if !c.opt.FixedEndpoint && !c.opt.KillSwitch && next.Peers[0].Endpoint == cfg.Peers[0].Endpoint {
+		c.updatedPort.Store(uint32(next.Peers[0].EndpointPort))
+	}
+	return next, r.Revision, nil
+}
