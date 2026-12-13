@@ -27,7 +27,8 @@ const (
 	named     = 384
 	large     = 2048
 	extended  = 65536
-	MaxLength = len(Prefix) + ((extended+64)*4+2)/3
+	wide      = 131072
+	MaxLength = len(Prefix) + ((wide+64)*4+2)/3
 )
 
 var ErrLink = errors.New("неверная ссылка xsteer 2 или PIN")
@@ -116,14 +117,22 @@ func seal(header [48]byte, kind byte, b []byte, pin string) (string, error) {
 	if kind != Device && len(b) > 102 {
 		size = named
 	}
-	if len(b) == 0 || len(b) > size-3 {
+	offset := 3
+	if kind == Device && len(b) > extended-3 {
+		size, offset = wide, 5
+	}
+	if len(b) == 0 || len(b) > size-offset {
 		return "", ErrLink
 	}
 	msg := make([]byte, size)
 	defer clear(msg)
 	msg[0] = kind
-	binary.BigEndian.PutUint16(msg[1:], uint16(len(b)))
-	copy(msg[3:], b)
+	if size == wide {
+		binary.BigEndian.PutUint32(msg[1:], uint32(len(b)))
+	} else {
+		binary.BigEndian.PutUint16(msg[1:], uint16(len(b)))
+	}
+	copy(msg[offset:], b)
 	a, e := aead(header[:], pin)
 	if e != nil {
 		return "", e
@@ -137,7 +146,7 @@ func envelope(link string) ([]byte, error) {
 		return nil, ErrLink
 	}
 	raw, e := base64.RawURLEncoding.Strict().DecodeString(link[len(Prefix):])
-	if e != nil || (len(raw) != 64+small && len(raw) != 64+named && len(raw) != 64+extended && len(raw) != 64+large) {
+	if e != nil || (len(raw) != 64+small && len(raw) != 64+named && len(raw) != 64+wide && len(raw) != 64+extended && len(raw) != 64+large) {
 		return nil, ErrLink
 	}
 	return raw, nil
@@ -173,13 +182,20 @@ func open(raw []byte, pin string) (byte, []byte, error) {
 		return 0, nil, ErrLink
 	}
 	n := int(binary.BigEndian.Uint16(msg[1:]))
-	if n == 0 || n > len(msg)-3 || msg[0] < Bootstrap || msg[0] > Join || (msg[0] == Device) != (len(msg) == large || len(msg) == extended) || (len(msg) == extended && n <= large-3) || (len(msg) == named && n <= 102) {
+	offset := 3
+	if len(msg) == wide {
+		n, offset = int(binary.BigEndian.Uint32(msg[1:])), 5
+		if n <= extended-3 {
+			return 0, nil, ErrLink
+		}
+	}
+	if n == 0 || n > len(msg)-offset || msg[0] < Bootstrap || msg[0] > Join || (msg[0] == Device) != (len(msg) == large || len(msg) == extended || len(msg) == wide) || (len(msg) == extended && n <= large-3) || (len(msg) == named && n <= 102) {
 		return 0, nil, ErrLink
 	}
-	for _, v := range msg[3+n:] {
+	for _, v := range msg[offset+n:] {
 		if v != 0 {
 			return 0, nil, ErrLink
 		}
 	}
-	return msg[0], msg[3 : 3+n], nil
+	return msg[0], msg[offset : offset+n], nil
 }

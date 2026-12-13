@@ -9,6 +9,7 @@ import (
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/xlink"
 )
 
@@ -30,7 +31,8 @@ func (c *Client) updates(ctx context.Context) {
 		data, e := c.fetchUpdate(ctx)
 		c.updating.Store(false)
 		if e == nil {
-			next, rev, e := c.acceptUpdate(cfg, data, revision)
+			c.catalogMu.Lock()
+			next, rev, e := c.acceptUpdate(c.currentCatalog().cfg, data, revision)
 			if e == nil {
 				cfg, revision = next, rev
 				if c.opt.Credentials != nil && (!bytes.Equal(saved.SignedNodes, cfg.SignedNodes) || !bytes.Equal(saved.Trust.Chain, cfg.Trust.Chain)) {
@@ -45,6 +47,7 @@ func (c *Client) updates(ctx context.Context) {
 			} else {
 				c.logf("xlink отклонил обновление профиля: %v", e)
 			}
+			c.catalogMu.Unlock()
 		}
 		select {
 		case <-ctx.Done():
@@ -57,8 +60,9 @@ func (c *Client) fetchUpdate(ctx context.Context) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	t, _ := c.trust.Snapshot()
-	cfg := c.opt.Conf
-	d := xlink.Dialer{Carrier: c.carrier, Control: c.dialControl, Trust: t, Priv: c.opt.Sec.Priv, Exit: c.hub.pub, Brutal: cfg.BrutalBPS, SNI: cfg.SNI}
+	live := c.currentCatalog()
+	cfg := live.cfg
+	d := xlink.Dialer{Carrier: live.carrier, Control: c.dialControl, Trust: t, Priv: c.opt.Sec.Priv, Exit: c.hub.pub, Brutal: cfg.BrutalBPS, SNI: cfg.SNI}
 	path := xlink.Path{Key: c.hub.pub, Addr: netip.AddrPortFrom(netip.AddrFrom4(c.hub.addr), uint16(c.streamPort())), Transport: 1}
 	if cfg.Transport == "quic" {
 		path.Transport = 2
@@ -115,7 +119,20 @@ func (c *Client) acceptUpdate(cfg *conf.Conf, data []byte, revision uint64) (*co
 		return nil, 0, provider.ErrCert
 	}
 	next.Trust = r.Apply(next.Trust, now)
-	c.updatedProfile.Store(next)
+	d, err := xlink.Verify(next.SignedNodes, next.Trust, now)
+	if err != nil {
+		return nil, 0, err
+	}
+	carrier, err := transport.NewClientWithCA(next.TLSName, "", next.TLSCA)
+	if err != nil {
+		return nil, 0, err
+	}
+	if c.opt.SaveDirectory != nil && !bytes.Equal(next.SignedNodes, cfg.SignedNodes) && c.opt.Credentials == nil {
+		if err := c.opt.SaveDirectory(next.SignedNodes); err != nil {
+			c.logf("не удалось сохранить каталог: %v", err)
+		}
+	}
+	c.catalog.Store(&catalog{next, carrier, d})
 	c.trust.Publish(next.Trust)
 	if !c.opt.FixedEndpoint && !c.opt.KillSwitch && next.Peers[0].Endpoint == cfg.Peers[0].Endpoint {
 		c.updatedPort.Store(uint32(next.Peers[0].EndpointPort))

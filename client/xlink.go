@@ -48,6 +48,7 @@ func (p *prepared) close() {
 
 type monitor struct {
 	owner    *Client
+	serial   atomic.Uint64
 	assembly xlink.Assembly
 	current  *prepared
 	home     xlink.Path
@@ -73,11 +74,8 @@ func (c *Client) startMonitor(p *prepared, home xlink.Path, id int) *monitor {
 		return nil
 	}
 	m := &monitor{owner: c, current: p, home: home, id: id, requests: make(chan search, 1)}
-	cfg := c.updatedProfile.Load()
-	if cfg == nil {
-		cfg = c.opt.Conf
-	}
-	m.list, _ = xlink.Verify(cfg.SignedNodes, cfg.Trust, uint64(time.Now().Unix()))
+	m.list = c.currentCatalog().list
+	m.serial.Store(m.list.Serial)
 	r := &xlink.Report{Capacity: xlink.Capacity{CPU: noise.CipherKbps(p.tx.Kind()), Limit: c.opt.Conf.LinkKbps},
 		EntryIP: binary.BigEndian.Uint32(p.path.Addr.Addr().AsSlice()), Port: uint32(p.path.Addr.Port()), Transport: uint32(p.path.Transport),
 		Action: p.action, Result: p.result, Shelf: p.shelf}
@@ -92,11 +90,15 @@ func (m *monitor) send() error {
 	m.sent.Store(m.current.st.TxNext())
 	m.at.Store(nowMS())
 	r := *m.report.Load()
+	body := r.Encode()
 	if m.current.classes && m.owner != nil {
 		r.Classes = m.owner.flows.Snapshot(time.Now(), &m.owner.qstats)
-		return m.current.tx.WriteLink(m.current.st, xlink.ReportOp, id, r.EncodeClasses())
+		body = r.EncodeClasses()
 	}
-	return m.current.tx.WriteLink(m.current.st, xlink.ReportOp, id, r.Encode())
+	if serial := m.serial.Load(); serial != 0 {
+		body = binary.BigEndian.AppendUint64(body, serial)
+	}
+	return m.current.tx.WriteLink(m.current.st, xlink.ReportOp, id, body)
 }
 func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	f, b, e := wire.ParseFrame(pt, 2)
@@ -112,9 +114,15 @@ func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	now := time.Now()
 	if len(b) > xlink.ReportSize {
 		trust, _ := c.trust.Snapshot()
-		list, e := xlink.ReadDirectory(m.assembly.Add(b[xlink.ReportSize:]), trust, uint64(now.Unix()))
-		if n, ok := list.Find(m.home.Key); e == nil && list.Start >= m.list.Start && (trust.Names == nil || ok && n.Name == trust.Names[m.home.Key]) {
-			m.list = list
+		raw := m.assembly.Add(b[xlink.ReportSize:])
+		if len(m.list.SNI) > 0 {
+			m.list = c.acceptDirectory(raw, trust).list
+			m.serial.Store(m.list.Serial)
+		} else {
+			list, e := xlink.ReadDirectory(raw, trust, uint64(now.Unix()))
+			if n, ok := list.Find(m.home.Key); e == nil && len(list.SNI) == 0 && list.Start >= m.list.Start && (trust.Names == nil || ok && n.Name == trust.Names[m.home.Key]) {
+				m.list = list
+			}
 		}
 	}
 	stats := xlink.Stats(m.current.nc)
@@ -198,10 +206,12 @@ func candidates(current, home xlink.Path, list xlink.Directory, now uint64, roun
 func (c *Client) change(ctx context.Context, m *monitor, ready chan<- *prepared) {
 	cfg := c.opt.Conf
 	trust, _ := c.trust.Snapshot()
-	dial := xlink.Dialer{Carrier: c.carrier, Priv: c.opt.Sec.Priv, Exit: m.home.Key, Trust: trust, SNI: cfg.SNI, Brutal: cfg.BrutalBPS, Control: c.dialControl}
+	dial := xlink.Dialer{Priv: c.opt.Sec.Priv, Exit: m.home.Key, Trust: trust, SNI: cfg.SNI, Brutal: cfg.BrutalBPS, Control: c.dialControl}
 	forPath := func(p xlink.Path) xlink.Dialer {
 		d := dial
-		if p.Key != m.home.Key && (len(cfg.SignedNodes) < 4 || cfg.SignedNodes[3] != '4') {
+		live := c.currentCatalog()
+		d.Carrier, d.SNI = live.carrier, live.cfg.SNI
+		if p.Key != m.home.Key && len(live.list.SNI) == 0 {
 			d.Carrier = d.Carrier.ForPeer(p.Addr.Addr())
 		}
 		if d.Control == nil && !c.opt.Managed && c.opt.Routes && p.Addr.Addr() != m.home.Addr.Addr() {

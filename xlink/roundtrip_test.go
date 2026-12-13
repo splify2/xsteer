@@ -41,6 +41,7 @@ func FuzzSignedDirectory(f *testing.F) {
 }
 func FuzzUpdateParts(f *testing.F) {
 	f.Add([]byte("XSU2"), []byte("XSC2"), []byte("XSN4"), []byte("XSR2"))
+	f.Add([]byte("XSC2"), []byte("device"), make([]byte, DirectoryMax), []byte("XSR2"))
 	f.Fuzz(func(t *testing.T, cross, chain, nodes, revoked []byte) {
 		if len(cross) > 375 || len(chain) > provider.MaxChain || len(nodes) > DirectoryMax || len(revoked) == 0 || len(revoked) > 2<<20 {
 			return

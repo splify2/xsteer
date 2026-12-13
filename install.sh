@@ -201,6 +201,10 @@ if [[ $mode == update ]]; then
 else
     printf 'XNODE_IP=%s\nXNODE_DOMAIN=%s\nXNODE_EGRESS=%s\nXNODE_RESOLVER=%s\nXNODE_IMAGE=%s\nXNODE_POOL=%s\nXNODE_DIRECTORY=%s\n' \
         "$ip" "$domain" "$egress" "$resolver" "$candidate" "$pool" "$directory" > "$tmp"
+    if [[ -n ${XNODE_SNI:-} ]]; then
+        [[ $XNODE_SNI =~ ^[a-zA-Z0-9.,\ -]+$ ]] || die 'Проверьте XNODE_SNI'
+        printf 'XNODE_SNI=%s\n' "$XNODE_SNI" >> "$tmp"
+    fi
     for key in XNODE_DSCP XNODE_QUEUE XNODE_BULK_PATHS XNODE_UPDATE_KEY; do
         value=${!key:-}
         [[ -z $value ]] && continue

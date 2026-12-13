@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -336,8 +337,12 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		found = h.findPeer(hs.PeerStatic)
 	}
 	trust, rights := h.opt.Conf.Trust, uint16(0xffff)
+	initial := false
 	if h.opt.Policy != nil && hs.Provider {
-		found, trust, rights = h.opt.Policy.Lookup(hs.PeerStatic)
+		if carrier, ok := nc.(interface{ ConnectionState() tls.ConnectionState }); ok {
+			initial = carrier.ConnectionState().ServerName == ""
+		}
+		found, trust, rights = h.opt.Policy.Lookup(hs.PeerStatic, initial)
 		if found >= len(h.opt.Conf.Peers) || rights == 0 {
 			return
 		}
@@ -427,6 +432,10 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 			ch.Mask |= provider.Link | provider.Down
 		}
 		ch.Mask &= rights
+		if initial {
+			ch.Mask &= provider.Link
+			ch.Mode = 1
+		}
 		if h.trust != nil {
 			current, generation := h.trust.Snapshot()
 			if h.opt.Policy == nil {
@@ -454,7 +463,10 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 			meter = &xlink.Meter{}
 		}
 		if h.opt.Policy != nil {
-			slot, _, allow := h.opt.Policy.Lookup(hs.PeerStatic)
+			if initial && ch.Mode != 1 {
+				return
+			}
+			slot, _, allow := h.opt.Policy.Lookup(hs.PeerStatic, initial)
 			need := ch.Mask
 			if ch.Mode == noise.PathMode {
 				need |= provider.Link
@@ -630,8 +642,8 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		}
 		activate()
 		if meter != nil && len(pt) > 0 && pt[0] == 2 {
-			req, id, e := readReport(pt, s.classes)
-			if e != nil || h.replyPath(s, peerKey, meter, req, rel, id) != nil {
+			req, id, serial, e := readReport(pt, s.classes)
+			if e != nil || h.replyPath(s, peerKey, meter, req, rel, id, serial) != nil {
 				return
 			}
 			continue

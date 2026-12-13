@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -132,6 +133,7 @@ table inet xnode {
 %[4]s  iifname "%[1]s" ct state invalid drop
   oifname "%[1]s" ct state established,related ip daddr %[2]s accept
   oifname "%[1]s" drop
+  iifname "%[1]s" ip saddr %[2]s accept
  }
  chain postrouting {
   type nat hook postrouting priority srcnat; policy accept;
@@ -174,11 +176,16 @@ func installNAT(pool netip.Prefix) (func() error, error) {
 			return nil, err
 		}
 	}
+	undo, err := allowForward(iptables, pool)
+	if err != nil {
+		log.Print("Не удалось разрешить пересылку для xnode0, проверьте DOCKER-USER и FORWARD")
+	}
 	return func() error {
+		err := undo()
 		if change {
-			return errors.Join(os.WriteFile(forwarding, prev, 0), remove())
+			err = errors.Join(err, os.WriteFile(forwarding, prev, 0))
 		}
-		return remove()
+		return errors.Join(err, remove())
 	}, nil
 }
 

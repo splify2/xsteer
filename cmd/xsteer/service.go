@@ -265,6 +265,18 @@ func dnsProxy(path, port string) error {
 		}
 		for attempt := 0; attempt < 2; attempt++ {
 			if s == nil {
+				// После обновления профиля работающим xtun применяем только
+				// более новый подписанный каталог той же сети и устройства.
+				if len(cfg.SignedNodes) > 0 && path != "-" && !conf.IsLink(path) {
+					if disk, key, err := conf.Load(path, conf.RoleSpoke); err == nil {
+						if key.Priv == sec.Priv {
+							if updated, _, err := cfg.WithDirectory(disk.SignedNodes, cfg.Trust); err == nil {
+								cfg = updated
+							}
+						}
+						key.Wipe()
+					}
+				}
 				nc, s, e = serviceConnect(cfg, sec, noise.Channel{Mask: provider.DNS})
 				if e != nil {
 					break

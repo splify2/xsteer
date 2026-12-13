@@ -29,3 +29,5 @@ internal/*
 **/testdata/
 !vendor/
 !build/apk/
+!third_party/
+!third_party/twemoji-flags/

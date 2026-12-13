@@ -12,6 +12,7 @@ services:
       - no-new-privileges:true
     environment:
       XNODE_IP: ${XNODE_IP:?Укажите публичный IPv4}
+      XNODE_SNI: ${XNODE_SNI:-}
       XNODE_DOMAIN: ${XNODE_DOMAIN:-}
       XNODE_POOL: ${XNODE_POOL:-}
       XNODE_EGRESS: ${XNODE_EGRESS:-nat}

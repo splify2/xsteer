@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/makiuchi-d/gozxing"
@@ -42,6 +43,7 @@ type Network struct {
 }
 
 type Profile struct {
+	live            *atomic.Pointer[Profile]
 	Name            string
 	Config          string // Содержит секрет. Только для DPAPI и канала к службе.
 	Nodes           []Node
@@ -84,7 +86,7 @@ func (n Node) apply(c *conf.Conf) error {
 		return errProfile
 	}
 	p := &c.Peers[0]
-	if c.Provider && c.TLSMode != "legacy" && !(len(c.SignedNodes) > 4 && c.SignedNodes[3] == '4') && (c.TLSName == "" || c.TLSName == p.Endpoint) {
+	if c.Provider && c.TLSMode != "legacy" && !(len(c.SignedNodes) > 4 && c.SignedNodes[3] >= '4') && (c.TLSName == "" || c.TLSName == p.Endpoint) {
 		c.TLSName = a.Addr().String()
 	}
 	p.Pub = k
@@ -166,9 +168,14 @@ func (p Profile) AddNodes(invite Profile) (Profile, error) {
 				return p, errProfile
 			}
 		}
+		old, err := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+		if err != nil || d.Serial < old.Serial || d.Serial == old.Serial && d.Serial != 0 && !bytes.Equal(other.SignedNodes, c.SignedNodes) {
+			return p, errProfile
+		}
 		c.SignedNodes, c.Trust.Names = other.SignedNodes, names
-		if len(d.SNI) > 0 && !slices.Contains(d.SNI, c.SNI) {
-			c.SNI, c.TLSName = other.SNI, other.SNI
+		prior, working := old.WorkingNames(c.Trust.Root), d.WorkingNames(c.Trust.Root)
+		if len(working) > 0 && (!slices.Contains(working, c.SNI) || len(prior) > 0 && prior[0] == c.SNI) {
+			c.SNI, c.TLSName = working[0], working[0]
 		}
 		if err := p.Nodes[p.Selected].apply(c); err != nil {
 			return p, err
@@ -441,7 +448,7 @@ func (p Profile) SetSNI(name string) (Profile, error) {
 	}
 	defer s.Wipe()
 	d, err := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
-	if err != nil || !slices.Contains(d.SNI, name) {
+	if err != nil || !slices.Contains(d.WorkingNames(c.Trust.Root), name) {
 		return p, errProfile
 	}
 	c.TLSName, c.SNI = name, name

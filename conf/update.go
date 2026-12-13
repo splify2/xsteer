@@ -46,11 +46,16 @@ func (c *Conf) WithCredentials(u Credentials, priv [32]byte) (*Conf, error) {
 	}
 	d, e := xlink.Verify(u.Nodes, *t, now)
 	n, ok := d.Find(p.Pub)
-	if e != nil || !ok || n.Name != p.Name || d.CAHash != sha256.Sum256(c.TLSCA) || !slices.Contains(d.SNI, c.SNI) {
+	if e != nil || !ok || n.Name != p.Name || d.CAHash != sha256.Sum256(c.TLSCA) || len(d.SNI) == 0 {
 		return nil, provider.ErrCert
 	}
-	if prior, e := xlink.Verify(c.SignedNodes, c.Trust, binary.BigEndian.Uint64(c.SignedNodes[4:])); e != nil || prior.Pool != d.Pool {
+	prior, e := xlink.Verify(c.SignedNodes, c.Trust, binary.BigEndian.Uint64(c.SignedNodes[4:]))
+	if e != nil || prior.Pool != d.Pool || prior.Serial > d.Serial || prior.Serial == d.Serial && d.Serial != 0 && !bytes.Equal(c.SignedNodes, u.Nodes) {
 		return nil, provider.ErrCert
+	}
+	names := d.WorkingNames(t.Root)
+	if !slices.Contains(names, c.SNI) || c.SNI == prior.WorkingNames(c.Trust.Root)[0] {
+		next.SNI, next.TLSName = names[0], names[0]
 	}
 	t.Chain, t.Names = u.Chain, d.Names()
 	me, e := t.Local(priv, false, provider.Tun, now)

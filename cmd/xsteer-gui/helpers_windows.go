@@ -127,11 +127,23 @@ func (a *app) toggle() {
 		cmd = desktop.Command{Action: "start", Profile: &p}
 	}
 	a.job("Обращение к службе…", func(ctx context.Context) (func(), error) {
+		var measured map[string]time.Duration
+		if cmd.Profile != nil && cmd.Profile.AutoNode {
+			measured = cmd.Profile.Latencies(ctx)
+			p := cmd.Profile.Choose(measured)
+			cmd.Profile = &p
+		}
 		st, e := desktop.Call(ctx, cmd)
 		if e == nil && st.Error != "" {
 			e = errors.New(st.Error)
 		}
-		return func() { a.display(st, nil) }, e
+		return func() {
+			if measured != nil {
+				a.latencies = measured
+				a.refresh()
+			}
+			a.display(st, nil)
+		}, e
 	})
 }
 
@@ -160,10 +172,11 @@ func (a *app) refresh() {
 	p, ok := a.selected()
 	if !ok {
 		a.info.SetText("Для регистрации добавьте ссылку или откройте профиль провайдера.")
-		a.nodes.SetModel([]string{})
 		a.nodeMenu(nil, -1)
 		a.guest = false
 		a.modern = false
+		a.servers.rows = nil
+		a.servers.box.SetModel([]string{})
 		a.key.SetText("")
 		a.detail.SetText("Добавьте профиль в разделе «Сети».")
 		a.routes.SetText("")
@@ -184,25 +197,16 @@ func (a *app) refresh() {
 	defer s.Wipe()
 	a.modern = c.Provider
 	a.guest = c.Provider && len(c.Trust.Chain) == 0 && !p.AwaitingAddress && c.TokenLabel != ""
-	nodes := []string{"Автоматически"}
-	for _, n := range p.Nodes {
-		nodes = append(nodes, n.Endpoint)
-	}
-	idx := p.Selected + 1
-	if p.AutoNode {
-		idx = 0
-	}
-	a.nodes.SetModel(nodes)
-	a.nodes.SetCurrentIndex(idx)
-	a.nodeMenu(nodes, idx)
+	dir, _ := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+	a.showServers(p, dir)
 	mode := map[string]int{"tcp": 1, "quic": 2}[c.Transport]
 	if !c.Provider {
 		mode = 1
 	}
 	a.transport.SetCurrentIndex(mode)
-	dir, _ := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
-	a.sni.SetModel(dir.SNI)
-	a.sni.SetCurrentIndex(slices.Index(dir.SNI, c.SNI))
+	namesSNI := dir.WorkingNames(c.Trust.Root)
+	a.sni.SetModel(namesSNI)
+	a.sni.SetCurrentIndex(slices.Index(namesSNI, c.SNI))
 	a.key.SetText(conf.KeyEncode(desktop.Public(s)))
 	r, _ := p.Diagnostics()
 	text := r.Text()
@@ -247,6 +251,7 @@ func (a *app) selectProfile() {
 	v.Current = i
 	a.save(v)
 	a.report = desktop.Report{}
+	a.latencies = nil
 	a.refresh()
 }
 func (a *app) selectNode() {
@@ -257,18 +262,17 @@ func (a *app) selectNode() {
 	if !ok {
 		return
 	}
-	idx, mode := a.nodes.CurrentIndex(), a.transport.CurrentIndex()
-	if idx < 0 || idx > len(p.Nodes) || mode < 0 || a.state.Active {
+	idx, mode := a.servers.box.CurrentIndex(), a.transport.CurrentIndex()
+	if idx < 0 || idx >= len(a.servers.rows) || mode < 0 || a.state.Active {
 		return
 	}
 	if p.PreferredKey == "" {
 		p.PreferredKey = p.Nodes[p.Selected].Key
 	}
-	p.AutoNode = idx == 0
-	if p.AutoNode {
-		p.Selected = p.ChooseNode(a.report, a.transportMode(), time.Now())
-	} else {
-		p.Selected = idx - 1
+	node := a.servers.rows[idx].Index
+	p.AutoNode = node < 0
+	if !p.AutoNode {
+		p.Selected = node
 	}
 	p, e := p.SetTransport(a.transportMode())
 	if e == nil && a.sni.CurrentIndex() >= 0 {
@@ -320,6 +324,7 @@ func (a *app) remove() {
 	if a.save(v) {
 		a.auto.SetChecked(false)
 		a.report = desktop.Report{}
+		a.latencies = nil
 		a.refresh()
 		if len(v.Profiles) == 0 {
 			a.showAdvanced(false)
@@ -498,6 +503,7 @@ func (a *app) add(raw string, quick bool) {
 
 func (a *app) afterImport() {
 	a.report = desktop.Report{}
+	a.latencies = nil
 	a.link.SetText("")
 	a.manual.SetText("")
 	a.invitePIN.SetText("")

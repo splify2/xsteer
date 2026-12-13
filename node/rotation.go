@@ -126,6 +126,7 @@ func (n *Node) rotateRoot(s *Network) error {
 		return denied
 	}
 	old := *s
+	s.Serial++
 	s.Previous, s.Root, s.RootUntil, s.Cross, s.Signed, s.Roster = s.Root, r.Root, r.RootUntil, r.Cross, r.Signed, r.Roster
 	for i := range s.Members {
 		s.Members[i].Parent = r.Parents[i]

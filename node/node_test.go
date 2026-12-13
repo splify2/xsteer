@@ -156,7 +156,7 @@ func TestNode(t *testing.T) {
 			var pool *x509.CertPool
 			var cert *x509.Certificate
 			if public {
-				if err := n.change("test", "sni", "", func(s *Network) error { k, _ := n.root(); return s.reissue(k, []string{"test.example", n.cfg.IP}) }); err != nil {
+				if err := n.change("test", "sni", "", func(s *Network) error { k, _ := n.root(); return s.reissue(k, []string{"test.example"}) }); err != nil {
 					t.Fatal(err)
 				}
 				cert = pebble(t, n)
@@ -420,13 +420,34 @@ func TestJoin(t *testing.T) {
 	if _, e = a.issue(grant(), "", ""); e == nil {
 		t.Fatal("две управляющие ноды")
 	}
-	if _, e = b.issue(grant(), "", ""); e != nil {
+	issued, e := b.issue(grant(), "", "")
+	if e != nil {
 		t.Fatal(e)
+	}
+	_, body, e := invite.Open(issued, "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	target, e := invite.ParseTarget(body)
+	if e != nil || target.Address != a.cfg.address(a.cfg.HTTPS) {
+		t.Fatal("адрес после передачи управления", e)
+	}
+	if _, e = b.web.action("details", "", &http.Request{PostForm: url.Values{"id": {a.id}, "country": {"DE"}, "display_name": {"Берлин"}}}); e != nil {
+		t.Fatal("название через главную", e)
+	}
+	if e = a.syncOnce(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	a.mu.Lock()
+	title := a.data.Network.member(a.id).DisplayName
+	a.mu.Unlock()
+	if title != "Берлин" {
+		t.Fatal("изменение не получено")
 	}
 	if _, e = b.web.action("rotate", "", &http.Request{PostForm: url.Values{"confirm": {"yes"}}}); e != nil {
 		t.Fatal("ротация через главную", e)
 	}
-	if _, e = b.web.action("sni", "", &http.Request{PostForm: url.Values{"names": {"rotate.example 127.0.0.1"}}}); e != nil {
+	if _, e = b.web.action("sni", "", &http.Request{PostForm: url.Values{"names": {"rotate.example"}}}); e != nil {
 		t.Fatal("перевыпуск через главную ноду", e)
 	}
 	if e = a.syncOnce(t.Context()); e != nil {

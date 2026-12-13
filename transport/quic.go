@@ -33,8 +33,9 @@ type conn struct {
 	once   sync.Once
 }
 
-func (c *conn) LocalAddr() net.Addr  { return c.q.LocalAddr() }
-func (c *conn) RemoteAddr() net.Addr { return c.q.RemoteAddr() }
+func (c *conn) ConnectionState() tls.ConnectionState { return c.q.ConnectionState().TLS }
+func (c *conn) LocalAddr() net.Addr                  { return c.q.LocalAddr() }
+func (c *conn) RemoteAddr() net.Addr                 { return c.q.RemoteAddr() }
 func (c *conn) Close() error {
 	c.once.Do(func() {
 		c.q.CloseWithError(0, "")

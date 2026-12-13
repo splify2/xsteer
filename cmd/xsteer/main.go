@@ -424,7 +424,10 @@ func cmdUp(args []string) error {
 	if c.Provider && len(c.SignedNodes) > 0 {
 		opt.Credentials = persistCredentials(path, s)
 	}
-	if runtime.GOOS == "linux" && opt.Routes && len(c.SignedNodes) > 4 && c.SignedNodes[3] == '4' {
+	if opt.Credentials == nil && len(c.SignedNodes) > 0 && path != "-" && !conf.IsLink(path) {
+		opt.SaveDirectory = func(raw []byte) error { return conf.UpdateDirectoryFile(path, c, s.Priv, raw) }
+	}
+	if runtime.GOOS == "linux" && opt.Routes && len(c.SignedNodes) > 4 && c.SignedNodes[3] >= '4' {
 		for _, a := range c.Peers[0].Allowed {
 			if a.Plen == 0 {
 				opt.KillSwitch = true

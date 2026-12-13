@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -124,9 +125,10 @@ func (h *Hub) pathDialer(key [32]byte, addr netip.AddrPort, trust provider.Trust
 		name := addr.Addr().String()
 		if h.opt.Policy != nil {
 			dir, _ := h.directory(trust)
-			if len(dir.SNI) > 0 {
-				name = dir.SNI[0]
+			if !xlink.ValidSNI(dir.SNI) {
+				return d, noise.ErrChannel
 			}
+			name = dir.SNI[0]
 		}
 		d.Carrier, err = transport.NewClientWithCA(name, "", h.opt.PeerCA)
 		if err != nil {
@@ -287,13 +289,14 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 	<-done
 }
 
-func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Report, rel uint64, id uint32) error {
+func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Report, rel uint64, id uint32, serial uint64) error {
 	now := time.Now()
 	if now.Sub(m.Last()) < time.Second {
 		return nil
 	}
+	var update []byte
 	if h.opt.Policy != nil {
-		h.opt.Policy.Observe(key, req)
+		update = h.opt.Policy.Observe(key, req, serial)
 		if metrics, ok := h.opt.Policy.(interface{ ObserveClasses(qos.Stats) }); ok {
 			metrics.ObserveClasses(h.flows.Snapshot(now, &h.qstats))
 		}
@@ -321,22 +324,28 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 	r.Classes = h.flows.Snapshot(now, &h.qstats)
 	h.paths.local.Update(now, xlink.ID{Key: key, Conn: s.connID}, 0, r)
 	b := r.Encode()
-	if id%15 == 1 {
+	if len(update) != 0 {
+		b = append(b, xlink.Fragment(update, id-1)...)
+	} else if h.opt.Policy == nil && id%15 == 1 {
 		_, list := h.directory(h.pathTrust())
 		b = append(b, xlink.Fragment(xlink.UpdateDirectory(list, h.paths.links.Snapshot()), (id-1)/15)...)
 	}
 	return s.tx.WriteLink(s.st, xlink.ReplyOp, id, b)
 }
-func readReport(b []byte, classes bool) (xlink.Report, uint32, error) {
+func readReport(b []byte, classes bool) (xlink.Report, uint32, uint64, error) {
 	f, p, e := wire.ParseFrame(b, 2)
-	r, ok := xlink.Decode(p)
+	r, serial, ok := xlink.DecodeReport(p)
 	if classes {
+		if len(p) == xlink.ReportSize+44+8 {
+			serial = binary.BigEndian.Uint64(p[len(p)-8:])
+			p = p[:len(p)-8]
+		}
 		r, ok = xlink.DecodeClasses(p)
 	}
 	if e != nil || !ok || f.Op != xlink.ReportOp || f.ID == 0 {
-		return r, 0, noise.ErrChannel
+		return r, 0, 0, noise.ErrChannel
 	}
-	return r, f.ID, nil
+	return r, f.ID, serial, nil
 }
 
 func (h *Hub) linkLimit() uint32 {

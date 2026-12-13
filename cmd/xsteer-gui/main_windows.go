@@ -31,6 +31,9 @@ var UpdateKey string
 var Build = "0"
 
 type app struct {
+	servers                serverList
+	serverTitle            *walk.CustomWidget
+	latencies              map[string]time.Duration
 	source                 *walk.LineEdit
 	speed                  *walk.Label
 	bar                    *walk.ProgressBar
@@ -47,7 +50,7 @@ type app struct {
 	title, speeds, activity, summary        *walk.Label
 	message, detail, routeState, hint       *walk.TextLabel
 
-	profiles, nodes, transport, sni, scope, extra                          *walk.ComboBox
+	profiles, transport, sni, scope, extra                                 *walk.ComboBox
 	link, manual, root, label, key, routes, host, hash, invitePIN, exeName *walk.LineEdit
 	children, kill, auto, login, doh                                       *walk.CheckBox
 
@@ -144,11 +147,12 @@ func (a *app) window(icon *walk.Icon) error {
 			d.TabWidget{AssignTo: &a.tabs, Visible: false, StretchFactor: 1, Pages: []d.TabPage{
 				page("Главная", d.VSpacer{},
 					d.Label{AssignTo: &a.title, Font: font(20), TextAlignment: d.AlignCenter, Text: "Отключено"},
+					d.CustomWidget{AssignTo: &a.serverTitle, PaintPixels: a.drawServer, InvalidatesOnResize: true, MinSize: d.Size{Height: 32}},
 					d.Label{AssignTo: &a.summary, TextAlignment: d.AlignCenter, Text: "Сеть"},
 					d.Label{AssignTo: &a.speeds, TextAlignment: d.AlignCenter, Font: font(11)},
 					d.VSpacer{},
 					d.PushButton{AssignTo: &a.connect, Text: "Подключить", Font: font(16), MinSize: d.Size{Height: 60}, OnClicked: a.toggle},
-					row(d.Label{Text: "Нода"}, d.ComboBox{AssignTo: &a.nodes, Accessibility: accessible("Нода"), StretchFactor: 1})),
+					row(d.ListBox{AssignTo: &a.servers.box, Accessibility: accessible("Сервер"), ItemStyler: &a.servers, Model: []string{}, StretchFactor: 5, MinSize: d.Size{Height: 92}}, button("Задержка", a.measureServers))),
 				a.appsPage(), a.downloadsPage(),
 			}},
 			a.advancedPages(),
@@ -189,6 +193,7 @@ func (a *app) advancedPages() d.Widget {
 			output(&a.results, "Результаты диагностики"), row(button("Проверить все ноды", a.check), d.HSpacer{}, button("Сохранить JSON", func() { a.export(true) }), button("Сохранить текст", func() { a.export(false) }))),
 		page("Журнал", output(&a.log, "Журнал службы"), row(d.HSpacer{}, button("Сохранить журнал", func() { a.saveFile("xsteer.log", []byte(a.log.Text())) }))),
 		page("Обновление", head("Сборка "+Build),
+			d.TextLabel{MinSize: d.Size{Width: 460}, Text: "Флаги Twemoji © Twitter, Inc. и другие авторы, CC BY 4.0. PNG из Twemoji Country Flags, © TalkJS, MIT. https://github.com/twitter/twemoji · https://creativecommons.org/licenses/by/4.0/"},
 			d.TextLabel{MinSize: d.Size{Width: 460}, Text: "Выберите манифест JSON от издателя xsteer. Подпись, версия и SHA-256 установщика проверяются для обоих способов загрузки."},
 			d.TextLabel{MinSize: d.Size{Width: 460}, Text: updateNotice()},
 			row(button("Проверить обновления", func() { a.checkUpdates(false) }), d.CheckBox{AssignTo: &a.updateAuto, Text: "Автоматически проверять и загружать", OnClicked: func() {
@@ -264,7 +269,7 @@ func main() {
 		}
 	})
 	a.profiles.CurrentIndexChanged().Attach(a.selectProfile)
-	a.nodes.CurrentIndexChanged().Attach(a.selectNode)
+	a.servers.box.CurrentIndexChanged().Attach(a.selectNode)
 	a.transport.CurrentIndexChanged().Attach(a.selectNode)
 	a.sni.CurrentIndexChanged().Attach(a.selectNode)
 	a.setupTray(icon)
@@ -300,6 +305,7 @@ func main() {
 			}
 		}
 	}()
+	defer a.servers.flags.dispose()
 	a.mw.Run()
 }
 
@@ -366,7 +372,7 @@ func (a *app) nodeMenu(names []string, selected int) {
 		act.SetChecked(i == selected)
 		act.Triggered().Attach(func() {
 			if !a.state.Active && a.cancel == nil {
-				a.nodes.SetCurrentIndex(i)
+				a.servers.box.SetCurrentIndex(i)
 			}
 		})
 		list.Add(act)
@@ -379,6 +385,13 @@ func (a *app) display(st desktop.Status, err error) {
 	a.online = err == nil
 	if err == nil {
 		a.state = st
+		if len(st.Directory) > 0 && !bytes.Equal(st.Directory, old.Directory) {
+			if p, ok := a.selected(); ok {
+				if next, e := p.ApplyDirectory(st.Directory); e == nil && a.replace(next) {
+					a.refresh()
+				}
+			}
+		}
 		if st.Credentials != nil && st.Active && (old.Credentials == nil || !bytes.Equal(old.Credentials.Chain, st.Credentials.Chain) || !bytes.Equal(old.Credentials.Nodes, st.Credentials.Nodes)) {
 			if p, ok := a.selected(); ok {
 				if next, e := p.UpdateCredentials(*st.Credentials); e == nil {
@@ -425,6 +438,7 @@ func (a *app) display(st desktop.Status, err error) {
 		word = "Доступны загрузки"
 	}
 	a.title.SetText(word)
+	a.serverTitle.Invalidate()
 	a.summary.SetToolTipText(line)
 	if letters := []rune(line); len(letters) > 60 {
 		line = string(letters[:28]) + "…" + string(letters[len(letters)-28:])
@@ -491,7 +505,7 @@ func (a *app) buttons() {
 	a.profiles.SetEnabled(!active)
 	a.scope.SetEnabled(!active)
 	a.tunnelControls()
-	a.nodes.SetEnabled(ok && !active)
+	a.servers.box.SetEnabled(ok && !active)
 	a.transport.SetEnabled(ok && !active && a.modern)
 	a.sni.SetEnabled(ok && !active && a.sni.CurrentIndex() >= 0)
 	a.stopJob.SetVisible(busy)

@@ -12,19 +12,22 @@ import (
 )
 
 const MaxNodes = 256
-const DirectoryMax = 38 + 128*MaxSNI + 84 + 1 + 247 + (48+1+63+24)*MaxNodes
+const DirectoryMax = 40 + (1+48*4+2)*MaxNodes + 38 + 128*MaxSNI + 84 + 1 + 247 + (48+1+63+24)*MaxNodes
 
 type Node struct {
-	Name        string
-	IPv4        [4]byte
-	IPv6        [16]byte
-	Tunnel      [4]byte
-	Key         [32]byte
-	Addr        netip.AddrPort
-	Modes, Load byte
-	Rate, RTT   uint32
+	DisplayName, Country string
+	Name                 string
+	IPv4                 [4]byte
+	IPv6                 [16]byte
+	Tunnel               [4]byte
+	Key                  [32]byte
+	Addr                 netip.AddrPort
+	Modes, Load          byte
+	Rate, RTT            uint32
 }
 type Directory struct {
+	Serial     uint64
+	Main       [32]byte
 	SNI        []string
 	CAHash     [32]byte
 	Pool       netip.Prefix
@@ -40,7 +43,7 @@ func (d Directory) Sign(sk ed25519.PrivateKey) ([]byte, error) {
 	b = be.AppendUint64(b, d.End)
 	_, domain, named := provider.SplitName(d.Nodes[0].Name)
 	if len(d.SNI) > 0 {
-		if !named || !d.validPolicy() {
+		if !named || !d.validPolicy(false) {
 			return nil, provider.ErrCert
 		}
 		b[3] = '4'
@@ -51,6 +54,13 @@ func (d Directory) Sign(sk ed25519.PrivateKey) ([]byte, error) {
 			b = append(b, byte(len(name)))
 			b = append(b, name...)
 		}
+		if d.Serial != 0 {
+			b[3] = '5'
+			b = be.AppendUint64(b, d.Serial)
+			b = append(b, d.Main[:]...)
+		}
+	} else if d.Serial != 0 || d.Main != [32]byte{} {
+		return nil, provider.ErrCert
 	} else if named {
 		b[3] = '3'
 	}
@@ -59,7 +69,7 @@ func (d Directory) Sign(sk ed25519.PrivateKey) ([]byte, error) {
 		b = append(b, domain...)
 	}
 	for _, n := range d.Nodes {
-		if !n.Addr.Addr().Is4() {
+		if !n.Addr.Addr().Is4() || !ValidDisplayName(n.DisplayName) || n.Country != "" && CountryName(n.Country) == "" || d.Serial == 0 && (n.Country != "" || n.DisplayName != "" || d.Main != [32]byte{}) {
 			return nil, provider.ErrCert
 		}
 		b = append(b, n.Key[:]...)
@@ -78,6 +88,15 @@ func (d Directory) Sign(sk ed25519.PrivateKey) ([]byte, error) {
 			b = append(b, n.IPv4[:]...)
 			b = append(b, n.IPv6[:]...)
 			b = append(b, n.Tunnel[:]...)
+			if d.Serial != 0 {
+				b = append(b, byte(len(n.DisplayName)))
+				b = append(b, n.DisplayName...)
+				if n.Country == "" {
+					b = append(b, 0, 0)
+				} else {
+					b = append(b, n.Country...)
+				}
+			}
 		} else if n.Name != "" || n.IPv4 != [4]byte{} || n.IPv6 != [16]byte{} || n.Tunnel != [4]byte{} {
 			return nil, provider.ErrCert
 		}
@@ -88,7 +107,7 @@ func (d Directory) Sign(sk ed25519.PrivateKey) ([]byte, error) {
 }
 func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 	var d Directory
-	if len(b) < 132 || len(b) > DirectoryMax || (string(b[:4]) != "XSN4" && string(b[:4]) != "XSN3" && string(b[:4]) != "XSN2") || t.Root == [32]byte{} || t.IsRevoked(t.Root) || !ed25519.Verify(t.Root[:], b[:len(b)-64], b[len(b)-64:]) {
+	if len(b) < 132 || len(b) > DirectoryMax || (string(b[:4]) != "XSN5" && string(b[:4]) != "XSN4" && string(b[:4]) != "XSN3" && string(b[:4]) != "XSN2") || t.Root == [32]byte{} || t.IsRevoked(t.Root) || !ed25519.Verify(t.Root[:], b[:len(b)-64], b[len(b)-64:]) {
 		return d, provider.ErrCert
 	}
 	d.Start, d.End = be.Uint64(b[4:]), be.Uint64(b[12:])
@@ -97,7 +116,7 @@ func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 	}
 	p := b[20 : len(b)-64]
 	domain := ""
-	if b[3] == '4' {
+	if b[3] >= '4' {
 		d.CAHash = [32]byte(p)
 		d.Pool = netip.PrefixFrom(netip.AddrFrom4([4]byte(p[32:])), int(p[36]))
 		count := int(p[37])
@@ -109,7 +128,17 @@ func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 			d.SNI = append(d.SNI, string(p[1:1+int(p[0])]))
 			p = p[1+int(p[0]):]
 		}
-		if !d.validPolicy() {
+		if b[3] == '5' {
+			if len(p) < 41 {
+				return Directory{}, provider.ErrCert
+			}
+			d.Serial, d.Main = be.Uint64(p), [32]byte(p[8:])
+			p = p[40:]
+			if d.Serial == 0 {
+				return Directory{}, provider.ErrCert
+			}
+		}
+		if !d.validPolicy(b[3] == '4') {
 			return Directory{}, provider.ErrCert
 		}
 	}
@@ -153,6 +182,23 @@ func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 			n.IPv6 = [16]byte(p[4:])
 			n.Tunnel = [4]byte(p[20:])
 			p = p[24:]
+			if d.Serial != 0 {
+				if len(p) < 3 || len(p) < int(p[0])+3 {
+					return Directory{}, provider.ErrCert
+				}
+				end := 1 + int(p[0])
+				n.DisplayName = string(p[1:end])
+				if p[end] != 0 || p[end+1] != 0 {
+					n.Country = string(p[end : end+2])
+					if CountryName(n.Country) == "" {
+						return Directory{}, provider.ErrCert
+					}
+				}
+				if !ValidDisplayName(n.DisplayName) {
+					return Directory{}, provider.ErrCert
+				}
+				p = p[end+2:]
+			}
 		}
 		if n.Key == [32]byte{} || n.Addr.Port() == 0 || n.Addr.Addr().IsUnspecified() || n.Addr.Addr().IsMulticast() || n.Load > 100 || n.Modes < 1 || n.Modes > 3 {
 			return Directory{}, provider.ErrCert
@@ -165,7 +211,7 @@ func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 			d.Nodes = append(d.Nodes, n)
 		}
 	}
-	if len(addresses) == 0 {
+	if len(addresses) == 0 || d.Serial != 0 && d.Main == [32]byte{} {
 		return Directory{}, provider.ErrCert
 	}
 	return d, nil
@@ -256,7 +302,7 @@ func Choose(cur Path, paths []Path, base Quality, confirmed, home bool, shelf ui
 // UpdateDirectory добавляет замеры хаба по ключу, сохраняя исходный
 // порядок записей, включая локально отозванные. raw уже проверен Load.
 func UpdateDirectory(raw []byte, links map[ID]Report) []byte {
-	if len(raw) >= 132 && (string(raw[:4]) == "XSN3" || string(raw[:4]) == "XSN4") {
+	if len(raw) >= 132 && (string(raw[:4]) == "XSN3" || string(raw[:4]) == "XSN4" || string(raw[:4]) == "XSN5") {
 		return raw
 	}
 	if len(raw) < 132 || len(raw) > DirectoryMax || (len(raw)-84)%48 != 0 {
@@ -318,6 +364,11 @@ func Fragment(raw []byte, round uint32) []byte {
 		return raw
 	}
 	offset := int(round%uint32((len(raw)+7999)/8000)) * 8000
+	if len(raw) > 65535 {
+		b := be.AppendUint32([]byte("XSF5"), uint32(len(raw)))
+		b = be.AppendUint32(b, uint32(offset))
+		return append(b, raw[offset:min(offset+8000, len(raw))]...)
+	}
 	b := be.AppendUint16([]byte("XSF3"), uint16(len(raw)))
 	b = be.AppendUint16(b, uint16(offset))
 	return append(b, raw[offset:min(offset+8000, len(raw))]...)
@@ -329,19 +380,31 @@ type Assembly struct {
 }
 
 func (a *Assembly) Add(b []byte) []byte {
-	if len(b) < 8 || string(b[:4]) != "XSF3" {
+	var n, off int
+	switch {
+	case len(b) >= 12 && string(b[:4]) == "XSF5":
+		n, off = int(be.Uint32(b[4:])), int(be.Uint32(b[8:]))
+		b = b[12:]
+		if n <= 65535 || off < 0 {
+			*a = Assembly{}
+			return nil
+		}
+	case len(b) >= 8 && string(b[:4]) == "XSF3":
+		n, off = int(be.Uint16(b[4:])), int(be.Uint16(b[6:]))
+		b = b[8:]
+	default:
 		*a = Assembly{}
 		return b
 	}
-	n, off := int(be.Uint16(b[4:])), int(be.Uint16(b[6:]))
+
 	if off == 0 {
 		*a = Assembly{total: n}
 	}
-	if n != a.total || n <= 8000 || n > DirectoryMax+6+8*MaxNodes || off != len(a.data) || off >= n || len(b)-8 != min(8000, n-off) {
+	if n != a.total || n <= 8000 || n > DirectoryMax || off != len(a.data) || off >= n || len(b) != min(8000, n-off) {
 		*a = Assembly{}
 		return nil
 	}
-	a.data = append(a.data, b[8:]...)
+	a.data = append(a.data, b...)
 	if len(a.data) < n {
 		return nil
 	}

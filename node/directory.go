@@ -25,7 +25,7 @@ func (m Member) public() xlink.Node {
 	if m.Override != 0 {
 		rate = m.Override
 	}
-	return xlink.Node{Key: m.Key, Addr: addr, Modes: 3, Name: m.Name, Tunnel: m.Tunnel, IPv4: m.IPv4, IPv6: m.IPv6, Rate: rate, Load: m.Load}
+	return xlink.Node{DisplayName: m.DisplayName, Country: m.Country, Key: m.Key, Addr: addr, Modes: 3, Name: m.Name, Tunnel: m.Tunnel, IPv4: m.IPv4, IPv6: m.IPv6, Rate: rate, Load: m.Load}
 }
 
 func (n *Node) LinkKbps() uint32 {
@@ -149,6 +149,7 @@ func (n *Node) publishDirectory(s *Network) error {
 	if e != nil || json.Unmarshal(raw, &answer) != nil || len(answer.Parents) != len(s.Members) {
 		return denied
 	}
+	s.Serial++
 	s.Signed, s.Roster = answer.Signed, answer.Roster
 	for i, parent := range answer.Parents {
 		s.Members[i].Parent = parent

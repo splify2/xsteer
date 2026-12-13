@@ -98,6 +98,8 @@ func (s *Network) device(k Key) *Device {
 	return nil
 }
 func (s Network) clone() Network {
+	s.SNI = slices.Clone(s.SNI)
+	s.Retiring = slices.Clone(s.Retiring)
 	s.Members = slices.Clone(s.Members)
 	s.Devices = slices.Clone(s.Devices)
 	s.Tokens = slices.Clone(s.Tokens)

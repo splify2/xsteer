@@ -96,3 +96,50 @@ func TestExitPolicy(t *testing.T) {
 		t.Fatal("изменение политики")
 	}
 }
+
+func TestDockerForward(t *testing.T) {
+	pool := netip.MustParsePrefix("10.61.0.0/16")
+	for _, fail := range []bool{false, true} {
+		var changes []string
+		run := func(args ...string) (string, error) {
+			switch args[0] {
+			case "-S":
+				return "-P FORWARD DROP\n-A FORWARD -j DOCKER-USER\n", nil
+			case "-C":
+				return "", denied
+			case "-I":
+				if fail && args[2] == "-o" {
+					return "", denied
+				}
+			}
+			changes = append(changes, strings.Join(args, " "))
+			return "", nil
+		}
+		undo, err := allowForward(run, pool)
+		if (err != nil) != fail || undo() != nil {
+			t.Fatal(err)
+		}
+		count := 2
+		if fail {
+			count = 1
+		}
+		if len(changes) != count*2 {
+			t.Fatal(changes)
+		}
+		for i, rule := range changes[:count] {
+			if !strings.HasPrefix(rule, "-I DOCKER-USER ") || !strings.Contains(rule, "xnode0") || !strings.Contains(rule, pool.String()) || changes[i+count] != "-D"+rule[2:] {
+				t.Fatal(changes)
+			}
+			if i == 1 && !strings.Contains(rule, "ESTABLISHED,RELATED") {
+				t.Fatal(rule)
+			}
+		}
+	}
+	if forwardChain("-P FORWARD DROP\n") != "FORWARD" || forwardChain("-P FORWARD ACCEPT\n") != "" {
+		t.Fatal("политика FORWARD")
+	}
+	drop := []byte(`{"nftables":[{"chain":{"family":"inet","hook":"forward","policy":"drop"}}]}`)
+	if !otherForwardDrop(drop, true) {
+		t.Fatal("нет диагностики DROP")
+	}
+}

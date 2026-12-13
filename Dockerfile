@@ -21,7 +21,7 @@ RUN set -eu; \
       set -- --no-network --repositories-file /dev/null -X /packages; \
     else set -- --no-cache --repositories-file /dev/null -X https://dl-cdn.alpinelinux.org/alpine/v3.21/main; fi; \
     apk --arch "$arch" --keys-dir /usr/share/apk/keys --root /runtime --initdb "$@" \
-      add --no-scripts iproute2-minimal iproute2-tc nftables ca-certificates-bundle; \
+      add --no-scripts iproute2-minimal iproute2-tc nftables iptables ca-certificates-bundle; \
     rm -rf /runtime/dev && mkdir -m 0700 /runtime/data
 
 COPY --from=build /xnode /runtime/xnode

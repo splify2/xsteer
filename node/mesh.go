@@ -101,7 +101,7 @@ func (n *Node) admit(raw Key, b []byte, source string) ([]byte, error) {
 		if e != nil {
 			return e
 		}
-		m.Name = t.NodeName
+		m.Name, m.DisplayName, m.Country = t.NodeName, t.DisplayName, t.Country
 		m.Disabled, m.Port, m.Load, m.LinkKbps, m.Override = false, 0, 0, 0, 0
 		if s.Main != n.id {
 			return n.delegate(s, m)
@@ -179,7 +179,7 @@ func (n *Node) trust(s *Network) provider.Trust {
 	n.cached = t
 	return t
 }
-func (n *Node) Lookup(key Key) (int, provider.Trust, uint16) {
+func (n *Node) Lookup(key Key, initial bool) (int, provider.Trust, uint16) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	s := &n.data.Network
@@ -192,6 +192,9 @@ func (n *Node) Lookup(key Key) (int, provider.Trust, uint16) {
 		return -1, trust, provider.Down
 	}
 	t := s.token(d.Token)
+	if initial && !d.Revoked && n.id == s.Main && t != nil && !t.Revoked && t.Until > now() && !s.allows(t, n.id) {
+		return -1, trust, provider.Link
+	}
 	if d.Revoked || !s.allows(t, n.id) {
 		return -1, trust, 0
 	}
@@ -224,7 +227,12 @@ func (n *Node) Link(x *noise.Session, key Key) {
 	n.mu.Lock()
 	s := &n.data.Network
 	d := s.device(key)
-	if d == nil || d.Revoked || !s.allows(s.token(d.Token), n.id) {
+	if d == nil || d.Revoked {
+		n.mu.Unlock()
+		return
+	}
+	t := s.token(d.Token)
+	if t == nil || t.Revoked || t.Until <= now() || s.Main != n.id && !s.allows(t, n.id) {
 		n.mu.Unlock()
 		return
 	}
@@ -255,6 +263,8 @@ const (
 
 type heartbeat struct {
 	WantCRL  bool
+	Catalog  uint64
+	Received []string `json:",omitempty"`
 	Revision uint64
 	Metrics  Metrics
 }
@@ -291,7 +301,7 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 		}
 		return
 	}
-	if op == refresh || op == signMember || op == signTLS || op == signDirectory || op == rotateNetwork || op == replicate {
+	if op == refresh || op == signMember || op == signTLS || op == signDirectory || op == rotateNetwork || op == replicate || op == mainPin || op == signDetails {
 		n.mu.Lock()
 		s := n.data.Network
 		m := s.member(s.Manager)
@@ -327,6 +337,23 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 			}
 			return
 		}
+		if op == mainPin && s.Main == n.id && len(p) == 0 {
+			pin := n.tls.pin()
+			sendParts(x, pin[:])
+			return
+		}
+		if op == signDetails && s.Main == n.id {
+			var d details
+			s = s.clone()
+			n.mu.Lock()
+			k, err := n.root()
+			n.mu.Unlock()
+			if err == nil && json.Unmarshal(p, &d) == nil && s.setDetails(d) == nil && s.sign(k) == nil {
+				reply, _ := json.Marshal(directoryReply{Signed: s.Signed, Roster: s.Roster})
+				sendParts(x, reply)
+			}
+			return
+		}
 		if op == signTLS {
 			if data := n.signTLSRequest(s, p); data != nil {
 				sendParts(x, data)
@@ -352,6 +379,13 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 	if m == nil || m.Key != key {
 		n.mu.Unlock()
 		return
+	}
+	if s.Manager == n.id && req.Catalog == s.Serial {
+		for _, id := range req.Received {
+			if i, ok := s.index.devices[id]; ok && s.activeDevice(i, m.ID) {
+				n.receipt(&s.Devices[i], req.Catalog)
+			}
+		}
 	}
 	req.Metrics.Seen = now()
 	req.Metrics.HubUntil = x.Channel.Peer.End
@@ -389,12 +423,17 @@ func (n *Node) syncOnce(ctx context.Context) error {
 	n.mu.Lock()
 	s := &n.data.Network
 	if s.Manager == n.id {
+		err := n.flushReceipts()
 		n.mu.Unlock()
-		return nil
+		return err
 	}
 	m := *s.member(s.Manager)
+	if s.Serial == 0 {
+		m.ServerName = (xlink.Directory{SNI: s.SNI}).WorkingNames(s.Root)[0]
+	}
 	req := heartbeat{WantCRL: len(n.crl) < 22 || be.Uint64(n.crl[4:])+60 <= uint64(now()), Revision: s.Revision, Metrics: n.stats[n.id]}
 	req.Metrics.PanelPin = n.tls.pin()
+	n.addReceipts(&req, s)
 	trust, priv, ca := n.trust(s), n.data.Private, s.TLSCA
 	n.mu.Unlock()
 	start := time.Now()
@@ -442,7 +481,7 @@ func (n *Node) syncOnce(ctx context.Context) error {
 		return denied
 	}
 	if len(data) > 0 {
-		if next.Pool != s.Pool || next.Domain != s.Domain || !bytes.Equal(next.TLSCA, s.TLSCA) || !s.acceptRoot(&next) || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
+		if next.Pool != s.Pool || next.Domain != s.Domain || !bytes.Equal(next.TLSCA, s.TLSCA) || next.Serial < s.Serial || !s.acceptRoot(&next) || next.Revision <= s.Revision || next.member(n.id) == nil || next.member(n.id).Issuer != verifyKey(n.data.Issuer) {
 			return denied
 		}
 		// В новом снимке уже может быть другой корень или издатель.
@@ -515,7 +554,7 @@ func (n *Node) Run(ctx context.Context) error {
 		}
 		defer func() {
 			if err := stop(); err != nil {
-				log.Print("Проверьте таблицу inet xnode и ip_forward")
+				log.Print("Проверьте таблицу inet xnode, правила FORWARD, DOCKER-USER и ip_forward")
 			}
 		}()
 	}
@@ -594,7 +633,7 @@ func LoadConfig(dir string) (Config, error) {
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return c, e
 	}
-	for name, v := range map[string]*string{"DSCP": &c.DSCP, "QUEUE": &c.Queue, "UPDATE_KEY": &c.UpdateKey, "EGRESS": &c.Egress, "POOL": &c.Pool, "IP": &c.IP, "DOMAIN": &c.Domain, "INTERNAL4": &c.Internal4, "INTERNAL6": &c.Internal6, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
+	for name, v := range map[string]*string{"SNI": &c.SNI, "DSCP": &c.DSCP, "QUEUE": &c.Queue, "UPDATE_KEY": &c.UpdateKey, "EGRESS": &c.Egress, "POOL": &c.Pool, "IP": &c.IP, "DOMAIN": &c.Domain, "INTERNAL4": &c.Internal4, "INTERNAL6": &c.Internal6, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
 		if b := os.Getenv("XNODE_" + name); b != "" {
 			*v = b
 		}
@@ -627,13 +666,14 @@ func LoadConfig(dir string) (Config, error) {
 
 // Уведомляем доступные узлы сразу после записи. Периодическое чтение
 // подбирает изменения после разрыва связи. Сеть не держит блокировку журнала.
-func (n *Node) notify() {
+func (n *Node) notify(prior string) {
 	n.mu.Lock()
 	s := n.data.Network
 	trust, priv := n.trust(&s), n.data.Private
 	var online []Member
 	for _, m := range s.Members {
 		if m.ID != n.id && now()-n.stats[m.ID].Seen < 12 {
+			m.ServerName = prior
 			online = append(online, m)
 		}
 	}
@@ -645,6 +685,9 @@ func (n *Node) notify() {
 	wg.Wait()
 }
 func dialMember(ctx context.Context, m Member, ca []byte, timeout time.Duration) (net.Conn, error) {
+	if !xlink.ValidSNI([]string{m.ServerName}) {
+		return nil, denied
+	}
 	carrier, err := transport.NewClientWithCA(m.ServerName, "", ca)
 	if err != nil {
 		return nil, err
@@ -713,6 +756,7 @@ func (n *Node) delegate(s *Network, m Member) error {
 		s.Members = append(s.Members, d.Member)
 	}
 	s.Signed, s.Roster = d.Signed, d.Roster
+	s.Serial++
 	return s.validate()
 }
 
@@ -740,15 +784,22 @@ func (n *Node) load(slot, delta int) {
 
 // Отчёт xlink имеет ту же раскладку, что xp_encode в steer. Решение
 // о замедлении принимает отправитель. Хаб показывает последний замер.
-func (n *Node) Observe(key Key, r xlink.Report) {
+func (n *Node) Observe(key Key, r xlink.Report, serial uint64) []byte {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	s := &n.data.Network
 	d := s.device(key)
 	if d == nil || d.Revoked || !s.allows(s.token(d.Token), n.id) || s.token(d.Token).Rights&provider.Link == 0 {
-		return
+		return nil
 	}
+	n.receipt(d, serial)
 	n.recordReport(r)
+	// Снимок неизменяем. Передаём очередную часть на каждом отчёте
+	// до получения номера принятой версии, без повторной подписи.
+	if serial < s.Serial {
+		return s.Signed
+	}
+	return nil
 }
 
 func (n *Node) recordReport(r xlink.Report) {
@@ -771,6 +822,8 @@ func (n *Node) deviceLink(x *noise.Session, key Key, op byte, channel uint32, p 
 	var out []byte
 	var reply byte
 	switch {
+	case op == xlink.PingOp && channel != 0 && len(p) == 0:
+		reply = xlink.PingOp
 	case op == 5 && channel == 0 && len(p) == 0:
 		reply = 6
 		// Клиентский ответ 6 старого формата допускает не более 64 ключей.
@@ -782,13 +835,14 @@ func (n *Node) deviceLink(x *noise.Session, key Key, op byte, channel uint32, p 
 		for k := range s.index.blocked {
 			out = append(out, k[:]...)
 		}
-	case op == 7 && channel != 0 && len(p) == 72 && be.Uint32(p[40:]) <= 3 && be.Uint32(p[44:]) <= 100 && be.Uint32(p[32:]) <= 1000:
+	case op == 7 && channel != 0:
 		reply = 8
-		r, ok := xlink.Decode(p)
+		r, serial, ok := xlink.DecodeReport(p)
 		if !ok {
 			n.mu.Unlock()
 			return
 		}
+		n.receipt(d, serial)
 		n.recordReport(r)
 		out = append(make([]byte, 72), xlink.Fragment(s.Signed, channel-1)...)
 	default:

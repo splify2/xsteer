@@ -46,7 +46,7 @@ func main() {
 	}
 	n, e := node.Open(cfg, join, pin)
 	if e != nil {
-		log.Fatal("Нода не запущена. Проверьте XNODE_IP, том, приглашение и состояние сети")
+		log.Fatal("Нода не запущена. Проверьте XNODE_IP, рабочие домены XNODE_SNI, том, приглашение и состояние сети")
 	}
 	if len(os.Args) > 1 {
 		return

@@ -68,15 +68,17 @@ func persistCredentials(path string, sec *conf.Secrets) func(conf.Credentials) e
 	}
 }
 
-// Меняются только значения трёх подписанных полей. Строки с параметрами
+// Меняются только значения подписанных полей и рабочего имени. Строки с параметрами
 // интерфейса, переносы, комментарии и закрытый ключ сохраняются дословно.
-var profileLines = regexp.MustCompile(`(?i)(^|[\r\n])([ \t]*(ProviderRoot|Certificate)[ \t]*=[ \t]*|# XNodes64 )[^ \t\r\n]+`)
+var profileLines = regexp.MustCompile(`(?i)(^|[\r\n])([ \t]*(ProviderRoot|Certificate|SNI)[ \t]*=[ \t]*|# XNodes64 )[^ \t\r\n]+`)
 
 func credentialLines(old []byte, c *conf.Conf) []byte {
 	return profileLines.ReplaceAllFunc(old, func(b []byte) []byte {
 		match := profileLines.FindSubmatch(b)
 		var value string
 		switch {
+		case bytes.EqualFold(match[3], []byte("SNI")):
+			value = c.SNI
 		case bytes.EqualFold(match[3], []byte("ProviderRoot")):
 			value = conf.KeyEncode(c.Trust.Root)
 		case bytes.EqualFold(match[3], []byte("Certificate")):

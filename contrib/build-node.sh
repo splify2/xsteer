@@ -39,7 +39,7 @@ for arch do
         curl -fsSL --retry 3 "$base/$apk/APKINDEX.tar.gz" -o "$cache/APKINDEX.tar.gz"
         packages=$(docker run --rm --network none --pull never -v "$PWD/build/apk:/packages:ro" alpine:3.21 \
             apk --keys-dir /usr/share/apk/keys --arch "$apk" --repositories-file /dev/null -X /packages \
-            fetch --recursive --simulate --url iproute2-minimal iproute2-tc nftables ca-certificates-bundle)
+            fetch --recursive --simulate --url iproute2-minimal iproute2-tc nftables iptables ca-certificates-bundle)
         for file in $packages; do
             name=${file##*/}
             [ -s "$cache/$name" ] || curl -fsSL --retry 3 "$base/$apk/$name" -o "$cache/$name.tmp"

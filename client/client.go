@@ -47,8 +47,10 @@ import (
 // Options — что нужно клиенту, чтобы подняться.
 type Options struct {
 	Credentials func(conf.Credentials) error
-	Conf        *conf.Conf
-	Sec         *conf.Secrets
+	// SaveDirectory вызывается последовательно после проверки нового каталога.
+	SaveDirectory func([]byte) error
+	Conf          *conf.Conf
+	Sec           *conf.Secrets
 	// Device — имя устройства. Пустое означает «выбери сам» (xs0).
 	Device string
 	// Conns задаёт число соединений для прежнего протокола. В xsteer 2 числом управляет scale.
@@ -152,11 +154,12 @@ type Client struct {
 	receiveMu            sync.Mutex
 	updating             atomic.Bool
 	updatedPort          atomic.Uint32
-	updatedProfile       atomic.Pointer[conf.Conf]
 	lanes                [wire.ConnsMax]atomic.Pointer[streamLive]
 	flows                qos.Table
 	order                qos.Reorder
 	qstats               qos.Counters
+	catalogMu            sync.Mutex
+	catalog              atomic.Pointer[catalog]
 	trust                *conf.TrustStore
 	carrier              transport.Client
 	paths                xlink.Book
@@ -409,6 +412,7 @@ func newClient(opt Options) (*Client, error) {
 		return nil, err
 	}
 	c := &Client{opt: opt, carrier: carrier, trust: store, dialControl: opt.DialControl}
+	c.initCatalog()
 	p := &opt.Conf.Peers[0]
 	if p.Name != "" && opt.StreamPort != 0 && opt.StreamPort != p.EndpointPort {
 		return nil, errors.New("порт именованной ноды задан подписанным каталогом")
@@ -647,7 +651,7 @@ func Run(ctx context.Context, opt Options) error {
 	if opt.Conf.RevokedFile != "" {
 		c.wg.Go(func() { c.trust.Watch(ctx, c.logf) })
 	}
-	if c.opt.Conf.Provider && len(c.opt.Conf.SignedNodes) >= 4 && string(c.opt.Conf.SignedNodes[:4]) == "XSN4" {
+	if c.opt.Conf.Provider && len(c.opt.Conf.SignedNodes) >= 4 && c.opt.Conf.SignedNodes[3] >= '4' {
 		c.wg.Go(func() { c.updates(ctx) })
 	}
 	if opt.Conf.Provider {

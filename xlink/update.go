@@ -9,8 +9,13 @@ const UpdateMax = 3 << 20
 
 func EncodeUpdate(cross, chain, nodes, revoked []byte) []byte {
 	b := []byte("XSU2")
-	for _, p := range [][]byte{cross, chain, nodes} {
-		b = be.AppendUint16(b, uint16(len(p)))
+	for i, p := range [][]byte{cross, chain, nodes} {
+		if len(p) > 65535 || i == 2 && len(p) == 0 {
+			b = be.AppendUint16(b, 0)
+			b = be.AppendUint32(b, uint32(len(p)))
+		} else {
+			b = be.AppendUint16(b, uint16(len(p)))
+		}
 		b = append(b, p...)
 	}
 	return append(b, revoked...)
@@ -27,6 +32,16 @@ func DecodeUpdate(b []byte) (cross, chain, nodes, revoked []byte, err error) {
 		}
 		n := int(be.Uint16(b))
 		b = b[2:]
+		if p == &nodes && n == 0 {
+			if len(b) < 4 {
+				return
+			}
+			n = int(be.Uint32(b))
+			if n < 0 || n != 0 && n <= 65535 || n > DirectoryMax {
+				return
+			}
+			b = b[4:]
+		}
 		if len(b) < n {
 			return
 		}

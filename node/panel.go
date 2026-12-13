@@ -26,6 +26,7 @@ import (
 	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
+	flags "github.com/splify2/xsteer/third_party/twemoji-flags"
 	"github.com/splify2/xsteer/xlink"
 )
 
@@ -105,7 +106,7 @@ func value(r *http.Request, name string) string {
 func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "same-origin")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	src, _, _ := net.SplitHostPort(r.RemoteAddr)
 	if !p.limit(src, 120) {
@@ -246,9 +247,9 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	target := "/"
 	switch op {
-	case "directory", "transfer", "promote":
+	case "directory", "details", "transfer", "promote":
 		target += "#nodes"
-	case "sni", "classes":
+	case "sni", "primary", "classes":
 		target += "#settings"
 	case "publish", "update", "replicate", "remove":
 		target += "#down"
@@ -267,22 +268,38 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 	if op == "promote" && f("confirm") == "yes" {
 		return "", n.promote(key, src)
 	}
-	if op == "sni" {
-		names := strings.FieldsFunc(strings.ToLower(f("names")), func(r rune) bool { return r == ' ' || r == ',' || r == ';' || r == '\n' || r == '\t' || r == '\r' })
-		for i, v := range names {
-			v = strings.TrimPrefix(strings.TrimPrefix(v, "https://"), "http://")
-			names[i] = strings.TrimSuffix(v, "/")
-		}
-		for _, v := range names {
-			if !xlink.ValidSNI([]string{v}) {
-				return "", userError("«" + v + "» не подходит: нужен домен или IP без https://, порта и окончания .xst")
-			}
-		}
-		if !xlink.ValidSNI(names) {
-			return "", userError("Список пуст, слишком длинный или с повторами")
-		}
+	if op == "sni" || op == "primary" {
 		return "", n.change("администратор", "Обновление SNI", src, func(s *Network) error {
+			if op == "primary" {
+				next := slices.Clone(s.SNI)
+				i := slices.Index(next, f("primary"))
+				if i < 0 {
+					return userError("Такого имени уже нет. Обновите страницу")
+				}
+				copy(next[1:], next[:i])
+				next[0] = f("primary")
+				return n.refreshTLS(s, next)
+			}
+			names, err := parseNames(f("names"))
+			if err != nil {
+				return err
+			}
+			days := 7
+			if f("grace") != "" {
+				days = number(f("grace"))
+			}
+			if days < 1 || days > 365 {
+				return userError("Задайте переходный период от 1 до 365 дней")
+			}
+			if err = s.retire(names, days); err != nil {
+				return err
+			}
 			return n.refreshTLS(s, names)
+		})
+	}
+	if op == "details" {
+		return "", n.change("администратор", "Название и страна сервера", src, func(s *Network) error {
+			return n.updateDetails(s, details{key, f("display_name"), f("country")})
 		})
 	}
 	if op == "issue" {
@@ -300,7 +317,7 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 		default:
 			return "", denied
 		}
-		return n.issue(Grant{Full: f("full") == "yes", Exit: f("exit"), SNI: f("sni"), NodeName: f("node_label"), Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
+		return n.issue(Grant{DisplayName: f("display_name"), Country: f("country"), Full: f("full") == "yes", Exit: f("exit"), SNI: f("sni"), NodeName: f("node_label"), Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
 	}
 	if op == "classes" {
 		var rules []qos.Rule
@@ -379,7 +396,7 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 				return e
 			}
 			s.Main = n.id
-			return nil
+			return n.refreshTLS(s, s.SNI)
 		case "rotate-root":
 			if f("confirm") != "yes" || key != n.id {
 				return denied
@@ -473,6 +490,10 @@ func window(q url.Values, key string, count int) (pager, int, int) {
 }
 
 type view struct {
+	Edit                string
+	Pending             int
+	InitialIP           string
+	ForwardBlocked      bool
 	Egress              string
 	Usage               map[string]usage
 	TPage, DPage, APage pager
@@ -488,7 +509,23 @@ type view struct {
 	Objects                                  []string
 }
 
+var flagCSS = template.CSS(`@font-face{font-family:TwemojiFlags;src:url(data:font/woff2;base64,` + base64.StdEncoding.EncodeToString(flags.WOFF2) + `) format("woff2");unicode-range:U+1F1E6-1F1FF}`)
+
+func (m Member) Title() string {
+	title := m.DisplayName
+	if title == "" {
+		title = m.Name
+	}
+	if flag := xlink.Flag(m.Country); flag != "" {
+		return flag + " " + title
+	}
+	return title
+}
+
 var page = template.Must(template.New("panel").Funcs(template.FuncMap{
+	"fontCSS":   func() template.CSS { return flagCSS },
+	"flag":      xlink.Flag,
+	"countries": func() any { return xlink.Countries },
 	"role": func(role string) string {
 		return map[string]string{"device": "Устройство", "config": "Гость", "request": "С одобрением", "join": "Новая нода", "admin": "Администратор XSC2"}[role]
 	},
@@ -547,10 +584,13 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 		n.mu.Lock()
 		v.Network = n.data.Network
 		v.ID = n.id
+		v.Edit = q.Get("edit")
+		v.Pending = n.pending(&v.Network)
+		v.InitialIP = v.member(v.Main).Address.Addr().String()
 		v.Active = v.Manager == n.id
 		v.Offline = !v.Active && time.Since(n.lastSync) > time.Minute
 		v.Controller = v.member(v.Manager).Panel.String()
-		v.ControllerName = v.member(v.Manager).Name
+		v.ControllerName = v.member(v.Manager).Title()
 		v.Stats = map[string]Metrics{}
 		for k, m := range n.stats {
 			v.Stats[k] = m
@@ -572,6 +612,7 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 		v.DPage, first, last = window(q, "devices", len(v.Devices))
 		v.DeviceRows = v.Devices[first:last]
 		v.Egress = n.cfg.Egress
+		v.ForwardBlocked = v.Egress == "nat" && forwardingBlocked(v.Pool)
 		v.Usage = map[string]usage{}
 		n.mu.Lock()
 		for _, d := range v.DeviceRows {
@@ -600,7 +641,7 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 }
 func (v view) NodeName(k string) string {
 	if m := v.member(k); m != nil {
-		return m.Name
+		return m.Title()
 	}
 	return k
 }

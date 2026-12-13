@@ -74,7 +74,8 @@ func TestPanelPoliciesAndUpdate(t *testing.T) {
 	if len(n.TrafficRules()) != 2 {
 		t.Fatal("не применены правила")
 	}
-	form(url.Values{"op": {"sni"}, "names": {"https://Test.Example/, 192.0.2.1"}}, 303, "/#settings")
+	form(url.Values{"op": {"sni"}, "names": {"https://Test.Example/, 192.0.2.1"}}, 400, "без IP")
+	form(url.Values{"op": {"sni"}, "names": {"https://Test.Example/, edge.example"}}, 303, "/#settings")
 	form(url.Values{"op": {"directory"}, "id": {n.id}, "port": {"443"}, "link": {"1000"}}, 303, "/#nodes")
 	if n.LinkKbps() != 1000 || n.data.Network.SNI[0] != "test.example" {
 		t.Fatal("каталог")

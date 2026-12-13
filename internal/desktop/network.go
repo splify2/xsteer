@@ -37,6 +37,11 @@ func (s *channel) close() {
 }
 
 func (p Profile) connect(ctx context.Context, ch noise.Channel, ctl Control) (*channel, error) {
+	if p.live != nil {
+		if updated := p.live.Load(); updated != nil {
+			p = *updated
+		}
+	}
 	c, s, e := p.Open()
 	if e != nil {
 		return nil, e
