@@ -1,0 +1,90 @@
+/* Только то, чего нет в SteerUI: окно приложения вместо области LuCI и маршрут до ноды.
+   Все значения — токены Andromeda и переменные финального слоя SteerUI (--sr-raised). */
+html, body { margin: 0; height: 100%; background: var(--an-glass-base); }
+.sr .sr-root { min-height: 100vh; margin: 0; border: 0; border-radius: 0; }
+.sr .sr-rail { position: sticky; top: 0; height: 100vh; }
+.sr [hidden] { display: none !important; }
+.xs-view { display: block; }
+
+/* Ошибка сверху */
+.xs-notice { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; }
+.xs-notice > span { flex: 1; }
+
+/* Первый запуск */
+.xs-join { width: 100%; text-align: left; }
+.xs-actions { display: flex; gap: 8px; }
+.xs-actions .primary { flex: 1; }
+.sr .sr-field textarea { resize: none; font-family: var(--an-font-mono); font-size: 12px; word-break: break-all; }
+
+/* Главная кнопка в шапке страницы */
+.sr .xs-connect { height: 40px; min-width: 148px; font-size: 15px; }
+.sr .xs-connect.on { background: var(--sr-raised); color: var(--an-text); box-shadow: var(--sr-hairline-hi), 0 0 0 1px var(--an-glass-border); }
+.sr .xs-connect.on:hover { background: color-mix(in srgb, var(--an-text) 9%, var(--sr-raised)); }
+
+/* Маршрут: этот ПК — (промежуточная нода) — нода */
+.xs-route { display: flex; flex-direction: column; gap: 16px; }
+.xs-path { display: flex; align-items: flex-start; padding-top: 4px; }
+.xs-stop { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; flex: none; max-width: 200px; }
+.xs-relay { align-items: center; }
+.xs-end { align-items: flex-end; }
+.xs-stop-name { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--an-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.xs-end .xs-stop-name { color: var(--an-text); font-weight: 500; font-size: 14px; }
+.xs-node { width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid var(--an-control-line); background: var(--an-surface-card); transition: background-color var(--an-dur-control) var(--an-ease), border-color var(--an-dur-control) var(--an-ease); }
+.xs-line { flex: 1; min-width: 24px; height: 1.5px; margin-top: 4px; background: var(--an-control-line); position: relative; overflow: hidden; transition: background-color var(--an-dur-control) var(--an-ease); }
+.xs-route[data-state="on"] .xs-node { background: var(--an-accent); border-color: var(--an-accent); }
+.xs-route[data-state="on"] .xs-relay .xs-node { background: var(--an-surface-card); }
+.xs-route[data-state="on"] .xs-line { background: var(--an-accent); }
+.xs-route[data-state="wait"] .xs-line::after { content: ""; position: absolute; inset: 0; width: 40%; background: var(--an-accent); animation: xs-travel 1.2s var(--an-ease) infinite; }
+@keyframes xs-travel { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+.xs-figures { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 24px; border-top: 1px solid var(--an-glass-border); padding-top: 8px; }
+.xs-figures .sr-kv { flex-direction: column; gap: 2px; border-top: 0; }
+.xs-figures .sr-kv b { text-align: left; font-size: 18px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.xs-figures .sr-kv b small { font-size: 12px; font-weight: 400; color: var(--an-text-muted); margin-left: 3px; }
+#state-text.ok { color: var(--an-success-ink); }
+#state-text.bad { color: var(--an-danger-ink); }
+
+/* Серверы и программы — кнопки .sr-pick */
+.sr .sr-pick button { min-height: 44px; padding: 8px 12px; }
+.xs-flag { width: 20px; text-align: center; font-size: 16px; font-family: "Twemoji Country Flags", var(--an-font-sans); }
+.xs-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xs-name small { margin-left: 6px; color: var(--an-text-muted); font-size: 12px; }
+.xs-rtt { font-size: 13px; color: var(--an-text-secondary); font-variant-numeric: tabular-nums; }
+.xs-rtt.slow { color: var(--an-warn-ink); }
+.xs-rtt.off { color: var(--an-text-muted); }
+.xs-group { padding: 8px 4px 0; font-size: 12px; color: var(--an-text-muted); }
+.sr-pick .sr-tick svg { visibility: hidden; }
+.sr-pick button[aria-pressed=true] .sr-tick { background: var(--an-accent); border-color: var(--an-accent); }
+.sr-pick button[aria-pressed=true] .sr-tick svg { visibility: visible; }
+.xs-app-ico { width: 20px; height: 20px; flex: none; border-radius: 4px; background: var(--sr-raised); }
+.xs-app { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.xs-app small { color: var(--an-text-muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xs-tools { display: flex; align-items: center; gap: 16px; margin-bottom: 12px; }
+.xs-tools .sr-search { flex: 1; }
+.xs-sys { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+
+/* Загрузки */
+.xs-down-form { display: flex; gap: 8px; }
+.xs-down-form input { font-size: 12px; }
+.xs-downloads { display: flex; flex-direction: column; margin-top: 12px; }
+.xs-dl { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 12px 0; border-top: 1px solid var(--an-glass-border); }
+.xs-dl-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xs-track { flex: 0 0 100%; height: 4px; border-radius: 2px; background: var(--an-control-off); overflow: hidden; }
+.xs-fill { height: 100%; background: var(--an-accent); transform-origin: left; transition: transform 300ms var(--an-ease); }
+.xs-dl.done .xs-fill { background: var(--an-success); }
+.xs-dl.fail .xs-fill { background: var(--an-danger); }
+
+/* Настройки */
+.sr .xs-select { width: 200px; flex: none; }
+.xs-log { margin: 0; max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: var(--an-text-secondary); user-select: text; }
+.xs-about { text-align: center; margin-top: 16px; }
+
+@media (max-width: 900px) {
+  .sr .sr-page-head { flex-wrap: wrap; }
+  .xs-tools { flex-wrap: wrap; }
+}
+
+/* Сегмент без бегунка из Seg (preact): выбранный — карточная поверхность поверх поля */
+.sr .sr-seg button[aria-pressed=true] { background: var(--an-surface-card); }
+.sr .xs-connect.on { border-color: var(--an-glass-border); }
+html { background: #fafafa; }
+@media (prefers-color-scheme: dark) { html { background: #141415; } }
