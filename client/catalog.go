@@ -40,9 +40,12 @@ func (c *Client) acceptDirectory(raw []byte, trust provider.Trust) *catalog {
 		return old
 	}
 	if save := c.opt.SaveDirectory; save != nil {
-		if err := save(cfg.SignedNodes); err != nil {
-			c.logf("Каталог xlink обновлён до перезапуска. Не удалось записать профиль, проверьте права на файл и каталог")
-		}
+		err = save(cfg.SignedNodes)
+	} else if c.opt.Credentials != nil {
+		err = c.opt.Credentials(conf.Credentials{Chain: cfg.Trust.Chain, Nodes: cfg.SignedNodes})
+	}
+	if err != nil {
+		c.logf("Каталог xlink обновлён до перезапуска. Не удалось записать профиль, проверьте права на файл и каталог")
 	}
 	next := &catalog{cfg, carrier, d}
 	c.catalog.Store(next)

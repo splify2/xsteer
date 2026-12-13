@@ -480,6 +480,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 			hs.Wipe()
 			_ = nc.SetDeadline(time.Now().Add(2 * time.Minute))
 			sess := noise.NewSession(st, tx, rx, ch)
+			sess.Initial = initial
 			if ch.Mode == noise.ProbeMode || ch.Mode == noise.MeshMode {
 				h.servePath(ctx, nc, sess, key, outerUntil != 0, trust)
 				return

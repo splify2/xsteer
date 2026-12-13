@@ -268,9 +268,24 @@ func (c *Controller) runClient(ctx context.Context, cfg *conf.Conf, sec *conf.Se
 	}
 	return client.Run(ctx, client.Options{
 		Credentials: func(u conf.Credentials) error {
+			p := c.live.Load()
+			if p == nil {
+				return errProfile
+			}
+			next, err := p.UpdateCredentials(u)
+			if err != nil {
+				return err
+			}
+			current, s, err := next.Open()
+			if err != nil {
+				return err
+			}
+			s.Wipe()
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			c.status.Credentials = &u
+			c.status.server(current)
+			c.live.Store(&next)
 			return nil
 		},
 		StreamState: streamState, SaveDirectory: c.updateCatalog,

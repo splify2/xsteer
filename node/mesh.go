@@ -215,7 +215,7 @@ func (n *Node) Link(x *noise.Session, key Key) {
 	if f.ID != 0 {
 		return
 	}
-	if x.Channel.Mode == 1 && f.Op == xlink.UpdateOp && len(p) == 0 {
+	if !x.Initial && x.Channel.Mode == 1 && f.Op == xlink.UpdateOp && len(p) == 0 {
 		if b := n.update(key); len(b) > 0 && sendParts(x, b) == nil {
 			x.Read()
 		}
