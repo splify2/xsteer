@@ -156,6 +156,7 @@ func Sources(cfg *conf.Conf, sec *conf.Secrets, private bool) ([]Source, error) 
 }
 
 type Options struct {
+	Streams       func(int)    // число потоков, выделенных планировщиком xdown
 	Measured      func(uint32) // кбит/с в первой многопоточной пробе
 	automatic     bool
 	Jobs          int  // 0 — адаптивно
@@ -427,10 +428,19 @@ func fetchPieces(ctx context.Context, sources []Source, selected int, initial *T
 	probe := receiveProbe{started: time.Now()}
 	var width atomic.Uint32
 	active, attempts := 0, 0
+	setWidth := func() {
+		width.Store(uint32(active))
+		if opt.Streams != nil {
+			opt.Streams(active)
+		}
+	}
+	if opt.Streams != nil {
+		defer opt.Streams(0)
+	}
 	start := func() {
 		serial := attempts
 		active++
-		width.Store(uint32(active))
+		setWidth()
 		attempts++
 		wg.Go(func() {
 			t := initial
@@ -513,7 +523,7 @@ func fetchPieces(ctx context.Context, sources []Source, selected int, initial *T
 		case r := <-results:
 			if r.err != nil {
 				active--
-				width.Store(uint32(active))
+				setWidth()
 				lastError = r.err
 				if r.index >= 0 {
 					todo = append(todo, r.index)

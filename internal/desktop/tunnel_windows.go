@@ -137,7 +137,7 @@ func RunTunnel(ctx context.Context, p Profile, c *Controller) (result error) {
 	if e = install(fw, uint64(luid), plan, nil); e != nil {
 		return fmt.Errorf("защита WFP — %w", e)
 	}
-	c.Logf("Включена защита WFP, блокировка IPv6. Защита при обрыве — %t", p.Policy.Kill)
+	c.Logf("Включена защита WFP, блокировка IPv6 — %t. Защита при обрыве — %t", !p.Policy.AllowIPv6 || p.Policy.Kill || !p.Policy.Full, p.Policy.Kill)
 	// /32 исключает неявный маршрут к целой сети помимо выбранных подсетей.
 	addr := ip(cfg.Addr).String()
 	if e = tun.SetAddr(name, addr+"/32"); e != nil {

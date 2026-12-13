@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/splify2/xsteer/client"
 )
 
 func TestУправление(t *testing.T) {
@@ -62,5 +64,17 @@ func TestFullProfileMessage(t *testing.T) {
 	var cmd Command
 	if e := readMessage(&b, &cmd); e != nil || cmd.Profile == nil || len(cmd.Profile.Nodes) != 256 || cmd.Profile.Selected != 255 {
 		t.Fatal(e)
+	}
+}
+
+func TestXlinkRelay(t *testing.T) {
+	path := client.PathStatus{Entry: "192.0.2.1:443", Summary: "Через входную ноду"}
+	path.Local.RTT = 41000
+	for action := range uint32(4) {
+		path.Local.Action = action
+		s := pathState(path)
+		if (s.Relay != "") != (action == 2) || (s.Reroute != "") != (action != 0) || s.RTTUS != 41000 {
+			t.Fatal(action, s)
+		}
 	}
 }

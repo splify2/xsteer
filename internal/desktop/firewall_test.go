@@ -117,3 +117,14 @@ func TestProtectionJournal(t *testing.T) {
 		}
 	}
 }
+
+func TestIPv6Preference(t *testing.T) {
+	ep := netip.MustParseAddrPort("192.0.2.3:443")
+	for _, p := range []Policy{{Full: true}, {Full: true, Kill: true, AllowIPv6: true}, {AllowIPv6: true}, {Full: true, AllowIPv6: true}} {
+		plan := firewallPlan(p, ep, "служба", true, nil, nil)
+		blocked := slices.ContainsFunc(plan, func(r rule) bool { return r.V6 && !r.Allow })
+		if blocked != (p.Kill || !p.AllowIPv6 || !p.Full) {
+			t.Fatalf("IPv6 %+v: %v", p, blocked)
+		}
+	}
+}

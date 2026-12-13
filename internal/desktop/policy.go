@@ -11,6 +11,7 @@ import (
 )
 
 type Policy struct {
+	AllowIPv6  bool `json:",omitempty"` // старые профили по умолчанию блокируют IPv6
 	BlockDoH   bool `json:",omitempty"`
 	Full, Kill bool
 	Routes     string

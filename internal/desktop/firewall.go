@@ -20,8 +20,9 @@ func firewallPlan(p Policy, ep netip.AddrPort, exe string, xdns bool, dns, route
 	v4loop := netip.MustParsePrefix("127.0.0.1/32")
 	plan := []rule{
 		{Priority: 100, Allow: true, App: exe, Remote: netip.PrefixFrom(ep.Addr(), 32), Port: ep.Port()},
-		{Priority: 90, V6: true, Loop: true, Allow: true},
-		{Priority: 10, V6: true},
+	}
+	if !p.AllowIPv6 || p.Kill || !p.Full {
+		plan = append(plan, rule{Priority: 90, V6: true, Loop: true, Allow: true}, rule{Priority: 10, V6: true})
 	}
 	if len(p.Apps) > 0 {
 		for _, app := range p.Apps {
