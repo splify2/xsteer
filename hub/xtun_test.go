@@ -35,7 +35,9 @@ func (d packetDevice) Read(p []byte) (int, error) {
 	}
 }
 func (d packetDevice) Write(p []byte) (int, error) {
-	d.out <- append([]byte(nil), p...)
+	if d.out != nil {
+		d.out <- append([]byte(nil), p...)
+	}
 	return len(p), nil
 }
 func (packetDevice) Name() string     { return "xsmem0" }
@@ -113,7 +115,7 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 	}
 	h := &Hub{opt: Options{Sec: hs, Conf: hc}, router: route.NewRouter(hc.Peers), dev: []tun.Device{d}}
 	if conns > 1 {
-		h.dev[0] = &flowSink{}
+		h.dev[0] = packetDevice{}
 	}
 	cc := &conf.Conf{Provider: true, TLSMode: "legacy", Trust: ct, Transport: mode, SNI: "localhost", Peers: []conf.Peer{{Pub: hp, Endpoint: "127.0.0.1", EndpointPort: port}}}
 	finished := make(chan error, 1)

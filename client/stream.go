@@ -465,7 +465,10 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 		// настроил совместимость с хабом, который пачек не понимает, и ищет причину где угодно,
 		// только не в нём.
 		maxFrames := wire.BatchFramesMax
-		if c.opt.NoBatch || live.out != nil || live.packets != nil {
+		// Хаб без 0x80 получает прежние пачки, пока путь один. После
+		// расширения выбираем очередь отдельно для каждого IP-пакета.
+		queued := live.out != nil && (live.classes || live.packets != nil || c.parallel.Load())
+		if c.opt.NoBatch || queued || live.packets != nil {
 			maxFrames = 1
 		}
 		for reads := 0; len(frames) < maxFrames && reads < wire.BatchFramesMax; reads++ {
@@ -496,6 +499,10 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 		if len(frames) == 0 {
 			continue
 		}
+		if queued {
+			c.enqueue(frames[0])
+			continue
+		}
 		var pn int
 		if len(frames) == 1 {
 			pn = copy(row[wire.HdrRoom:], frames[0])
@@ -505,12 +512,8 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 				continue
 			}
 		}
-		if live.out != nil {
-			c.enqueue(frames[0])
-			continue
-		}
 		if !live.packets.Send(row[wire.HdrRoom : wire.HdrRoom+pn]) {
-			if err := c.streamSend(st, tx, row, pn); err != nil {
+			if err := send(pn); err != nil {
 				return err
 			}
 		}

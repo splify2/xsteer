@@ -8,6 +8,9 @@
 !conf/
 !csum/
 !hub/
+!internal/
+internal/*
+!internal/qos/
 !invite/
 !link/
 !node/
