@@ -12,7 +12,6 @@
     </security>
   </trustInfo>
 
-  <!-- Общие элементы управления версии 6: без этой зависимости walk не создаёт окно. -->
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls"

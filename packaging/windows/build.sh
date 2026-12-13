@@ -2,7 +2,6 @@
 # Сборка из корня репозитория. Все выходные файлы остаются локальными.
 set -eu
 cd "$(dirname "$0")/../.."
-(cd contrib/flags && go run .)
 export GOOS=windows CGO_ENABLED=0
 build=${BUILD_NUMBER:-0}
 case "$build" in *[!0-9]*) echo "Нужен целый номер сборки" >&2; exit 1 ;; esac
