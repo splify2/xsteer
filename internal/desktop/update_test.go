@@ -44,6 +44,21 @@ func TestПодписанноеОбновление(t *testing.T) {
 	if _, e := service.Publish(st.dir, path); e != nil {
 		t.Fatal(e)
 	}
+	if e := service.PublishUpdate(st.dir, path, b, pin); e != nil {
+		t.Fatal(e)
+	}
+	c, k, e := st.p.Open()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer k.Wipe()
+	src, e := service.Sources(c, k, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if r, e := service.Latest(t.Context(), src, "windows-"+runtime.GOARCH, pin, 1); e != nil || r.Build != 2 {
+		t.Fatal(e)
+	}
 	dir := t.TempDir()
 	dest, e := st.p.FetchUpdate(t.Context(), b, pin, 1, dir, true)
 	if e != nil {
@@ -78,6 +93,20 @@ func TestSignManifestScript(t *testing.T) {
 	raw, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v %s", err, raw)
+	}
+	generic := exec.Command("sh", "../../packaging/sign-xdown.sh", "s2p-example", "42", "update_test.go")
+	generic.Env = cmd.Env
+	signed, err := generic.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v %s", err, signed)
+	}
+	rel, err := service.VerifyRelease(signed, pin)
+	if err != nil || rel.Target != "s2p-example" || rel.Build != 42 {
+		t.Fatal(rel, err)
+	}
+	signed[12] ^= 1
+	if _, err = service.VerifyRelease(signed, pin); err == nil {
+		t.Fatal("подмена цели")
 	}
 	m, err := ParsePackage(raw, pin, 41)
 	if err != nil {

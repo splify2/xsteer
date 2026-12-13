@@ -7,11 +7,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/wire"
 )
 
 const flagTunDatagram = 0x20
+const FlagClasses byte = 0x80
 
 func CanDatagram(nc net.Conn) bool {
 	d, ok := nc.(interface {
@@ -36,6 +38,12 @@ type queuedPacket struct {
 // Одна очередь на направление передачи. Запись в QUIC может блокироваться:
 // она выполняется вне замков сессии и не удерживает отправителя другого пира.
 type TunPackets struct {
+	counters       *qos.Counters
+	fec            bool
+	encoder        qos.Encoder
+	decoder        qos.Decoder
+	Loss           atomic.Uint32
+	high           chan queuedPacket
 	nc             net.Conn
 	keys           *Datagrams
 	out            chan queuedPacket
@@ -55,7 +63,7 @@ func (hs *HS) NewTunPackets(nc net.Conn, tx, rx *Keys, ch Channel, drop func()) 
 	if err != nil {
 		return nil, err
 	}
-	return &TunPackets{nc: nc, keys: keys, out: make(chan queuedPacket, 32), drop: drop}, nil
+	return &TunPackets{fec: hs.ClassFlag&hs.Peer.Flags&FlagClasses != 0, high: make(chan queuedPacket, 16), nc: nc, keys: keys, out: make(chan queuedPacket, 32), drop: drop}, nil
 }
 
 // Send возвращает false для записей, которые нужно везти потоком. Один
@@ -64,17 +72,63 @@ func (p *TunPackets) Send(b []byte) bool {
 	if p == nil || len(b) > DatagramMax || wire.FrameKind(b) != wire.KindIPv4 {
 		return false
 	}
-	sealed, err := p.keys.Seal(b)
-	if err == nil {
+	p.enqueue(b, p.out)
+	return true
+}
+func (p *TunPackets) SetCounters(c *qos.Counters) {
+	if p != nil {
+		p.counters = c
+	}
+}
+func (p *TunPackets) Priority(b []byte) bool {
+	if p == nil || len(b) > DatagramMax || wire.FrameKind(b) != wire.KindIPv4 {
+		return false
+	}
+	send := func(data []byte) { p.enqueue(data, p.high) }
+	if p.fec {
+		p.encoder.Send(b, p.Loss.Load(), send)
+	} else {
+		send(b)
+	}
+	return true
+}
+func (p *TunPackets) enqueue(b []byte, q chan queuedPacket) {
+	sealed, e := p.keys.Seal(b)
+	if e == nil {
 		select {
-		case p.out <- queuedPacket{sealed, time.Now()}:
+		case q <- queuedPacket{sealed, time.Now()}:
 			p.sent.Add(uint64(len(b)))
-			return true
+			return
 		default:
 		}
 	}
 	p.drop()
-	return true
+}
+func (p *TunPackets) next(ctx context.Context, burst *int) (queuedPacket, bool) {
+	if *burst < 8 {
+		select {
+		case v := <-p.high:
+			*burst++
+			return v, true
+		default:
+		}
+	}
+	select {
+	case v := <-p.out:
+		*burst = 0
+		return v, true
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		return queuedPacket{}, false
+	case v := <-p.high:
+		*burst++
+		return v, true
+	case v := <-p.out:
+		*burst = 0
+		return v, true
+	}
 }
 
 // Start запускается после проверки обоих Finished. Доставка использует тот
@@ -82,14 +136,18 @@ func (p *TunPackets) Send(b []byte) bool {
 func (p *TunPackets) Start(ctx context.Context, deliver func([]byte)) {
 	conn := p.nc.(DatagramConn)
 	p.wg.Go(func() {
-		for {
-			select {
-			case <-ctx.Done():
+		burst := 0
+		for ctx.Err() == nil {
+			q, ok := p.next(ctx, &burst)
+			if !ok {
 				return
-			case q := <-p.out:
-				if time.Since(q.at) > 100*time.Millisecond || !p.keys.ch.Valid() || conn.SendDatagram(q.sealed) != nil {
-					p.drop()
-				}
+			}
+			ttl := 100 * time.Millisecond
+			if burst != 0 {
+				ttl = 40 * time.Millisecond
+			}
+			if time.Since(q.at) > ttl || !p.keys.ch.Valid() || conn.SendDatagram(q.sealed) != nil {
+				p.drop()
 			}
 		}
 	})
@@ -101,6 +159,14 @@ func (p *TunPackets) Start(ctx context.Context, deliver func([]byte)) {
 				return
 			}
 			packet, err := p.keys.Open(b)
+			if err == nil && p.fec && p.counters != nil && len(packet) > 0 && packet[0] == qos.Repair {
+				if p.decoder.Receive(packet, time.Now(), p.counters, deliver) {
+					p.received.Add(uint64(len(packet)))
+				} else {
+					p.drop()
+				}
+				continue
+			}
 			if err != nil || wire.FrameKind(packet) != wire.KindIPv4 {
 				p.drop()
 				continue
@@ -124,5 +190,8 @@ func (p *TunPackets) Bytes() (sent, received uint64) {
 func (p *TunPackets) Close() {
 	p.nc.Close()
 	p.wg.Wait()
+	if p.counters != nil {
+		p.decoder.Flush(p.counters)
+	}
 	p.keys.Close()
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
@@ -381,6 +382,9 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 	if hs.Provider && found >= 0 && rights&provider.Link != 0 && noise.SupportsPath(trust) {
 		hs.PathFlag = noise.FlagPath
 	}
+	if hs.Provider && found >= 0 {
+		hs.ClassFlag = noise.FlagClasses
+	}
 	out, tx, rx, err := hs.ServerWrite(own)
 	if err != nil {
 		return
@@ -440,7 +444,8 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		}
 		release()
 		if outerUntil > 0 {
-			if ch.Mask != provider.Tun && ch.Mode != noise.ProbeMode {
+			privateDown := found >= 0 && ch.Mode == 0 && ch.Mask == provider.Down
+			if ch.Mask != provider.Tun && ch.Mode != noise.ProbeMode && !privateDown {
 				return
 			}
 			ch.Until = min(ch.Until, outerUntil)
@@ -483,7 +488,11 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 				service.ServeZoneAt(sess, upstream, func() xlink.Directory { d, _ := h.directory(h.pathTrust()); return d })
 				return
 			}
-			if err = service.Serve(sess, h.opt.Conf.ServiceDir, key, trust.Revoked); err != nil {
+			var remote *service.Proxy
+			if found >= 0 && ch.Mode == 0 && ch.Mask == provider.Down {
+				remote = &h.proxy
+			}
+			if err = remote.Serve(ctx, sess, h.opt.Conf.ServiceDir, key, trust.Revoked); err != nil {
 				h.logf("отказ службы %d — %v", sess.Service, err)
 			}
 			return
@@ -501,6 +510,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		}
 	}
 	release()
+	classes := hs.ClassFlag&hs.Peer.Flags != 0
 	connID := hs.Peer.ConnID()
 	if connID >= wire.ConnsMax {
 		connID = 0
@@ -516,7 +526,10 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		handshakeAt: time.Now(), packets: packets,
 	}
 	s.batchMax.Store(wire.BatchFramesMax)
-	if packets != nil {
+	if st.Until != 0 {
+		s.classes = classes
+		s.out = qos.NewQueue()
+		packets.SetCounters(&h.qstats)
 		s.batchMax.Store(1)
 	}
 	if peerMTU > 0 {
@@ -569,6 +582,11 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 	cctx, stop := context.WithCancel(ctx)
 	defer stop()
 	var receive sync.Mutex
+	if s.out != nil {
+		joined := make(chan struct{})
+		go func() { defer close(joined); h.transmit(cctx, s, nc) }()
+		defer func() { stop(); nc.Close(); <-joined }()
+	}
 	if packets != nil {
 		packets.Start(cctx, func(pt []byte) {
 			activate()
@@ -594,6 +612,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		_ = nc.SetReadDeadline(time.Now().Add(streamIdle))
 		body, rhdr, rel, err := st.ReadRecord()
 		if err != nil {
+			nc.Close()
 			s.mu.Lock()
 			s.phase = phFree
 			s.mu.Unlock()
@@ -603,6 +622,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		if err != nil {
 			// В потоке испорченная запись означает конец: границы следующей известны только из
 			// длины, которой мы уже не верим.
+			nc.Close()
 			s.mu.Lock()
 			s.phase = phFree
 			s.mu.Unlock()
@@ -610,7 +630,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		}
 		activate()
 		if meter != nil && len(pt) > 0 && pt[0] == 2 {
-			req, id, e := readReport(pt)
+			req, id, e := readReport(pt, s.classes)
 			if e != nil || h.replyPath(s, peerKey, meter, req, rel, id) != nil {
 				return
 			}

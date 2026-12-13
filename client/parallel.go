@@ -1,12 +1,9 @@
 package client
 
 import (
-	"bytes"
 	"context"
-	"sync/atomic"
 	"time"
 
-	"github.com/splify2/xsteer/route"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
 	"github.com/splify2/xsteer/xlink"
@@ -51,57 +48,8 @@ func (p *plateau) sample(now time.Time, rate uint64, limited bool) bool {
 	return p.expanded
 }
 
-// Один читатель TUN, включая Wintun и мобильные устройства. Вторичные
-// соединения получают целые пакеты из ограниченных очередей.
-type packetQueue struct {
-	tun.Device
-	ch    chan []byte
-	first []byte
-	ready atomic.Bool
-}
-
-func (q *packetQueue) WaitRead(d time.Duration) (bool, error) {
-	if q.first != nil {
-		return true, nil
-	}
-	select {
-	case q.first = <-q.ch:
-		return true, nil
-	case <-time.After(d):
-		return false, nil
-	}
-}
-func (q *packetQueue) Read(b []byte) (int, error) {
-	p := q.first
-	q.first = nil
-	if p == nil {
-		select {
-		case p = <-q.ch:
-		default:
-			return 0, tun.ErrAgain
-		}
-	}
-	return copy(b, p), nil
-}
-func (c *Client) distribute(b []byte) bool {
-	if !c.parallel.Load() {
-		return false
-	}
-	id := int(route.FlowHash(b) % wire.ConnsMax)
-	if id == 0 {
-		return false
-	}
-	q := c.queues[id].Load()
-	if q == nil || !q.ready.Load() {
-		return false
-	}
-	select {
-	case q.ch <- bytes.Clone(b):
-	default:
-		c.stats.dropped.Add(1)
-	}
-	return true
-}
+// Только scale меняет число соединений. Все они пишут в один TUN,
+// читает его лишь нулевое соединение. Пакеты идут сразу в очередь пути.
 func (c *Client) scale(ctx context.Context, dev tun.Device, name string) {
 	var state plateau
 	var stop [wire.ConnsMax]context.CancelFunc
@@ -110,18 +58,15 @@ func (c *Client) scale(ctx context.Context, dev tun.Device, name string) {
 		c.parallel.Store(count > 1)
 		for id := 1; id < wire.ConnsMax; id++ {
 			if stop[id] != nil && id >= count {
-				c.queues[id].Store(nil)
 				stop[id]()
 				<-done[id]
 				stop[id] = nil
 			} else if stop[id] == nil && id < count {
-				q := &packetQueue{Device: dev, ch: make(chan []byte, 128)}
-				c.queues[id].Store(q)
 				child, cancel := context.WithCancel(ctx)
 				stop[id] = cancel
 				joined := make(chan struct{})
 				done[id] = joined
-				go func() { defer close(joined); c.worker(child, id, q, name) }()
+				go func() { defer close(joined); c.worker(child, id, dev, name) }()
 			}
 		}
 	}
@@ -141,6 +86,9 @@ func (c *Client) scale(ctx context.Context, dev tun.Device, name string) {
 				tx, rx, last = a, b, now
 				status := c.pathStatus[0].Load()
 				limited := status != nil && (status.Local.Class == xlink.Endpoint || status.Local.Class == xlink.Congestion)
+				if limit := c.opt.Conf.LinkKbps; limit > 0 && rate*10 >= uint64(limit)*9 {
+					limited = true
+				}
 				state.sample(now, rate, limited)
 			}
 			count := 1

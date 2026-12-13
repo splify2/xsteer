@@ -338,6 +338,20 @@ func TestJoin(t *testing.T) {
 		t.Fatal(e)
 	}
 	start(t, b)
+	source := a.path("blob")
+	if e = os.WriteFile(source, []byte("hello"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	hash, e := service.Publish(a.path("objects"), source)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = a.replicate(fmt.Sprintf("%x", hash), b.id, ""); e != nil {
+		t.Fatal("реплика", e)
+	}
+	if data, e := os.ReadFile(b.path(fmt.Sprintf("objects/%x.pub", hash))); e != nil || string(data) != "hello" {
+		t.Fatal(e)
+	}
 	link, e := a.issue(grant(), "", "")
 	if e != nil {
 		t.Fatal(e)
@@ -352,6 +366,23 @@ func TestJoin(t *testing.T) {
 	c, k, e := conf.Parse(profile, conf.RoleSpoke)
 	if e != nil {
 		t.Fatal(e)
+	}
+	// На домашнем узле публикации больше нет. Выбор копии возможен
+	// только по проверенному каталогу, без права xdown у устройства.
+	if err := os.Remove(a.path(fmt.Sprintf("objects/%x.pub", hash))); err != nil {
+		t.Fatal(err)
+	}
+	if e = service.Down(t.Context(), c, k, fmt.Sprintf("%x", hash), source+".via-mirror", service.Options{}); e != nil {
+		t.Fatal("гостевая копия", e)
+	}
+	if _, err := service.Sources(c, k, true); err == nil {
+		t.Fatal("нет права xdown")
+	}
+	bad := *c
+	bad.SignedNodes = bytes.Clone(c.SignedNodes)
+	bad.SignedNodes[len(bad.SignedNodes)-1] ^= 1
+	if _, err := service.Sources(&bad, k, false); err == nil {
+		t.Fatal("принята подмена каталога")
 	}
 	b.mu.Lock()
 	c.Peers[0].Pub = pub(b.data.Private)

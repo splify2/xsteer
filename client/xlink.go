@@ -21,6 +21,7 @@ type PathStatus struct {
 	Entry, Summary string
 }
 type prepared struct {
+	classes               bool
 	nc                    net.Conn
 	packets               *noise.TunPackets
 	channel               noise.Channel
@@ -46,6 +47,7 @@ func (p *prepared) close() {
 }
 
 type monitor struct {
+	owner    *Client
 	assembly xlink.Assembly
 	current  *prepared
 	home     xlink.Path
@@ -70,7 +72,7 @@ func (c *Client) startMonitor(p *prepared, home xlink.Path, id int) *monitor {
 	if !p.enabled {
 		return nil
 	}
-	m := &monitor{current: p, home: home, id: id, requests: make(chan search, 1)}
+	m := &monitor{owner: c, current: p, home: home, id: id, requests: make(chan search, 1)}
 	cfg := c.updatedProfile.Load()
 	if cfg == nil {
 		cfg = c.opt.Conf
@@ -89,7 +91,12 @@ func (m *monitor) send() error {
 	id := m.seq.Add(1)
 	m.sent.Store(m.current.st.TxNext())
 	m.at.Store(nowMS())
-	return m.current.tx.WriteLink(m.current.st, xlink.ReportOp, id, m.report.Load().Encode())
+	r := *m.report.Load()
+	if m.current.classes && m.owner != nil {
+		r.Classes = m.owner.flows.Snapshot(time.Now(), &m.owner.qstats)
+		return m.current.tx.WriteLink(m.current.st, xlink.ReportOp, id, r.EncodeClasses())
+	}
+	return m.current.tx.WriteLink(m.current.st, xlink.ReportOp, id, r.Encode())
 }
 func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	f, b, e := wire.ParseFrame(pt, 2)
@@ -121,6 +128,9 @@ func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	r.Capacity = prev.Capacity
 	r.Uplink, r.Busy = c.paths.Update(now, xlink.ID{Key: m.home.Key, Conn: m.id}, m.meter.Outgoing, peer)
 	r.Loss = max(r.Loss, peer.Loss)
+	if p := m.current.packets; p != nil {
+		p.Loss.Store(r.Loss)
+	}
 	r.Class, r.Confidence, r.Shelf = m.meter.Push(xlink.Sample{Rate: r.Rate, RTT: r.RTT, Loss: r.Loss}, r.Capacity, peer.Capacity)
 	if r.Shelf == 0 && r.Action != 0 {
 		r.Shelf = m.current.shelf

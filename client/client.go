@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/link"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/route"
@@ -148,11 +149,14 @@ type Options struct {
 // Client — поднятый туннель.
 type Client struct {
 	parallel             atomic.Bool
-	queues               [wire.ConnsMax]atomic.Pointer[packetQueue]
 	receiveMu            sync.Mutex
 	updating             atomic.Bool
 	updatedPort          atomic.Uint32
 	updatedProfile       atomic.Pointer[conf.Conf]
+	lanes                [wire.ConnsMax]atomic.Pointer[streamLive]
+	flows                qos.Table
+	order                qos.Reorder
+	qstats               qos.Counters
 	trust                *conf.TrustStore
 	carrier              transport.Client
 	paths                xlink.Book
@@ -482,23 +486,8 @@ func Run(ctx context.Context, opt Options) error {
 			}
 		}()
 	}
-	// ЧИСЛО СОЕДИНЕНИЙ ЗАЖИМАЕТСЯ ЧИСЛОМ УСТРОЙСТВ ТОЛЬКО ТОГДА, КОГДА УСТРОЙСТВА ОТКРЫЛИ МЫ.
-	//
-	// В нашем случае len(devs) — это столько очередей, сколько дало ядро на IFF_MULTI_QUEUE, и
-	// воркеров больше очередей заводить незачем: каждая очередь уже приходит с готовым разбором
-	// по потокам, а два воркера на одной очереди этот разбор сломали бы.
-	//
-	// А вот устройство, отданное встраивающим, — совсем другое дело. Оно ровно одно и другим быть
-	// не может: на Android система выдаёт один дескриптор от VpnService, на iOS — один объект, и
-	// попросить второй нечем. Зажимать по нему соединения означало «на телефоне соединение всегда
-	// одно», и это ровно то, что происходило: mobile.go просил четыре, а работало одно, потому что
-	// устройство одно. Весь приём при этом — расшифровка и по одному write(2) на пакет, разгрузки
-	// сегментации у чужого дескриптора нет — лежал на ОДНОЙ горутине, то есть на одном ядре
-	// телефона. Сколько соединений нужно, знает встраивающий, и спорить с ним здесь нечем.
-	//
-	// Плата названа прямо: несколько воркеров на одной очереди читают её вперемешку, то есть
-	// отдача может уехать переставленной (обратное направление раскладывает хаб по хешу потока,
-	// и там перестановки нет). Замер на стенде телефонного пути (tests/phone.sh) её не показал.
+	// В xsteer 2 scale запускает дополнительные соединения с тем же
+	// устройством. Общий накопитель защищён receiveMu до конца Flush.
 	if conns > len(devs) && (ownDevs || accumulates(devs[0])) {
 		// На Windows это НОРМА, а не беда: у Wintun одна сессия на адаптер, поэтому очередь одна
 		// и соединение к хабу тоже одно. Скорость от этого страдает только на многоядерном

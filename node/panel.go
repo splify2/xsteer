@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/skip2/go-qrcode"
+	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
 )
@@ -269,7 +270,21 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 		}
 		return n.issue(Grant{Full: f("full") == "yes", Exit: f("exit"), SNI: f("sni"), NodeName: f("node_label"), Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
 	}
-	actions := map[string]string{"rotate-root": "Смена корня", "directory": "Изменение каталога", "egress": "Изменение выхода", "revoke": "Отзыв токена", "ban": "Отзыв устройства", "approve": "Одобрение заявки", "transfer": "Передача управления", "rotate": "Ротация издателя", "main": "Назначение главной ноды", "publish": "Публикация xdown", "remove": "Удаление публикации"}
+	if op == "classes" {
+		var rules []qos.Rule
+		for _, line := range strings.Fields(f("rules")) {
+			r, ok := qos.ParseRule(line)
+			if !ok || len(rules) >= 64 {
+				return "", denied
+			}
+			rules = append(rules, r)
+		}
+		return "", n.change("администратор", "Классы xtun", src, func(s *Network) error { s.Traffic = rules; return nil })
+	}
+	if op == "replicate" {
+		return "", n.replicate(key, f("node"), src)
+	}
+	actions := map[string]string{"update": "Публикация обновления", "rotate-root": "Смена корня", "directory": "Изменение каталога", "egress": "Изменение выхода", "revoke": "Отзыв токена", "ban": "Отзыв устройства", "approve": "Одобрение заявки", "transfer": "Передача управления", "rotate": "Ротация издателя", "main": "Назначение главной ноды", "publish": "Публикация xdown", "remove": "Удаление публикации"}
 	if actions[op] == "" || len(key) > 64 || strings.Trim(key, "0123456789abcdef") != "" {
 		return "", denied
 	}
@@ -333,9 +348,13 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 			return nil
 		case "remove":
 			if len(key) == 64 {
-				return os.Remove(n.path("objects/" + key + ".pub"))
+				if e := os.Remove(n.path("objects/" + key + ".pub")); e != nil {
+					return e
+				}
+				_ = os.Remove(n.path("objects/" + key + ".xdm"))
+				return nil
 			}
-		case "publish":
+		case "publish", "update":
 			file, _, e := r.FormFile("object")
 			if e != nil {
 				return e
@@ -352,6 +371,18 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 			}
 			if e != nil {
 				return e
+			}
+			if op == "update" {
+				mf, _, e := r.FormFile("manifest")
+				if e != nil {
+					return e
+				}
+				defer mf.Close()
+				raw, e := io.ReadAll(io.LimitReader(mf, 8169))
+				if e != nil {
+					return e
+				}
+				return service.PublishUpdate(n.path("objects"), tmp.Name(), raw, n.cfg.UpdateKey)
 			}
 			_, e = service.Publish(n.path("objects"), tmp.Name())
 			return e

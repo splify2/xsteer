@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/internal/qos"
 )
 
 func numCPU() int { return runtime.NumCPU() }
@@ -34,6 +35,7 @@ func ip4str(v uint32) string {
 // Секретов здесь нет ни одного, и это не обещание, а следствие: собирается снимок из счётчиков и
 // из conf.Conf, до приватного ключа отсюда не дотянуться.
 type State struct {
+	Classes      qos.Stats    `json:"classes"`
 	Paths        []PathStatus `json:"xlink,omitempty"`
 	Schema       int          `json:"schema"`
 	Device       string       `json:"device"`
@@ -69,7 +71,7 @@ func (c *Client) Snapshot(devName string) State {
 		}
 	}
 	return State{
-		Paths: paths, Schema: 1,
+		Paths: paths, Schema: 1, Classes: c.flows.Snapshot(time.Now(), &c.qstats),
 		Device:       devName,
 		Up:           up > 0,
 		Conns:        int(up),

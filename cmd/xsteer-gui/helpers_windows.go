@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/splify2/xsteer/xlink"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/internal/desktop"
 	"github.com/splify2/xsteer/service"
+	"github.com/splify2/xsteer/xlink"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -50,6 +50,7 @@ func (a *app) job(title string, work func(context.Context) (func(), error)) {
 		done, e := work(ctx)
 		a.mw.Synchronize(func() {
 			a.cancel = nil
+			a.stopJob.SetText("Отменить")
 			a.buttons()
 			switch {
 			case ctx.Err() != nil:

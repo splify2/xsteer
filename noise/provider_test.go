@@ -58,3 +58,47 @@ func TestChannelModes(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderFlags(t *testing.T) {
+	host, device := [32]byte{7}, [32]byte{9}
+	pub, err := pubOf(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := range wire.ConnsMax {
+		for _, offer := range []byte{0, FlagClasses} {
+			for _, support := range []byte{0, FlagClasses} {
+				c := HS{Provider: true, TunDatagrams: true, ClassFlag: offer}
+				defer c.Wipe()
+				hello, e := c.ClientHello(device, pub, "localhost", wire.MTUDefault, id, true, false, nil)
+				if e != nil {
+					t.Fatal(e)
+				}
+				h := HS{Provider: true, TunDatagrams: true}
+				defer h.Wipe()
+				if e = h.ServerRead(host, hello, nil); e != nil {
+					t.Fatal(e)
+				}
+				if h.Peer.Flags != byte(id)|0x38|offer || h.Peer.ConnID() != id {
+					t.Fatal(id, h.Peer.Flags)
+				}
+				h.ClassFlag, h.PathFlag = support, FlagPath
+				reply, tx, rx, e := h.ServerWrite(wire.MTUDefault)
+				if e != nil {
+					t.Fatal(e)
+				}
+				tx.Close()
+				rx.Close()
+				tx, rx, _, e = c.ClientFinish(reply)
+				if e != nil {
+					t.Fatal(e)
+				}
+				tx.Close()
+				rx.Close()
+				if c.Peer.Flags != 0x78|offer&support || c.Peer.ConnID() != 0 {
+					t.Fatal(id, c.Peer.Flags)
+				}
+			}
+		}
+	}
+}

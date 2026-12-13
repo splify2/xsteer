@@ -1,9 +1,12 @@
 package client
 
 import (
-	"github.com/splify2/xsteer/wire"
+	"context"
 	"testing"
 	"time"
+
+	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/internal/qos"
 )
 
 func TestScalePlateau(t *testing.T) {
@@ -23,30 +26,55 @@ func TestScalePlateau(t *testing.T) {
 	if p.expanded {
 		t.Fatal("не закрыты")
 	}
+}
+
+func TestFlowQueues(t *testing.T) {
 	var c Client
-	c.parallel.Store(true)
-	for id := 1; id < wire.ConnsMax; id++ {
-		q := &packetQueue{ch: make(chan []byte, 128)}
-		q.ready.Store(true)
-		c.queues[id].Store(q)
+	c.opt.Conf = &conf.Conf{Provider: true, Traffic: []qos.Rule{
+		{Protocol: 17, Port: 99, Class: qos.Fast},
+		{Protocol: 6, Port: 80, Class: qos.Bulk},
+	}}
+	for id := range c.lanes {
+		c.lanes[id].Store(&streamLive{out: qos.NewQueue(), classes: true})
 	}
-	b := make([]byte, 24)
-	b[0] = 0x45
-	b[9] = 17
+	// Весь двусторонний поток должен сохранить путь независимо от
+	// выбранного хешем слота. На отдаче bulk тоже не нумеруется.
+	b := make([]byte, 64)
+	b[0], b[9], b[23] = 0x45, 17, 99
+	for i := range 12 {
+		b[21] = byte(i)
+		c.enqueue(b)
+	}
+	b[9], b[23] = 6, 80
 	for i := range 64 {
-		b[23] = byte(i)
-		c.distribute(b)
-		c.distribute(b)
+		b[21] = byte(i)
+		c.enqueue(b)
+		c.enqueue(b)
 	}
-	for id := 1; id < wire.ConnsMax; id++ {
-		q := c.queues[id].Load()
-		if len(q.ch) == 0 || len(q.ch)%2 != 0 {
-			t.Fatal(id)
-		}
-		for len(q.ch) > 0 {
-			if (<-q.ch)[23] != (<-q.ch)[23] {
+	var total int
+	for id := range c.lanes {
+		q := c.lanes[id].Load().out
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		var prev byte
+		count := 0
+		err := q.Run(ctx, &c.qstats, func(p *qos.Packet) error {
+			if p.Data()[0] != 0x45 || (id == 0) != (p.Class == qos.Fast) {
+				t.Fatalf("путь %d, класс %d, заголовок %x", id, p.Class, p.Data()[0])
+			}
+			if id != 0 && count%2 == 1 && p.Data()[21] != prev {
 				t.Fatal("поток разделён")
 			}
+			prev = p.Data()[21]
+			count++
+			return nil
+		}, func() { t.Fatal("потерян срочный пакет") })
+		cancel()
+		if err != context.DeadlineExceeded || id == 0 && count != 12 || id != 0 && (count == 0 || count%2 != 0) {
+			t.Fatal(id, count, err)
 		}
+		total += count
+	}
+	if total != 140 || c.stats.txPkts.Load() != 0 {
+		t.Fatal("пакеты должны учитываться только при отправке", total)
 	}
 }

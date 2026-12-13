@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/link"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/route"
@@ -632,6 +633,12 @@ func (w *worker) route(from *session, pt []byte) {
 	if policy != nil && !policy.Allow(from.peer, pt, false, to < 0) {
 		return
 	}
+	if from.out != nil {
+		class := w.h.classify(from.peer, pt, false)
+		if to < 0 && class.Class == qos.Fast && w.h.opt.Conf.DSCP != 0 {
+			route.MarkDSCP(pt, w.h.opt.Conf.DSCP)
+		}
+	}
 	if to >= 0 && to != from.peer {
 		if d := w.h.pick(to, pt); d != nil {
 			if policy != nil && !policy.Allow(to, pt, true, false) {
@@ -655,6 +662,7 @@ func (w *worker) route(from *session, pt []byte) {
 			if clamp := minMTU(int(from.mtu.Load()), int(d.mtu.Load())); clamp > 0 {
 				route.MSSClamp(pt, clamp)
 			}
+			copy(w.row[wire.HdrRoom:], pt)
 			w.sendTo(d, w.row, len(pt))
 			return
 		}
@@ -770,7 +778,12 @@ func (h *Hub) pick(peer int, pt []byte) *session {
 	if peer < 0 || peer >= conf.PeersMax+len(h.extra) {
 		return nil
 	}
-	start := int(route.FlowHash(pt) % wire.ConnsMax)
+	// В xtun 2 здесь нужна лишь живая сессия для проверки доступности
+	// и MTU. Единственный выбор очереди делает dispatch после классификации.
+	start := 0
+	if h.opt.Conf == nil || !h.opt.Conf.Provider {
+		start = int(route.FlowHash(pt) % wire.ConnsMax)
+	}
 	for k := 0; k < wire.ConnsMax; k++ {
 		if s := h.slots(peer)[(start+k)%wire.ConnsMax].Load(); s != nil {
 			return s
@@ -785,6 +798,10 @@ func (h *Hub) pick(peer int, pt []byte) *session {
 // входящего. Всё — под замком сессии: отправлять в неё может любой воркер, а выдача смещения,
 // шифрование им и запись заголовка обязаны быть неделимы (повтор nonce = полная потеря стойкости).
 func (w *worker) sendTo(d *session, row []byte, plen int) {
+	if d.out != nil && wire.FrameKind(row[wire.HdrRoom:wire.HdrRoom+plen]) == wire.KindIPv4 {
+		w.h.dispatch(d, row[wire.HdrRoom:wire.HdrRoom+plen])
+		return
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.phase != phEst || d.tx == nil {

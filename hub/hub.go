@@ -42,10 +42,12 @@ import (
 	"time"
 
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/link"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/route"
+	"github.com/splify2/xsteer/service"
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
@@ -200,7 +202,8 @@ type Policy interface {
 
 // Options — что нужно хабу, чтобы подняться.
 type Options struct {
-	Resolver *net.UDPAddr
+	SetupQueue func(string) error
+	Resolver   *net.UDPAddr
 	// Ошибка привязки порта должна остановить контейнер.
 	ListenerFailed func(error)
 	Policy         Policy
@@ -267,6 +270,9 @@ type Hub struct {
 	router      *route.Router
 	dev         []tun.Device
 	guard       *link.Guard
+	flows       qos.Table
+	qstats      qos.Counters
+	proxy       service.Proxy
 
 	// peerSess — сессии пира: по одной на каждое его соединение. Номер соединения пир называет в
 	// ПОДПИСАННОЙ части рукопожатия, поэтому место в наборе определяет он, а не порядок прихода —
@@ -319,6 +325,9 @@ type Hub struct {
 }
 
 type session struct {
+	out           *qos.Queue
+	classes       bool
+	priorityUntil atomic.Int64
 	// mu — замок на ОТПРАВКУ и на смену состояния. Отправлять в сессию может любой воркер, а
 	// владеет ею один; всё остальное (окно приёма, расшифровка) трогает только владелец.
 	mu   sync.Mutex
@@ -666,6 +675,11 @@ func Run(ctx context.Context, opt Options) error {
 		if err := tun.SetTxQueueLen(name, tun.TxQueueLen); err != nil {
 			h.logf("%s: очередь передачи осталась ядерной (%v) — просили %d пакетов; ждать чтения "+
 				"их сможет меньше, остальные ядро на пиках отбросит", name, err, tun.TxQueueLen)
+		}
+		if opt.SetupQueue != nil {
+			if err := opt.SetupQueue(name); err != nil {
+				return err
+			}
 		}
 		h.devMTU = mtu
 		h.logf("%s: %s", name, offloadLine(devs[0]))

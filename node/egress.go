@@ -21,6 +21,15 @@ const tunName = "xnode0"
 const forwarding = "/proc/sys/net/ipv4/ip_forward"
 
 func (c *Config) configureEgress() error {
+	if c.BulkPaths < 0 || c.BulkPaths > 4 {
+		return errors.New("BulkPaths должен быть от 0 до 4")
+	}
+	if c.DSCP != "" && c.DSCP != "EF" && c.DSCP != "AF41" {
+		return errors.New("XNODE_DSCP требует EF или AF41")
+	}
+	if c.Queue != "" && c.Queue != "fq" && c.Queue != "prio" {
+		return errors.New("XNODE_QUEUE требует fq или prio")
+	}
 	if c.Egress == "" {
 		c.Egress = "off"
 		if runtime.GOOS == "linux" && capable() {

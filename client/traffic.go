@@ -1,0 +1,60 @@
+package client
+
+import (
+	"context"
+	"time"
+
+	"github.com/splify2/xsteer/internal/qos"
+	"github.com/splify2/xsteer/route"
+	"github.com/splify2/xsteer/tun"
+	"github.com/splify2/xsteer/wire"
+)
+
+func (c *Client) enqueue(b []byte) {
+	d := c.flows.Observe(0, b, time.Now(), c.opt.Conf.Traffic, false)
+	var paths qos.Paths[*streamLive]
+	for i := range c.lanes {
+		if s := c.lanes[i].Load(); s != nil {
+			paths.Add(s, s.packets != nil, &s.priorityUntil)
+		}
+	}
+	live := paths.Select(d, route.FlowHash(b), 0, nowMS())
+	if live == nil || !live.out.Push(b, d) {
+		c.stats.dropped.Add(1)
+	}
+}
+
+func (c *Client) sendQueued(ctx context.Context, p *prepared, live *streamLive) error {
+	row := make([]byte, wire.HdrRoom+wire.MaxRecord+wire.Tag)
+	return live.out.Run(ctx, &c.qstats, func(pkt *qos.Packet) error {
+		b := pkt.Data()
+		dg := pkt.Class == qos.Fast && p.packets.Priority(b) || pkt.Class == qos.Normal && p.packets.Send(b)
+		if !dg {
+			live.write.Lock()
+			err := p.tx.WriteTun(p.st, row, copy(row[wire.HdrRoom:], b))
+			live.write.Unlock()
+			if err != nil {
+				return err
+			}
+		}
+		live.tx.Store(nowMS())
+		c.stats.txPkts.Add(1)
+		c.stats.txBytes.Add(uint64(len(b)))
+		return nil
+	}, func() { c.stats.dropped.Add(1) })
+}
+func (c *Client) receive(s *sess, id int, pt []byte, dev tun.Device, live *streamLive) {
+	deliver := func(b []byte) {
+		if live.out != nil {
+			c.flows.Observe(0, b, time.Now(), c.opt.Conf.Traffic, false)
+		}
+		c.onFrame(s, id, b, dev)
+	}
+	if live.classes && len(pt) > 0 && pt[0] == qos.Ordered {
+		if !c.order.Push(pt, time.Now(), deliver) {
+			c.stats.dropped.Add(1)
+		}
+		return
+	}
+	deliver(pt)
+}
