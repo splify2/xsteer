@@ -94,7 +94,7 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 		port = ln.Addr().(*net.TCPAddr).Port
 		acceptConn = ln.Accept
 	} else {
-		ln, err := transport.Listen("127.0.0.1:0", 0)
+		ln, err := transport.Listen("127.0.0.1:0", 999999)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -118,6 +118,10 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 		h.dev[0] = packetDevice{}
 	}
 	cc := &conf.Conf{Provider: true, TLSMode: "legacy", Trust: ct, Transport: mode, SNI: "localhost", Peers: []conf.Peer{{Pub: hp, Endpoint: "127.0.0.1", EndpointPort: port}}}
+	if rights&provider.Link != 0 {
+		hc.LinkKbps, cc.ReceiveKbps = 12000, 24000
+		hc.Traffic = []qos.Rule{{Protocol: 17, Port: 99, Class: qos.Fast}}
+	}
 	finished := make(chan error, 1)
 	ready := make(chan *client.Client, 1)
 	go func() {
@@ -173,7 +177,7 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 			}
 			s := h.slots(0)[i].Load()
 			s.mu.Lock()
-			baseline[i] = s.downPkts
+			baseline[i] = s.downPkts.Load()
 			s.mu.Unlock()
 		}
 		const burst = 100
@@ -207,7 +211,7 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 		for i, want := range []uint64{1, 34, 33, 33} {
 			p := h.slots(0)[i].Load()
 			p.mu.Lock()
-			count := p.downPkts - baseline[i]
+			count := p.downPkts.Load() - baseline[i]
 			p.mu.Unlock()
 			// Счётчик включает также короткое эхо пробы MTU.
 			if count < want || count > want+1 {
@@ -237,8 +241,32 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 		d.in <- packet
 		select {
 		case b := <-d.out:
-			if s := h.pick(0, b); len(b) != n || s == nil || s.packets == nil {
+			s := h.pick(0, b)
+			if len(b) != n || s == nil || s.packets == nil {
 				t.Fatal("не согласован DATAGRAM или изменён размер", len(b))
+			}
+			if i == 0 && rights&provider.Link == 0 && s.sender.snapshot().Mode != "bbr" {
+				t.Fatal("без заявки нужен BBR")
+			}
+			if i == 0 && rights&provider.Link != 0 {
+				if v := s.sender.snapshot(); v.Mode != "brutal" || v.Target != 12000 {
+					t.Fatal(v)
+				}
+				p := make([]byte, 96)
+				copy(p, []byte{0x45, 0, 0, 96, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2, 0, 99, 0, 5})
+				func() {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					h.dispatch(s, p)
+					select {
+					case datagram := <-d.out:
+						if string(datagram) != string(p) || s.sender.snapshot().Mode != "bbr" {
+							t.Fatal("не снят темп Brutal для DATAGRAM")
+						}
+					case <-time.After(time.Second):
+						t.Fatal("DATAGRAM завис за блокировкой bulk")
+					}
+				}()
 			}
 		case err := <-finished:
 			t.Fatal(err)
@@ -247,7 +275,13 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 		}
 	}
 	if rights&provider.Link != 0 {
-		for len(c.Snapshot(d.Name()).Paths) == 0 {
+		for {
+			if paths := c.Snapshot(d.Name()).Paths; len(paths) > 0 {
+				if v := paths[0].Peer.Delivery; v.Mode != "brutal" || v.Target != 12000 || v.Requested != 24000 {
+					t.Fatal("нет телеметрии xlink", v)
+				}
+				break
+			}
 			select {
 			case <-ctx.Done():
 				t.Fatal("нет отчёта xlink после переподключения с DATAGRAM")

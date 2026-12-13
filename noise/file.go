@@ -41,6 +41,11 @@ func (s *Session) SendFile(r io.ReaderAt, off int64, left int, id uint32) error 
 			}
 			end += len(row)
 		}
+		if s.Pace != nil {
+			if err := s.Pace(n); err != nil {
+				return err
+			}
+		}
 		if e := s.S.WriteRaw(batch[:end]); e != nil {
 			return e
 		}

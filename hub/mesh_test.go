@@ -205,12 +205,12 @@ func (s *flowSink) Write(p []byte) (int, error) {
 
 type policer struct {
 	net.Conn
-	samples uint64
+	samples atomic.Uint64
 }
 
 func (p *policer) PathStats() (uint32, uint64, uint64) {
-	p.samples++
-	return 20000, 200 * p.samples, p.samples
+	n := p.samples.Add(1)
+	return 20000, 200 * n, n
 }
 func TestAutoPlateau(t *testing.T) {
 	for _, name := range []string{"смена_транспорта", "через_вход", "другой_порт_из_двух_соединений"} {

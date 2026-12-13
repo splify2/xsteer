@@ -819,7 +819,7 @@ func (w *worker) sendTo(d *session, row []byte, plen int) {
 				return
 			}
 		}
-		d.downPkts++
+		d.downPkts.Add(1)
 		w.h.stats.txPkts.Add(1)
 		w.h.stats.txBytes.Add(uint64(plen))
 		return
@@ -850,7 +850,7 @@ func (w *worker) sendTo(d *session, row []byte, plen int) {
 		w.h.stats.dropped.Add(1)
 		return
 	}
-	d.downPkts++
+	d.downPkts.Add(1)
 	w.h.stats.txPkts.Add(1)
 	w.h.stats.txBytes.Add(uint64(plen))
 }

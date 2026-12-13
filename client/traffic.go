@@ -19,6 +19,12 @@ func (c *Client) enqueue(b []byte) {
 		}
 	}
 	live := paths.Select(d, route.FlowHash(b), 0, nowMS())
+	if live != nil && d.Class == qos.Fast && live.packets.Priority(b) {
+		live.tx.Store(nowMS())
+		c.stats.txPkts.Add(1)
+		c.stats.txBytes.Add(uint64(len(b)))
+		return
+	}
 	if live == nil || !live.out.Push(b, d) {
 		c.stats.dropped.Add(1)
 	}

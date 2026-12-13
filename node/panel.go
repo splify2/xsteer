@@ -616,7 +616,11 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 		v.Usage = map[string]usage{}
 		n.mu.Lock()
 		for _, d := range v.DeviceRows {
-			v.Usage[d.ID] = n.traffic[d.ID]
+			u := n.traffic[d.ID]
+			if now()-u.measured > 60 {
+				u.Delivery = xlink.Delivery{}
+			}
+			v.Usage[d.ID] = u
 		}
 		n.mu.Unlock()
 		v.APage, first, last = window(q, "audit", len(v.Audit))

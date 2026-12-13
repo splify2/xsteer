@@ -35,9 +35,11 @@ type queuedPacket struct {
 	at     time.Time
 }
 
-// Одна очередь на направление передачи. Запись в QUIC может блокироваться:
+// Две очереди на направление передачи. Запись в QUIC может блокироваться:
 // она выполняется вне замков сессии и не удерживает отправителя другого пира.
 type TunPackets struct {
+	sendMu         sync.Mutex
+	closed         bool
 	counters       *qos.Counters
 	fec            bool
 	encoder        qos.Encoder
@@ -66,11 +68,16 @@ func (hs *HS) NewTunPackets(nc net.Conn, tx, rx *Keys, ch Channel, drop func()) 
 	return &TunPackets{fec: hs.ClassFlag&hs.Peer.Flags&FlagClasses != 0, high: make(chan queuedPacket, 16), nc: nc, keys: keys, out: make(chan queuedPacket, 32), drop: drop}, nil
 }
 
-// Send возвращает false для записей, которые нужно везти потоком. Один
-// отправитель (на хабе сериализован замком сессии), как и у WriteTun.
+// Send возвращает false для записей, которые нужно везти потоком. Срочные
+// отправители сериализуют только шифрование DATAGRAM, отдельно от потока.
 func (p *TunPackets) Send(b []byte) bool {
 	if p == nil || len(b) > DatagramMax || wire.FrameKind(b) != wire.KindIPv4 {
 		return false
+	}
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if p.closed {
+		return true
 	}
 	p.enqueue(b, p.out)
 	return true
@@ -83,6 +90,11 @@ func (p *TunPackets) SetCounters(c *qos.Counters) {
 func (p *TunPackets) Priority(b []byte) bool {
 	if p == nil || len(b) > DatagramMax || wire.FrameKind(b) != wire.KindIPv4 {
 		return false
+	}
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if p.closed {
+		return true
 	}
 	send := func(data []byte) { p.enqueue(data, p.high) }
 	if p.fec {
@@ -193,5 +205,8 @@ func (p *TunPackets) Close() {
 	if p.counters != nil {
 		p.decoder.Flush(p.counters)
 	}
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	p.closed = true
 	p.keys.Close()
 }

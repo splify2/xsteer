@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -190,6 +191,8 @@ func installNAT(pool netip.Prefix) (func() error, error) {
 }
 
 type usage struct {
+	Delivery xlink.Delivery
+	measured int64
 	Up, Down uint64
 	credit   int
 	last     time.Time
@@ -262,4 +265,69 @@ func (s *Network) activeDevice(i int, node string) bool {
 	d := s.Devices[i]
 	t := s.token(d.Token)
 	return !d.Revoked && len(d.Chain) > 0 && s.allows(t, node) && t.Rights&provider.Tun != 0
+}
+
+// XTUN и все работники xdown списывают байты из одного бюджета.
+// У файла есть возможность дождаться пополнения вне блокировки ноды.
+func (n *Node) WaitFile(ctx context.Context, key Key, size int) error {
+	for size > 0 {
+		n.mu.Lock()
+		d := n.data.Network.device(key)
+		if d == nil || d.Revoked {
+			n.mu.Unlock()
+			return net.ErrClosed
+		}
+		u := n.traffic[d.ID]
+		rate := d.Kbps * 125
+		part := size
+		at := time.Now()
+		if rate > 0 {
+			part = min(size, max(1, rate/10))
+			if u.last.IsZero() {
+				u.last = at
+			}
+		}
+		ok := u.account(part, d.Kbps, true, at)
+		n.traffic[d.ID] = u
+		n.mu.Unlock()
+		if ok {
+			size -= part
+			continue
+		}
+		wait := max(time.Millisecond, time.Duration(part-u.credit)*time.Second/time.Duration(rate))
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil
+}
+
+func (n *Node) DeviceKbps(key Key) uint32 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if d := n.data.Network.device(key); d != nil && d.Kbps > 0 {
+		return uint32(d.Kbps)
+	}
+	return 0
+}
+
+func (n *Node) ObserveDelivery(key Key, v xlink.Delivery) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if d := n.data.Network.device(key); d != nil && !d.Revoked {
+		n.recordDelivery(d.ID, v)
+	}
+}
+
+func (n *Node) recordDelivery(id string, v xlink.Delivery) {
+	u := n.traffic[id]
+	if v.Delivered == 0 && now()-u.measured < 10 {
+		return
+	}
+	u.Delivery, u.measured = v, now()
+	n.traffic[id] = u
 }

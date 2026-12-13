@@ -60,6 +60,7 @@ type monitor struct {
 	sent     atomic.Uint64
 	report   atomic.Pointer[xlink.Report]
 	lastID   uint32
+	sample   uint32
 	requests chan search
 }
 type search struct {
@@ -82,6 +83,7 @@ func (c *Client) startMonitor(p *prepared, home xlink.Path, id int) *monitor {
 	if p.path.Transport == 2 {
 		r.Limit = xlink.Limit(r.Limit, c.opt.Conf.BrutalBPS)
 	}
+	r.Delivery.Requested = p.channel.ReceiveKbps
 	m.report.Store(r)
 	return m
 }
@@ -98,6 +100,9 @@ func (m *monitor) send() error {
 	if serial := m.serial.Load(); serial != 0 {
 		body = binary.BigEndian.AppendUint64(body, serial)
 	}
+	if m.current.channel.Receive {
+		body = binary.BigEndian.AppendUint32(body, r.Delivery.Requested)
+	}
 	return m.current.tx.WriteLink(m.current.st, xlink.ReportOp, id, body)
 }
 func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
@@ -112,9 +117,18 @@ func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	}
 	m.lastID = f.ID
 	now := time.Now()
-	if len(b) > xlink.ReportSize {
+	extra := b[xlink.ReportSize:]
+	if m.current.channel.Receive {
+		v, ok := xlink.ReadDelivery(extra)
+		if !ok {
+			return noise.ErrChannel
+		}
+		peer.Delivery = v
+		extra = extra[xlink.DeliverySize:]
+	}
+	if len(extra) > 0 {
 		trust, _ := c.trust.Snapshot()
-		raw := m.assembly.Add(b[xlink.ReportSize:])
+		raw := m.assembly.Add(extra)
 		if len(m.list.SNI) > 0 {
 			m.list = c.acceptDirectory(raw, trust).list
 			m.serial.Store(m.list.Serial)
@@ -134,6 +148,16 @@ func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	r.EntryIP, r.Port, r.Transport = prev.EntryIP, prev.Port, prev.Transport
 	r.Action, r.Result = prev.Action, prev.Result
 	r.Capacity = prev.Capacity
+	r.Delivery.Requested = prev.Delivery.Requested
+	// Без истории ждём два полных интервала доставки bulk через BBR.
+	if m.current.channel.Receive && r.Delivery.Requested == 0 && peer.Delivery.Delivered >= 256 && c.flows.Snapshot(now, &c.qstats).Bulk > 0 {
+		if m.sample != 0 {
+			r.Delivery.Requested = min(noise.MaxReceiveKbps, max(m.sample, peer.Delivery.Delivered))
+		}
+		m.sample = peer.Delivery.Delivered
+	} else {
+		m.sample = 0
+	}
 	r.Uplink, r.Busy = c.paths.Update(now, xlink.ID{Key: m.home.Key, Conn: m.id}, m.meter.Outgoing, peer)
 	r.Loss = max(r.Loss, peer.Loss)
 	if p := m.current.packets; p != nil {
@@ -206,7 +230,7 @@ func candidates(current, home xlink.Path, list xlink.Directory, now uint64, roun
 func (c *Client) change(ctx context.Context, m *monitor, ready chan<- *prepared) {
 	cfg := c.opt.Conf
 	trust, _ := c.trust.Snapshot()
-	dial := xlink.Dialer{Priv: c.opt.Sec.Priv, Exit: m.home.Key, Trust: trust, SNI: cfg.SNI, Brutal: cfg.BrutalBPS, Control: c.dialControl}
+	dial := xlink.Dialer{Priv: c.opt.Sec.Priv, Exit: m.home.Key, Trust: trust, SNI: cfg.SNI, Brutal: cfg.BrutalBPS, ReceiveKbps: cfg.ReceiveRate(), Control: c.dialControl}
 	forPath := func(p xlink.Path) xlink.Dialer {
 		d := dial
 		live := c.currentCatalog()

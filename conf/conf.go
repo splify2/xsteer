@@ -96,6 +96,8 @@ type Conf struct {
 	TLSCertFile    string // цепочка X.509 хаба (PEM)
 	TLSKeyFile     string // путь к ключу TLS хаба
 	BrutalBPS      uint64
+	ReceiveKbps    uint32
+	History        ReceiveHistory
 	LinkKbps       uint32
 	Trust          provider.Trust
 	Provider       bool
@@ -144,7 +146,7 @@ var refused = []struct{ key, why string }{
 // чтения документации.
 var known = []string{
 	"PrivateKey", "Address", "MTU", "ListenPort", "SNI", "DNS",
-	"Transport", "TLSMode", "TLSName", "TLSCA", "TLSCAFile", "LinkKbps", "TLSCertFile", "TLSKeyFile", "RevokedFile",
+	"Transport", "TLSMode", "TLSName", "TLSCA", "TLSCAFile", "LinkKbps", "ReceiveKbps", "BrutalBPS", "TLSCertFile", "TLSKeyFile", "RevokedFile",
 	"PublicKey", "AllowedIPs", "Endpoint", "PersistentKeepalive",
 }
 
@@ -405,6 +407,12 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 					return nil, nil, fmt.Errorf("TLSKeyFile допускается один раз у хаба")
 				}
 				c.TLSKeyFile = val
+			case ieq(key, "ReceiveKbps"):
+				rate, e := strconv.ParseUint(val, 10, 32)
+				if e != nil || rate > 10_000_000 || role != RoleSpoke {
+					return nil, nil, fmt.Errorf("ReceiveKbps требует 0 (авто) или до 10000000 кбит/с в профиле клиента")
+				}
+				c.ReceiveKbps = uint32(rate)
 			case ieq(key, "LinkKbps"):
 				rate, e := strconv.ParseUint(val, 10, 32)
 				if e != nil || rate == 0 || c.LinkKbps != 0 {
@@ -610,7 +618,7 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 	if err := c.ValidateTLS(role); err != nil {
 		return nil, nil, err
 	}
-	if !c.Provider && (c.LosslessPort != 0 || c.ResolverPort != 0 || c.ServiceDir != "" || c.Transport != "" || c.BrutalBPS != 0 || c.LinkKbps != 0 || len(c.Trust.Chain) > 0 || len(c.Trust.Revoked) > 0) || c.Provider && role == RoleHub && len(c.Trust.Chain) == 0 {
+	if !c.Provider && (c.LosslessPort != 0 || c.ResolverPort != 0 || c.ServiceDir != "" || c.Transport != "" || c.ReceiveKbps != 0 || c.BrutalBPS != 0 || c.LinkKbps != 0 || len(c.Trust.Chain) > 0 || len(c.Trust.Revoked) > 0) || c.Provider && role == RoleHub && len(c.Trust.Chain) == 0 {
 		return nil, nil, provider.ErrCert
 	}
 	if !s.HasPriv {

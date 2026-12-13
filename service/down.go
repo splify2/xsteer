@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/splify2/xsteer/conf"
@@ -51,7 +52,7 @@ func Direct(d xlink.Dialer, p xlink.Path, private bool) Source {
 			return nil, e
 		}
 		stop := context.AfterFunc(ctx, func() { nc.Close() })
-		ch := noise.Channel{Mask: provider.Down, Mode: 2}
+		ch := noise.Channel{Mask: provider.Down, Mode: 2, Receive: true, ReceiveKbps: d.ReceiveKbps}
 		var key [32]byte
 		if private {
 			key = d.Priv
@@ -121,7 +122,7 @@ func Sources(cfg *conf.Conf, sec *conf.Secrets, private bool) ([]Source, error) 
 		if e != nil {
 			return nil, e
 		}
-		d := xlink.Dialer{Carrier: carrier, Exit: n.Key, Trust: trust, SNI: cfg.SNI, Brutal: cfg.BrutalBPS}
+		d := xlink.Dialer{Carrier: carrier, Exit: n.Key, Trust: trust, SNI: cfg.SNI, Brutal: cfg.BrutalBPS, ReceiveKbps: cfg.ReceiveRate()}
 		if private {
 			if n.Key != home.Pub {
 				// Кэш внешнего URL остаётся на выходе. До входа нужен
@@ -155,6 +156,8 @@ func Sources(cfg *conf.Conf, sec *conf.Secrets, private bool) ([]Source, error) 
 }
 
 type Options struct {
+	Measured      func(uint32) // кбит/с в первой многопоточной пробе
+	automatic     bool
 	Jobs          int  // 0 — адаптивно
 	Authenticated bool // использовать удостоверение устройства и составные пути
 	Progress      func(done, total int64)
@@ -168,6 +171,7 @@ func Down(ctx context.Context, c *conf.Conf, k *conf.Secrets, target, out string
 	if e != nil {
 		return e
 	}
+	opt.automatic = c.ReceiveKbps == 0
 	return Fetch(ctx, sources, target, out, opt)
 }
 
@@ -205,9 +209,14 @@ func openSource(ctx context.Context, src Source, id [32]byte, url string) (*Tran
 	}
 	return t, m, nil
 }
-func (t *Transfer) receive(m Manifest, index int, buf []byte, file *os.File) error {
+func (t *Transfer) receive(m Manifest, index int, buf []byte, file *os.File, rate uint32) error {
 	id := uint32(index + 1)
-	if e := t.Write(ChunkOp, id, nil); e != nil {
+	var request []byte
+	if t.Channel.Receive && rate != t.Channel.ReceiveKbps {
+		request = endian.AppendUint32(nil, rate)
+		t.Channel.ReceiveKbps = rate
+	}
+	if e := t.Write(ChunkOp, id, request); e != nil {
 		return e
 	}
 	off, n := m.extent(index)
@@ -389,9 +398,10 @@ func Fetch(ctx context.Context, sources []Source, target, out string, opt Option
 }
 
 type pieceResult struct {
-	index int
-	err   error
-	stats xlink.Counters
+	worker int
+	index  int
+	err    error
+	stats  xlink.Counters
 }
 
 func fetchPieces(ctx context.Context, sources []Source, selected int, initial *Transfer, file *os.File, m Manifest, todo []int, done int64, opt Options) error {
@@ -414,10 +424,13 @@ func fetchPieces(ctx context.Context, sources []Source, selected int, initial *T
 		case <-ctx.Done():
 		}
 	}
+	probe := receiveProbe{started: time.Now()}
+	var width atomic.Uint32
 	active, attempts := 0, 0
 	start := func() {
 		serial := attempts
 		active++
+		width.Store(uint32(active))
 		attempts++
 		wg.Go(func() {
 			t := initial
@@ -443,9 +456,19 @@ func fetchPieces(ctx context.Context, sources []Source, selected int, initial *T
 			}
 			buf, release := borrow(m.Piece)
 			defer release()
+			offer := t.Channel.ReceiveKbps
 			for i := range jobs {
-				e := t.receive(m, i, buf, file)
-				report(pieceResult{i, e, xlink.Stats(t.Conn)})
+				rate := offer
+				if opt.automatic && probe.rate.Load() != 0 {
+					rate = probe.rate.Load()
+				}
+				// Гостевые соединения используют независимые ключи. Для
+				// них долю считает клиент, для устройства это делает хаб.
+				if t.Channel.Mode == 2 {
+					rate /= max(1, width.Load())
+				}
+				e := t.receive(m, i, buf, file, rate)
+				report(pieceResult{serial, i, e, xlink.Stats(t.Conn)})
 				if e != nil {
 					return
 				}
@@ -490,6 +513,7 @@ func fetchPieces(ctx context.Context, sources []Source, selected int, initial *T
 		case r := <-results:
 			if r.err != nil {
 				active--
+				width.Store(uint32(active))
 				lastError = r.err
 				if r.index >= 0 {
 					todo = append(todo, r.index)
@@ -502,6 +526,11 @@ func fetchPieces(ctx context.Context, sources []Source, selected int, initial *T
 			remaining--
 			_, size := m.extent(r.index)
 			done += int64(size)
+			if opt.automatic {
+				if rate := probe.observe(time.Now(), r.worker, size); rate > 0 && opt.Measured != nil {
+					opt.Measured(rate)
+				}
+			}
 			if opt.Progress != nil {
 				opt.Progress(done, m.Size)
 			}

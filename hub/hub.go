@@ -261,6 +261,7 @@ func (h *Hub) slots(i int) *sessionRow {
 }
 
 type Hub struct {
+	downloads   downlinks
 	connections [DeviceSlots]atomic.Int32
 	extra       []sessionRow
 	trust       *conf.TrustStore
@@ -325,6 +326,7 @@ type Hub struct {
 }
 
 type session struct {
+	sender        *downlink
 	out           *qos.Queue
 	classes       bool
 	priorityUntil atomic.Int64
@@ -408,7 +410,8 @@ type session struct {
 	roamNext  int64
 	roamFirst int64
 
-	upPkts, downPkts uint64
+	upPkts   uint64
+	downPkts atomic.Uint64
 
 	// ---- пачки и сборка разрезанных записей ----
 	//

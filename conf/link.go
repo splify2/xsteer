@@ -377,6 +377,9 @@ func render(c *Conf, s *Secrets) (string, error) {
 		if c.TLSCAFile != "" {
 			fmt.Fprintf(&b, "TLSCAFile = %s\n", c.TLSCAFile)
 		}
+		if c.ReceiveKbps > 0 {
+			fmt.Fprintf(&b, "ReceiveKbps = %d\n", c.ReceiveKbps)
+		}
 		if c.LinkKbps > 0 {
 			fmt.Fprintf(&b, "LinkKbps = %d\n", c.LinkKbps)
 		}

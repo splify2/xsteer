@@ -191,6 +191,11 @@ func (proxy *Proxy) Serve(ctx context.Context, s *noise.Session, dir string, key
 		for {
 			k, e := r.Read(buf[:])
 			if k > 0 {
+				if s.Pace != nil {
+					if err := s.Pace(k); err != nil {
+						return err
+					}
+				}
 				if err := s.Write(2, f.ID, buf[:k]); err != nil {
 					return err
 				}

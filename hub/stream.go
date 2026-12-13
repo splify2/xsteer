@@ -390,6 +390,9 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 	if hs.Provider && found >= 0 {
 		hs.ClassFlag = noise.FlagClasses
 	}
+	if hs.Provider {
+		hs.ReceiveFlag = noise.FlagReceive
+	}
 	out, tx, rx, err := hs.ServerWrite(own)
 	if err != nil {
 		return
@@ -416,6 +419,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		h.logf("поток с %s: подтверждение не сошлось", peerAddr)
 		return
 	}
+	var sender *downlink
 	var packets *noise.TunPackets
 	if hs.Provider {
 		ch := noise.Channel{}
@@ -475,6 +479,10 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 				return
 			}
 		}
+		if ch.Mask == provider.Tun || ch.Mask == provider.Down {
+			sender = h.startDownlink(nc, hs.PeerStatic, ch.ReceiveKbps, ch.Receive)
+			defer h.stopDownlink(sender)
+		}
 		if ch.Mask != provider.Tun {
 			key := hs.PeerStatic
 			hs.Wipe()
@@ -500,6 +508,16 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 				}
 				service.ServeZoneAt(sess, upstream, func() xlink.Directory { d, _ := h.directory(h.pathTrust()); return d })
 				return
+			}
+			if sender != nil {
+				sess.SetReceive = sender.request
+				if rp, ok := h.opt.Policy.(interface {
+					WaitFile(context.Context, [32]byte, int) error
+				}); ok && ch.Mode == 0 {
+					fileCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+					defer cancel()
+					sess.Pace = func(n int) error { return rp.WaitFile(fileCtx, key, n) }
+				}
 			}
 			var remote *service.Proxy
 			if found >= 0 && ch.Mode == 0 && ch.Mask == provider.Down {
@@ -536,7 +554,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 
 	s := &session{
 		st: st, nc: nc, tx: tx, rx: rx, phase: phEst, peer: found, connID: connID,
-		handshakeAt: time.Now(), packets: packets,
+		handshakeAt: time.Now(), packets: packets, sender: sender,
 	}
 	s.batchMax.Store(wire.BatchFramesMax)
 	if st.Until != 0 {
@@ -643,7 +661,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		}
 		activate()
 		if meter != nil && len(pt) > 0 && pt[0] == 2 {
-			req, id, serial, e := readReport(pt, s.classes)
+			req, id, serial, e := readReport(pt, s.classes, sender != nil && sender.negotiated)
 			if e != nil || h.replyPath(s, peerKey, meter, req, rel, id, serial) != nil {
 				return
 			}
@@ -679,7 +697,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 }
 
 func (h *Hub) quicListen(ctx context.Context, port int) error {
-	l, e := h.carrier.ListenQUIC(fmt.Sprintf(":%d", port), h.opt.Conf.BrutalBPS)
+	l, e := h.carrier.ListenQUIC(fmt.Sprintf(":%d", port), 0)
 	if e != nil {
 		return e
 	}

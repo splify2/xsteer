@@ -219,7 +219,7 @@ func (c *Client) prepare(ctx context.Context, id int, nc net.Conn, path xlink.Pa
 	tx, rx := hres.tx, hres.rx
 	p := &prepared{nc: nc, st: st, path: path}
 	if hs.Provider {
-		ch := noise.Channel{Mask: 1}
+		ch := noise.Channel{Mask: 1, Receive: true, ReceiveKbps: c.opt.Conf.ReceiveRate()}
 		trust, generation := c.trust.Snapshot()
 		p.stopRevoked = context.AfterFunc(generation, func() { nc.Close() })
 		if hres.peer.Flags&noise.FlagPath != 0 && noise.SupportsPath(trust) {

@@ -12,11 +12,14 @@ import (
 // писатель. Возвращённая нагрузка действительна до следующего чтения.
 type Session struct {
 	Initial bool // подключение по IP только для первичной регистрации
-	S       *wire.Stream
-	Tx, Rx  *Keys
-	Channel Channel
-	Service byte
-	row     []byte
+	// Только для выдачи файлов. Обработчик скорости доступен после Upgrade.
+	SetReceive func(uint32)
+	Pace       func(int) error
+	S          *wire.Stream
+	Tx, Rx     *Keys
+	Channel    Channel
+	Service    byte
+	row        []byte
 }
 
 func (s *Session) Close() { s.Tx.Close(); s.Rx.Close() }

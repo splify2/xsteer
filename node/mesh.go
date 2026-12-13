@@ -262,6 +262,7 @@ const (
 )
 
 type heartbeat struct {
+	Delivery map[string]xlink.Delivery `json:",omitempty"`
 	WantCRL  bool
 	Catalog  uint64
 	Received []string `json:",omitempty"`
@@ -387,6 +388,13 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 			}
 		}
 	}
+	if s.Manager == n.id {
+		for id, v := range req.Delivery {
+			if i, ok := s.index.devices[id]; ok && s.activeDevice(i, m.ID) && v.Valid() {
+				n.recordDelivery(id, v)
+			}
+		}
+	}
 	req.Metrics.Seen = now()
 	req.Metrics.HubUntil = x.Channel.Peer.End
 	n.stats[m.ID] = req.Metrics
@@ -434,6 +442,20 @@ func (n *Node) syncOnce(ctx context.Context) error {
 	req := heartbeat{WantCRL: len(n.crl) < 22 || be.Uint64(n.crl[4:])+60 <= uint64(now()), Revision: s.Revision, Metrics: n.stats[n.id]}
 	req.Metrics.PanelPin = n.tls.pin()
 	n.addReceipts(&req, s)
+	// Измерения реплики нужны только в панели. Они не входят в снимок
+	// сети и не должны вытеснять подтверждения каталога.
+	for id, u := range n.traffic {
+		if now()-u.measured > 6 || u.Delivery.Mode == "" {
+			continue
+		}
+		if req.Delivery == nil {
+			req.Delivery = make(map[string]xlink.Delivery)
+		}
+		req.Delivery[id] = u.Delivery
+		if len(req.Delivery) >= 24 {
+			break
+		}
+	}
 	trust, priv, ca := n.trust(s), n.data.Private, s.TLSCA
 	n.mu.Unlock()
 	start := time.Now()
@@ -449,6 +471,13 @@ func (n *Node) syncOnce(ctx context.Context) error {
 	defer x.Close()
 	nc.SetDeadline(time.Now().Add(90 * time.Second))
 	b, _ := json.Marshal(req)
+	for len(b) > 8000 && len(req.Delivery) > 0 {
+		for id := range req.Delivery {
+			delete(req.Delivery, id)
+			break
+		}
+		b, _ = json.Marshal(req)
+	}
 	if e = x.Write(pull, 0, b); e != nil {
 		return e
 	}

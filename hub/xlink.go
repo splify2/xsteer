@@ -278,6 +278,8 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 	if xlink.Open(session, exit, target.Name) != nil || s.Write(xlink.ReadyOp, 0, nil) != nil {
 		return
 	}
+	sender := h.startDownlink(nc, key, s.Channel.ReceiveKbps, s.Channel.Receive)
+	defer h.stopDownlink(sender)
 	until := time.Unix(int64(min(s.Channel.Until, session.Channel.Until, d.End)), 0)
 	nc.SetDeadline(until)
 	upstream.SetDeadline(until)
@@ -313,17 +315,23 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 	if s.packets != nil {
 		s.packets.Loss.Store(max(req.Loss, r.Loss))
 	}
-	c := h.opt.Conf
 	r.CPU = noise.CipherKbps(s.tx.Kind())
 	r.Limit = h.linkLimit()
-	if _, ok := s.nc.(noise.DatagramConn); ok {
-		r.Limit = xlink.Limit(r.Limit, c.BrutalBPS)
+	if s.sender != nil {
+		if s.sender.negotiated {
+			s.sender.request(req.Delivery.Requested)
+		}
+		r.Delivery = s.sender.snapshot()
+		r.Limit = xlink.Limit(r.Limit, uint64(r.Delivery.Target)*125)
 	}
 	r.Uplink, r.Busy = h.paths.book.Update(now, xlink.ID{Key: key, Conn: s.connID}, m.Outgoing, req)
 	r.Class, r.Confidence, r.Shelf = m.Push(xlink.Sample{Rate: r.Rate, RTT: max(r.RTT, req.RTT), Loss: max(r.Loss, req.Loss)}, r.Capacity, req.Capacity)
 	r.Classes = h.flows.Snapshot(now, &h.qstats)
 	h.paths.local.Update(now, xlink.ID{Key: key, Conn: s.connID}, 0, r)
 	b := r.Encode()
+	if s.sender != nil && s.sender.negotiated {
+		b = r.Delivery.Append(b)
+	}
 	if len(update) != 0 {
 		b = append(b, xlink.Fragment(update, id-1)...)
 	} else if h.opt.Policy == nil && id%15 == 1 {
@@ -332,8 +340,19 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 	}
 	return s.tx.WriteLink(s.st, xlink.ReplyOp, id, b)
 }
-func readReport(b []byte, classes bool) (xlink.Report, uint32, uint64, error) {
+func readReport(b []byte, classes, receive bool) (xlink.Report, uint32, uint64, error) {
 	f, p, e := wire.ParseFrame(b, 2)
+	var request uint32
+	if receive {
+		if len(p) < 4 {
+			return xlink.Report{}, 0, 0, noise.ErrChannel
+		}
+		request = binary.BigEndian.Uint32(p[len(p)-4:])
+		if request > noise.MaxReceiveKbps {
+			return xlink.Report{}, 0, 0, noise.ErrChannel
+		}
+		p = p[:len(p)-4]
+	}
 	r, serial, ok := xlink.DecodeReport(p)
 	if classes {
 		if len(p) == xlink.ReportSize+44+8 {
@@ -345,6 +364,7 @@ func readReport(b []byte, classes bool) (xlink.Report, uint32, uint64, error) {
 	if e != nil || !ok || f.Op != xlink.ReportOp || f.ID == 0 {
 		return r, 0, 0, noise.ErrChannel
 	}
+	r.Delivery.Requested = request
 	return r, f.ID, serial, nil
 }
 

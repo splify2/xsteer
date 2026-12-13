@@ -169,7 +169,10 @@ func servePieces(s *noise.Session, file *os.File, m Manifest) error {
 			return e
 		}
 		if len(b) != 0 {
-			return noise.ErrChannel
+			if f.Op != ChunkOp || !s.Channel.Receive || s.SetReceive == nil || len(b) != 4 || endian.Uint32(b) > noise.MaxReceiveKbps {
+				return noise.ErrChannel
+			}
+			s.SetReceive(endian.Uint32(b))
 		}
 		if f.Op == 4 && f.ID == 0 {
 			return nil

@@ -31,6 +31,15 @@ func (h *Hub) dispatch(d *session, p []byte) {
 		limit = policy.BulkPaths()
 	}
 	d = paths.Select(decision, route.FlowHash(p), limit, nowMS())
+	if d != nil && decision.Class == qos.Fast && d.packets != nil {
+		d.sender.priority()
+		if d.packets.Priority(p) {
+			d.downPkts.Add(1)
+			h.stats.txPkts.Add(1)
+			h.stats.txBytes.Add(uint64(len(p)))
+			return
+		}
+	}
 	if d == nil || !d.out.Push(p, decision) {
 		h.stats.dropped.Add(1)
 	}
@@ -57,7 +66,7 @@ func (h *Hub) transmit(ctx context.Context, s *session, nc net.Conn) {
 				return e
 			}
 		}
-		s.downPkts++
+		s.downPkts.Add(1)
 		h.stats.txPkts.Add(1)
 		h.stats.txBytes.Add(uint64(len(data)))
 		return nil
