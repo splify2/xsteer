@@ -23,9 +23,6 @@ func TestNATRules(t *testing.T) {
 			t.Error(pool)
 		}
 	}
-	if a := systemResolver("# nameserver 1.2.3.4\nnameserver ::1\nnameserver 127.0.0.11 # docker"); a == nil || a.String() != "127.0.0.11:53" {
-		t.Fatal(a)
-	}
 	for _, want := range []string{"create table inet xnode", "10.61.0.0/16", "iifname \"xnode0\" drop", "meta nfproto != ipv4 drop", "ct state established,related", "masquerade", "169.254.0.0/16", "100.64.0.0/10", "172.16.0.0/12"} {
 		if !strings.Contains(b, want) {
 			t.Error(want)

@@ -18,8 +18,9 @@ import (
 )
 
 func (a *app) downloadsPage() d.TabPage {
-	return page("Загрузки", head("Скачать через xdown"),
-		d.LineEdit{AssignTo: &a.source, CueBanner: "Ссылка HTTP(S), xdown:// или SHA-256", MaxLength: 4096},
+	return page("Загрузки", head("Скачать файл через xdown"),
+		d.TextLabel{MinSize: d.Size{Width: 420}, Text: "Вставьте ссылку или SHA-256 от отправителя. Чтобы продолжить загрузку после перезапуска, выберите тот же путь."},
+		d.LineEdit{AssignTo: &a.source, Accessibility: accessible("Ссылка или SHA-256 файла"), CueBanner: "Ссылка HTTP(S), xdown:// или SHA-256", MaxLength: 4096},
 		row(button("Скачать", func() { a.download(false) }), button("Продолжить", func() { a.download(true) }), d.HSpacer{}),
 		d.ProgressBar{AssignTo: &a.bar, MaxValue: 100},
 		d.Label{AssignTo: &a.speed, Text: "При паузе проверенные части сохраняются рядом с файлом."}, d.VSpacer{})
@@ -31,8 +32,14 @@ func (a *app) download(resume bool) {
 		return
 	}
 	src := strings.TrimSpace(a.source.Text())
-	if src == "" {
+	if a.cancel != nil || src == "" {
 		return
+	}
+	if !service.External(src) {
+		if _, e := desktop.ObjectID(strings.TrimPrefix(src, "xdown://")); e != nil {
+			a.warn(e)
+			return
+		}
 	}
 	if !resume || a.downSrc != src || a.downFile == "" {
 		dialog := walk.FileDialog{Title: "Сохранить в новый файл", FilePath: "download", Filter: "Все файлы|*.*"}

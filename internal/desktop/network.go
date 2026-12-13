@@ -124,7 +124,7 @@ func (p Profile) Enroll(ctx context.Context) (Profile, error) {
 		if !a.Addr().IsGlobalUnicast() || a.Bits() == 0 {
 			return p, errors.New("недопустимый адрес или префикс устройства")
 		}
-		if p.Policy.Routes == "" && len(p.Policy.Apps) == 0 {
+		if !p.Policy.Full && p.Policy.Routes == "" && len(p.Policy.Apps) == 0 {
 			p.Policy.Routes = a.Masked().String()
 		}
 		p.AwaitingAddress = false
@@ -189,7 +189,7 @@ func (p Profile) Down(ctx context.Context, target, path string, opt service.Opti
 
 func (p Profile) TunnelConfig() (*conf.Conf, *conf.Secrets, error) {
 	if p.AwaitingAddress {
-		return nil, nil, errors.New("сначала завершите регистрацию в разделе «Доступ»")
+		return nil, nil, errors.New("сначала дождитесь одобрения устройства")
 	}
 	if _, e := p.Policy.Prefixes(); e != nil {
 		return nil, nil, e
@@ -203,8 +203,21 @@ func (p Profile) TunnelConfig() (*conf.Conf, *conf.Secrets, error) {
 		return nil, nil, errors.New("для прозрачного режима нужен xsteer 2 с xdns. Выберите SOCKS5")
 	}
 	if c.Provider {
-		if _, e = c.Trust.Local(s.Priv, false, provider.Tun|provider.DNS, uint64(time.Now().Unix())); e != nil {
-			s.Wipe()
+		now := uint64(time.Now().Unix())
+		if _, e = c.Trust.Local(s.Priv, false, provider.Tun|provider.DNS, now); e != nil {
+			defer s.Wipe()
+			if _, tunErr := c.Trust.Local(s.Priv, false, provider.Tun, now); tunErr == nil {
+				return nil, nil, ErrNoDNS
+			}
+			if chain, err := provider.ParseChain(c.Trust.Chain); err == nil {
+				// Устройство выпущено позднее CA. Проверяем подпись и права
+				// на начало срока только для выбора сообщения об ошибке.
+				if start := chain[len(chain)-1].Start; start > now {
+					if _, err := c.Trust.Local(s.Priv, false, provider.Tun|provider.DNS, start); err == nil {
+						return nil, nil, ErrClock
+					}
+				}
+			}
 			return nil, nil, errors.New("проверьте срок, отзыв и права xtun и xdns у сертификата")
 		}
 	}

@@ -18,7 +18,9 @@
 Вторая реализация того же протокола; первая — на C, в ядре
 [steer](https://github.com/splify2/steer) (`src/proto/xsteer/`), который едет на роутеры OpenWrt.
 
-Готовая [нода в контейнере с панелью и приглашениями](docs/node.md).
+[Нода с панелью и приглашениями](docs/node.md) поставляется в контейнере
+для Linux amd64 и arm64. В распакованном комплекте выполните `sudo ./install.sh`.
+Для второй ноды используйте `sudo ./install.sh --join -`.
 Команды `xsteer bootstrap` и `xsteer link` принимают и выпускают ссылки `xs2://` для xsteer 2.
 
 Для новых сетей см. [xsteer 2 и развёртывание CA](docs/protocol.md). Корень
@@ -464,10 +466,6 @@ sudo install -m 755 contrib/xs-quick /usr/local/sbin/xs-quick
 sudo xs-quick add home < xsteer-home.link   # ссылка или конфигурация от хаба
 sudo xs-quick up home                       # /etc/xsteer/home.conf или .link
 sudo systemctl enable --now xs-quick@home
-
-# хаб на сервере: вопросы, юнит, masquerade, меню выдачи пиров и QR для телефона
-curl -fsSLO https://raw.githubusercontent.com/splify2/xsteer/main/server/xs-install.sh
-sudo bash xs-install.sh
 
 # проверить конфигурацию, ничего не поднимая
 xsteer check /etc/xsteer/hub.conf

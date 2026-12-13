@@ -3,6 +3,9 @@ package node
 import (
 	"bytes"
 	"context"
+	"errors"
+	"net/http"
+	"net/url"
 	"testing"
 
 	"github.com/skip2/go-qrcode"
@@ -35,6 +38,12 @@ func TestImportDesktop(t *testing.T) {
 		if e != nil || len(p.Nodes) != 1 || p.AwaitingAddress || p.Name != g.Label || dial([]byte(p.Config), provider.Link) != nil {
 			t.Fatal("приём bootstrap", e)
 		}
+		if !p.AutoNode || p.PreferredKey != p.Nodes[p.Selected].Key || invite.MayNeedPIN(text) != (pin != "") {
+			t.Fatal("автовыбор ноды или PIN")
+		}
+		if _, _, e := p.TunnelConfig(); !errors.Is(e, desktop.ErrNoDNS) {
+			t.Fatal("нет отдельной ошибки об отсутствии xdns", e)
+		}
 		move, e := invite.Seal(invite.Device, []byte(p.Config), pin)
 		if e != nil {
 			t.Fatal(e)
@@ -53,6 +62,7 @@ func TestImportDesktop(t *testing.T) {
 		}
 	}
 	g.Role = "request"
+	g.Full = true
 	link, e := a.issue(g, "", "")
 	if e != nil {
 		t.Fatal(e)
@@ -60,5 +70,27 @@ func TestImportDesktop(t *testing.T) {
 	p, e := desktop.Import(context.Background(), link, "", nil)
 	if e != nil || !p.AwaitingAddress || len(p.Config) == 0 {
 		t.Fatal("заявка", e)
+	}
+
+	_, sec, e := p.Open()
+	if e != nil {
+		t.Fatal(e)
+	}
+	key := desktop.Public(sec)
+	sec.Wipe()
+	if _, e = a.web.action("approve", "", &http.Request{PostForm: url.Values{"id": {id(key)}}}); e != nil {
+		t.Fatal(e)
+	}
+	next, e := p.Enroll(t.Context())
+	if e != nil || next.AwaitingAddress || !next.Policy.Full || !next.Policy.Kill {
+		t.Fatal("потеря маршрута после одобрения", e)
+	}
+	_, sec, e = next.TunnelConfig()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer sec.Wipe()
+	if desktop.Public(sec) != key {
+		t.Fatal("сменился ключ устройства")
 	}
 }

@@ -489,7 +489,7 @@ func (n *Node) promote(target, source string) error {
 func (n *Node) hubOptions() hub.Options {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	c := &conf.Conf{Provider: true, GetCertificate: n.certificate, Trust: n.trust(&n.data.Network), ListenPort: n.cfg.Hub, ServiceDir: n.path("objects"), Transport: "auto", Addr: be.Uint32(n.data.Network.Pool.Addr().AsSlice()) + 1, AddrPlen: n.data.Network.Pool.Bits(), ResolverPort: n.cfg.Resolver, LosslessPort: n.cfg.Lossless}
+	c := &conf.Conf{Provider: true, GetCertificate: n.certificate, Trust: n.trust(&n.data.Network), ListenPort: n.cfg.Hub, ServiceDir: n.path("objects"), Transport: "auto", Addr: be.Uint32(n.data.Network.Pool.Addr().AsSlice()) + 1, AddrPlen: n.data.Network.Pool.Bits(), ResolverPort: max(n.cfg.Resolver, 0), LosslessPort: n.cfg.Lossless}
 	c.DSCP = map[string]byte{"EF": 46, "AF41": 34}[n.cfg.DSCP]
 	// Слот не переиспользуется, пока могут жить прежние сессии.
 	if addr := n.data.Network.member(n.id).Tunnel; addr != [4]byte{} {
@@ -499,12 +499,7 @@ func (n *Node) hubOptions() hub.Options {
 	for i := range n.data.Network.capacity() {
 		c.Peers = append(c.Peers, conf.Peer{Allowed: []conf.Allowed{{Net: n.data.Network.address(i), Mask: 0xffffffff, Plen: 32}}})
 	}
-	var resolver *net.UDPAddr
-	if n.cfg.Egress == "nat" && n.cfg.Resolver == 0 {
-		raw, _ := os.ReadFile("/etc/resolv.conf")
-		resolver = systemResolver(string(raw))
-	}
-	return hub.Options{SetupQueue: n.setupQueue, Conf: c, Resolver: resolver, PeerCA: n.data.Network.TLSCA, Sec: &conf.Secrets{Priv: n.data.Private, HasPriv: true}, Device: tunName, NoTUN: n.cfg.Egress != "nat" && !n.cfg.TUN, Policy: n, Logf: func(string, ...any) {}}
+	return hub.Options{SetupQueue: n.setupQueue, Conf: c, PeerCA: n.data.Network.TLSCA, Sec: &conf.Secrets{Priv: n.data.Private, HasPriv: true}, Device: tunName, NoTUN: n.cfg.Egress != "nat" && !n.cfg.TUN, Policy: n, Logf: func(string, ...any) {}}
 }
 func server(h http.Handler) *http.Server {
 	return &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384, ErrorLog: log.New(io.Discard, "", 0)}
@@ -524,7 +519,7 @@ func (n *Node) Run(ctx context.Context) error {
 			}
 		}()
 	}
-	failures := make(chan error, 4)
+	failures := make(chan error, 6)
 	https := server(n.web)
 	https.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: n.tls.get}
 	listen, e := net.Listen("tcp", ":"+strconv.Itoa(n.cfg.HTTPS))
@@ -547,6 +542,16 @@ func (n *Node) Run(ctx context.Context) error {
 	go n.renewTLS(ctx)
 	go n.connectRouter(ctx)
 	opt := n.hubOptions()
+	if n.cfg.Resolver == builtinResolver {
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return err
+		}
+		opt.Resolver = conn.LocalAddr().(*net.UDPAddr)
+		done := make(chan struct{})
+		go func() { defer close(done); failures <- newForwarder().serve(ctx, conn) }()
+		defer func() { cancel(); conn.Close(); <-done }()
+	}
 	opt.ListenerFailed = func(e error) {
 		select {
 		case failures <- e:
@@ -581,7 +586,7 @@ func (n *Node) Run(ctx context.Context) error {
 	}
 }
 func LoadConfig(dir string) (Config, error) {
-	c := Config{Dir: dir, HTTPS: 443, Hub: 8443, HTTP: 80, Directory: "https://acme-v02.api.letsencrypt.org/directory"}
+	c := Config{Dir: dir, Resolver: builtinResolver, HTTPS: 443, Hub: 8443, HTTP: 80, Directory: "https://acme-v02.api.letsencrypt.org/directory"}
 	if b, e := os.ReadFile(filepath.Join(dir, "config.json")); e == nil {
 		if json.Unmarshal(b, &c) != nil {
 			return c, errors.New("ошибка config.json")
@@ -603,12 +608,19 @@ func LoadConfig(dir string) (Config, error) {
 	}
 	for name, v := range map[string]*int{"HTTP": &c.HTTP, "HTTPS": &c.HTTPS, "HUB": &c.Hub, "RESOLVER": &c.Resolver, "LOSSLESS": &c.Lossless} {
 		if b := os.Getenv("XNODE_" + name); b != "" {
+			if name == "RESOLVER" && b == "dot" {
+				c.Resolver = builtinResolver
+				continue
+			}
 			p, e := strconv.ParseUint(b, 10, 16)
 			if e != nil {
 				return c, fmt.Errorf("неверный порт %s", name)
 			}
 			*v = int(p)
 		}
+	}
+	if c.Resolver < builtinResolver || c.Resolver > 65535 {
+		return c, errors.New("неверный XNODE_RESOLVER")
 	}
 	return c, nil
 }

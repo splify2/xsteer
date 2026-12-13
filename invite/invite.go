@@ -132,14 +132,38 @@ func seal(header [48]byte, kind byte, b []byte, pin string) (string, error) {
 	return Prefix + base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
-func Open(link, pin string) (byte, []byte, error) {
+func envelope(link string) ([]byte, error) {
 	if !strings.HasPrefix(link, Prefix) || len(link) > MaxLength || strings.ContainsAny(link, "\r\n") {
-		return 0, nil, ErrLink
+		return nil, ErrLink
 	}
 	raw, e := base64.RawURLEncoding.Strict().DecodeString(link[len(Prefix):])
 	if e != nil || (len(raw) != 64+small && len(raw) != 64+named && len(raw) != 64+extended && len(raw) != 64+large) {
-		return 0, nil, ErrLink
+		return nil, ErrLink
 	}
+	return raw, nil
+}
+
+// MayNeedPIN не обращается к сети. В xs2 нет открытого флага PIN.
+// Повреждение шифротекста допустимой длины даёт такой же отказ GCM.
+func MayNeedPIN(link string) bool {
+	raw, err := envelope(link)
+	if err != nil {
+		return false
+	}
+	_, body, err := open(raw, "")
+	clear(body)
+	return err != nil
+}
+
+func Open(link, pin string) (byte, []byte, error) {
+	raw, err := envelope(link)
+	if err != nil {
+		return 0, nil, err
+	}
+	return open(raw, pin)
+}
+
+func open(raw []byte, pin string) (byte, []byte, error) {
 	a, e := aead(raw[:48], pin)
 	if e != nil {
 		return 0, nil, e

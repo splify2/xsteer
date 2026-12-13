@@ -1,29 +1,37 @@
 services:
   xnode:
-    image: xsteer-node:local
-    build: .
-    environment:
-      XNODE_IP: ${XNODE_IP:?Укажите публичный IPv4}
-      XNODE_POOL: ${XNODE_POOL:-}
-      XNODE_RESOLVER: ${XNODE_RESOLVER:-0}
-      XNODE_EGRESS: ${XNODE_EGRESS:-}
-      XNODE_DOMAIN: ${XNODE_DOMAIN:-}
-      XNODE_INTERNAL4: ${XNODE_INTERNAL4:-}
-      XNODE_INTERNAL6: ${XNODE_INTERNAL6:-}
-    ports:
-      - "80:80/tcp"
-      - "443:443/tcp"
-      - "8443:8443/tcp"
-      - "8443:8443/udp"
-    volumes:
-      - xnode:/data
-    read_only: true
+    image: ${XNODE_IMAGE:-xsteer-node:local}
+    network_mode: host
+    user: "0:0"
     cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE, NET_ADMIN]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    read_only: true
     security_opt:
       - no-new-privileges:true
-    sysctls:
-      net.ipv4.ip_unprivileged_port_start: 0
+    environment:
+      XNODE_IP: ${XNODE_IP:?Укажите публичный IPv4}
+      XNODE_DOMAIN: ${XNODE_DOMAIN:-}
+      XNODE_POOL: ${XNODE_POOL:-}
+      XNODE_EGRESS: ${XNODE_EGRESS:-nat}
+      XNODE_RESOLVER: ${XNODE_RESOLVER:-dot}
+      XNODE_DSCP: ${XNODE_DSCP:-}
+      XNODE_QUEUE: ${XNODE_QUEUE:-}
+      XNODE_BULK_PATHS: ${XNODE_BULK_PATHS:-}
+      XNODE_UPDATE_KEY: ${XNODE_UPDATE_KEY:-}
+      XNODE_DIRECTORY: ${XNODE_DIRECTORY:-}
+      XNODE_INTERNAL4: ${XNODE_INTERNAL4:-}
+      XNODE_INTERNAL6: ${XNODE_INTERNAL6:-}
+    volumes:
+      - xnode:/data
     restart: unless-stopped
-    stop_grace_period: 15s
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "/xnode", "healthcheck"]
+      interval: 10s
+      timeout: 4s
+      start_period: 20s
+      retries: 3
 volumes:
   xnode:
