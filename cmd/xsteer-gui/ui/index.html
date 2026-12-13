@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:">
+<title>xsteer</title>
+<link rel="stylesheet" href="steerui.css">
+<link rel="stylesheet" href="xsteer.css">
+</head>
+<body class="sr">
+<div class="sr-root an-backdrop">
+  <aside class="sr-rail an-glass-chrome" id="rail">
+    <div class="sr-brand">
+      <img class="sr-logo" src="logo.png" alt="" width="34" height="34">
+      <div><div class="sr-brand-name">xsteer</div><div class="sr-brand-ver" id="ver"></div></div>
+    </div>
+    <nav class="sr-nav" aria-label="Разделы" id="nav"></nav>
+    <div class="sr-rail-foot">
+      <div class="sr-core"><span class="sr-dot" id="core-dot"></span><span id="core-text">отключено</span></div>
+    </div>
+  </aside>
+
+  <main class="sr-main">
+    <div class="sr-callout bad xs-notice" id="notice" hidden>
+      <span id="notice-text"></span>
+      <button type="button" class="sr-btn sm ghost" id="notice-more">Подробнее</button>
+      <button type="button" class="sr-btn sm ghost" id="notice-close">Закрыть</button>
+    </div>
+
+    <!-- Первый запуск -->
+    <section class="xs-view" id="view-join" hidden>
+      <div class="sr-install">
+        <img class="sr-logo" src="logo.png" alt="" width="48" height="48">
+        <h2>Подключение к сети</h2>
+        <p>Вставьте ссылку-приглашение от администратора или откройте картинку с QR-кодом</p>
+        <div class="sr-form xs-join">
+          <label class="sr-field"><span>Ссылка</span><textarea id="join-link" rows="3" spellcheck="false" placeholder="xs2://…"></textarea></label>
+          <label class="sr-field" id="join-pin-row" hidden><span>PIN</span><input id="join-pin" inputmode="numeric" autocomplete="off"><small>Администратор передал его отдельно от ссылки</small></label>
+          <div class="xs-actions">
+            <button type="button" class="sr-btn primary" id="join-go">Подключиться</button>
+            <button type="button" class="sr-btn" id="join-qr">Открыть QR</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Подключение -->
+    <section class="xs-view" id="view-home">
+      <div class="sr-page-head">
+        <div><h1 class="sr-page-title" id="state-text">Отключено</h1><p class="sr-page-sub" id="state-sub"></p></div>
+        <button type="button" class="sr-btn primary xs-connect" id="connect">Подключить</button>
+      </div>
+
+      <section class="sr-block an-glass xs-route" id="route" data-state="off">
+        <div class="xs-path" aria-hidden="true">
+          <div class="xs-stop"><span class="xs-node"></span><span class="xs-stop-name">Этот ПК</span></div>
+          <div class="xs-line"></div>
+          <div class="xs-stop xs-relay" id="relay" hidden><span class="xs-node"></span><span class="xs-stop-name" id="relay-name"></span></div>
+          <div class="xs-line" id="relay-line" hidden></div>
+          <div class="xs-stop xs-end"><span class="xs-node"></span><span class="xs-stop-name"><span class="sr-flag" id="node-flag"></span><span id="node-name">Автоматически</span></span></div>
+        </div>
+        <p class="sr-small sr-sec" id="reroute" hidden></p>
+        <div class="xs-figures">
+          <div class="sr-kv"><span>Задержка</span><b id="rtt">—</b></div>
+          <div class="sr-kv"><span>Приём</span><b id="rx">—</b></div>
+          <div class="sr-kv"><span>Отправка</span><b id="tx">—</b></div>
+        </div>
+      </section>
+
+      <section class="sr-block an-glass">
+        <div class="sr-block-head"><h2 class="sr-block-title">Сервер<span class="sr-count" id="servers-count"></span></h2></div>
+        <div class="sr-pick" id="servers" role="listbox" aria-label="Сервер"></div>
+      </section>
+    </section>
+
+    <!-- Приложения -->
+    <section class="xs-view" id="view-apps" hidden>
+      <div class="sr-page-head"><div><h1 class="sr-page-title">Приложения</h1><p class="sr-page-sub" id="mode-hint"></p></div></div>
+      <section class="sr-block an-glass">
+        <div class="sr-seg full" role="group" aria-label="Что идёт через VPN" id="mode">
+          <button type="button" data-mode="all">Весь компьютер</button>
+          <button type="button" data-mode="only">Только выбранные</button>
+          <button type="button" data-mode="except">Кроме выбранных</button>
+        </div>
+      </section>
+      <section class="sr-block an-glass" id="apps-block">
+        <div class="sr-block-head">
+          <h2 class="sr-block-title">Программы<span class="sr-count" id="apps-count"></span></h2>
+          <button type="button" class="sr-btn sm" id="apps-add">Добавить программу</button>
+        </div>
+        <div class="xs-tools">
+          <div class="sr-search"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M11 3a8 8 0 1 0 0 16 8 8 0 0 0 0-16Zm10 18-4.35-4.35"/></svg><input type="search" id="apps-search" placeholder="Поиск" aria-label="Поиск программ"></div>
+          <div class="sr-row-label xs-sys"><button type="button" role="switch" class="sr-switch" id="apps-system" aria-checked="false" aria-label="Показывать системные"></button><span>Системные</span></div>
+        </div>
+        <div class="sr-pick" id="apps"></div>
+      </section>
+    </section>
+
+    <!-- Загрузки -->
+    <section class="xs-view" id="view-down" hidden>
+      <div class="sr-page-head"><div><h1 class="sr-page-title">Загрузки</h1><p class="sr-page-sub">Файл приходит по нескольким соединениям сразу и проверяется по контрольной сумме. Прерванная загрузка продолжается с того же места</p></div></div>
+      <section class="sr-block an-glass">
+        <div class="sr-row">
+          <div class="sr-row-label">Обновления<small id="update-text"></small></div>
+          <button type="button" class="sr-btn" id="update-check">Проверить</button>
+        </div>
+      </section>
+      <section class="sr-block an-glass">
+        <div class="sr-block-head"><h2 class="sr-block-title">Скачать через xdown</h2></div>
+        <div class="xs-down-form">
+          <input id="down-src" class="sr-mono" spellcheck="false" placeholder="SHA-256 или ссылка https://" aria-label="Что скачать">
+          <button type="button" class="sr-btn primary" id="down-go">Скачать</button>
+        </div>
+        <div class="xs-downloads" id="downloads"></div>
+      </section>
+    </section>
+
+    <!-- Настройки -->
+    <section class="xs-view" id="view-more" hidden>
+      <div class="sr-page-head"><div><h1 class="sr-page-title">Настройки</h1></div></div>
+      <section class="sr-block an-glass">
+        <div class="sr-block-head"><h2 class="sr-block-title">Защита</h2></div>
+        <div class="sr-row"><div class="sr-row-label">Не выпускать трафик без VPN<small>Если связь с нодой пропала, интернет блокируется, пока она не вернётся</small></div><button type="button" role="switch" class="sr-switch" data-opt="kill" aria-label="Не выпускать трафик без VPN"></button></div>
+        <div class="sr-row"><div class="sr-row-label">Блокировать IPv6<small>Сеть xsteer пока передаёт только IPv4</small></div><button type="button" role="switch" class="sr-switch" data-opt="v6" aria-label="Блокировать IPv6"></button></div>
+        <div class="sr-row"><div class="sr-row-label">Запускать вместе с Windows</div><button type="button" role="switch" class="sr-switch" data-opt="autostart" aria-label="Запускать вместе с Windows"></button></div>
+      </section>
+      <section class="sr-block an-glass">
+        <div class="sr-block-head"><h2 class="sr-block-title">Скорость</h2></div>
+        <div class="sr-row"><div class="sr-row-label">Скорость приёма<small>По ней нода подбирает темп отправки к вам</small></div>
+          <select id="opt-rate" class="xs-select"><option value="0">Автоматически</option><option value="50">50 Мбит/с</option><option value="100">100 Мбит/с</option><option value="300">300 Мбит/с</option><option value="1000">1 Гбит/с</option></select></div>
+        <div class="sr-row"><div class="sr-row-label">Транспорт</div>
+          <select id="opt-transport" class="xs-select"><option value="auto">Автоматически</option><option value="quic">QUIC</option><option value="tcp">TCP</option></select></div>
+      </section>
+      <section class="sr-block an-glass">
+        <div class="sr-block-head"><h2 class="sr-block-title">Профиль</h2><button type="button" class="sr-btn sm" id="prof-new">Другая сеть</button></div>
+        <div class="sr-kv"><span>Сеть</span><b id="prof-name">—</b></div>
+        <div class="sr-kv"><span>Устройство</span><b id="prof-device">—</b></div>
+        <div class="sr-kv"><span>Доступ до</span><b id="prof-until">—</b></div>
+      </section>
+      <section class="sr-block an-glass">
+        <div class="sr-block-head"><h2 class="sr-block-title">Журнал</h2><button type="button" class="sr-btn sm ghost" id="log-copy">Скопировать</button></div>
+        <pre class="sr-mono xs-log" id="log"></pre>
+      </section>
+      <p class="sr-small sr-muted xs-about">Флаги Twemoji © Twitter, Inc. и авторы, CC BY 4.0. Шрифты Onest и JetBrains Mono, OFL</p>
+    </section>
+  </main>
+  <nav class="sr-tabbar" id="tabbar" aria-label="Разделы"></nav>
+</div>
+<script src="bridge.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
