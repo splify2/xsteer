@@ -246,8 +246,11 @@ func (n *Node) signTLSRequest(s Network, msg []byte) []byte {
 	return b
 }
 func (n *Node) refreshTLS(s *Network, names []string) error {
-	if !xlink.ValidSNI(names) || len(s.Members) > 1 && !slices.Contains(names, s.SNI[0]) {
+	if !xlink.ValidSNI(names) {
 		return denied
+	}
+	if len(s.Members) > 1 && !slices.Contains(names, s.SNI[0]) {
+		return userError("Оставьте в списке «" + s.SNI[0] + "»: с этим именем работают уже выданные устройства и серверы. Новые имена добавьте рядом через пробел")
 	}
 	if s.Main == n.id {
 		k, err := n.root()

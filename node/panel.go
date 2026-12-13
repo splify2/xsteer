@@ -8,6 +8,7 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -25,6 +26,7 @@ import (
 	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
+	"github.com/splify2/xsteer/xlink"
 )
 
 //go:embed panel.html
@@ -229,7 +231,12 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		link, e := p.action(op, src, r)
 		if e != nil {
 			w.WriteHeader(400)
-			p.render(w, true, csrf, "Операция отклонена. Проверьте права, параметры и доступность корня.", "", nil)
+			msg := "Операция отклонена. Проверьте права, параметры и доступность корня."
+			var ue userError
+			if errors.As(e, &ue) {
+				msg = string(ue)
+			}
+			p.render(w, true, csrf, msg, "", nil)
 			return
 		}
 		if link != "" {
@@ -237,7 +244,20 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	target := "/"
+	switch op {
+	case "directory", "transfer", "promote":
+		target += "#nodes"
+	case "sni", "classes":
+		target += "#settings"
+	case "publish", "update", "replicate", "remove":
+		target += "#down"
+	case "rotate", "rotate-root", "main":
+		target += "#expert"
+	case "revoke", "ban", "egress", "approve":
+		target += "#devices"
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 func number(s string) int { n, _ := strconv.Atoi(s); return n }
 func (p *panel) action(op, src string, r *http.Request) (string, error) {
@@ -248,7 +268,19 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 		return "", n.promote(key, src)
 	}
 	if op == "sni" {
-		names := strings.Fields(strings.ToLower(f("names")))
+		names := strings.FieldsFunc(strings.ToLower(f("names")), func(r rune) bool { return r == ' ' || r == ',' || r == ';' || r == '\n' || r == '\t' || r == '\r' })
+		for i, v := range names {
+			v = strings.TrimPrefix(strings.TrimPrefix(v, "https://"), "http://")
+			names[i] = strings.TrimSuffix(v, "/")
+		}
+		for _, v := range names {
+			if !xlink.ValidSNI([]string{v}) {
+				return "", userError("«" + v + "» не подходит: нужен домен или IP без https://, порта и окончания .xst")
+			}
+		}
+		if !xlink.ValidSNI(names) {
+			return "", userError("Список пуст, слишком длинный или с повторами")
+		}
 		return "", n.change("администратор", "Обновление SNI", src, func(s *Network) error {
 			return n.refreshTLS(s, names)
 		})
@@ -274,15 +306,21 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 		var rules []qos.Rule
 		for _, line := range strings.Fields(f("rules")) {
 			r, ok := qos.ParseRule(line)
-			if !ok || len(rules) >= 64 {
-				return "", denied
+			if !ok {
+				return "", userError("Проверьте правило «" + line + "». Укажите протокол, порт и класс через /, например udp/27015/xlossless")
+			}
+			if len(rules) >= 64 {
+				return "", userError("Можно задать до 64 правил. Удалите лишние строки")
 			}
 			rules = append(rules, r)
 		}
 		return "", n.change("администратор", "Классы xtun", src, func(s *Network) error { s.Traffic = rules; return nil })
 	}
 	if op == "replicate" {
-		return "", n.replicate(key, f("node"), src)
+		if err := n.replicate(key, f("node"), src); err != nil {
+			return "", userError("Не удалось скопировать файл. Проверьте связь со вторым сервером и ключ проверки обновлений на нём")
+		}
+		return "", nil
 	}
 	actions := map[string]string{"update": "Публикация обновления", "rotate-root": "Смена корня", "directory": "Изменение каталога", "egress": "Изменение выхода", "revoke": "Отзыв токена", "ban": "Отзыв устройства", "approve": "Одобрение заявки", "transfer": "Передача управления", "rotate": "Ротация издателя", "main": "Назначение главной ноды", "publish": "Публикация xdown", "remove": "Удаление публикации"}
 	if actions[op] == "" || len(key) > 64 || strings.Trim(key, "0123456789abcdef") != "" {
@@ -294,11 +332,23 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 			m := s.member(key)
 			port, e := strconv.ParseUint(f("port"), 10, 16)
 			limit, err := strconv.ParseUint(f("link"), 10, 32)
-			if m == nil || e != nil || err != nil || port == 0 {
-				return denied
+			if m == nil {
+				return userError("Сервер уже удалён из сети. Обновите страницу")
+			}
+			if e != nil || port == 0 {
+				return userError("Укажите внешний порт от 1 до 65535")
+			}
+			if err != nil {
+				return userError("Введите скорость целым числом в кбит/с. Для автоматического замера укажите 0")
 			}
 			m.Port, m.Override, m.Disabled = uint16(port), uint32(limit), f("disabled") == "yes"
-			return n.publishDirectory(s)
+			if !slices.ContainsFunc(s.Members, func(v Member) bool { return !v.Disabled }) {
+				return userError("Оставьте в каталоге хотя бы один сервер, чтобы устройства могли подключаться")
+			}
+			if err := n.publishDirectory(s); err != nil {
+				return userError("Не удалось подписать каталог. Проверьте связь с главным сервером и доступ к корневому ключу")
+			}
+			return nil
 		case "egress":
 			i, ok := s.index.devices[key]
 			limit, err := strconv.ParseUint(f("kbps"), 10, 32)
@@ -334,7 +384,13 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 			if f("confirm") != "yes" || key != n.id {
 				return denied
 			}
-			return n.rotateRoot(s)
+			if s.cross() != nil {
+				return userError("Ещё идёт переход на новый корневой ключ. Дождитесь окончания семи дней")
+			}
+			if err := n.rotateRoot(s); err != nil {
+				return userError("Не удалось сменить корневой ключ. Проверьте доступность главного сервера, ключа и сроки сертификатов")
+			}
+			return nil
 		case "rotate":
 			if f("confirm") != "yes" {
 				return denied
@@ -373,16 +429,28 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 				return e
 			}
 			if op == "update" {
+				if n.cfg.UpdateKey == "" {
+					return userError("На сервере не задан открытый ключ издателя. Добавьте XNODE_UPDATE_KEY в настройки сервера")
+				}
 				mf, _, e := r.FormFile("manifest")
 				if e != nil {
-					return e
+					return userError("Выберите подписанный файл с описанием обновления")
 				}
 				defer mf.Close()
 				raw, e := io.ReadAll(io.LimitReader(mf, 8169))
 				if e != nil {
 					return e
 				}
-				return service.PublishUpdate(n.path("objects"), tmp.Name(), raw, n.cfg.UpdateKey)
+				e = service.PublishUpdate(n.path("objects"), tmp.Name(), raw, n.cfg.UpdateKey)
+				switch {
+				case errors.Is(e, service.ErrVersion):
+					return userError("На сервере уже есть такая версия с другим файлом или более новая версия")
+				case errors.Is(e, service.ErrDigest):
+					return userError("Файл не совпадает с подписанным описанием. Проверьте, что выбрали одну и ту же сборку")
+				case e != nil:
+					return userError("Не удалось опубликовать обновление. Проверьте подпись, открытый ключ издателя и файлы сборки")
+				}
+				return nil
 			}
 			_, e = service.Publish(n.path("objects"), tmp.Name())
 			return e
@@ -451,6 +519,18 @@ var page = template.Must(template.New("panel").Funcs(template.FuncMap{
 	"date":     func(t int64) string { return time.Unix(t, 0).UTC().Format("02.01.2006 15:04") },
 	"online":   func(t int64) bool { return now()-t < 12 },
 	"hex":      func(k Key) string { return hex.EncodeToString(k[:]) },
+	"size": func(b uint64) string {
+		const unit = 1024
+		if b < unit {
+			return strconv.FormatUint(b, 10) + " Б"
+		}
+		f, i := float64(b), 0
+		for f >= unit && i < 4 {
+			f /= unit
+			i++
+		}
+		return strconv.FormatFloat(f, 'f', 1, 64) + " " + []string{"Б", "КБ", "МБ", "ГБ", "ТБ"}[i]
+	},
 	"expiry": func(b []byte) int64 {
 		chain, err := provider.ParseChain(b)
 		if err != nil || len(chain) == 0 {

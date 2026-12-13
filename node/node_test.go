@@ -349,6 +349,8 @@ func TestJoin(t *testing.T) {
 	if e = a.replicate(fmt.Sprintf("%x", hash), b.id, ""); e != nil {
 		t.Fatal("реплика", e)
 	}
+	checkPanelTabs(t, a, true)
+	checkPanelTabs(t, b, false)
 	if data, e := os.ReadFile(b.path(fmt.Sprintf("objects/%x.pub", hash))); e != nil || string(data) != "hello" {
 		t.Fatal(e)
 	}
