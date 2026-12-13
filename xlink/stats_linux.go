@@ -22,7 +22,7 @@ func tcpStats(nc net.Conn) (r Counters) {
 	raw.Control(func(fd uintptr) {
 		s, e := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
 		if e == nil {
-			r = Counters{RTT: s.Rtt, Sent: uint64(s.Segs_out), Lost: uint64(s.Total_retrans)}
+			r = Counters{RTT: s.Rtt, Acked: s.Bytes_acked, Sent: uint64(s.Data_segs_out), Lost: uint64(s.Total_retrans)}
 		}
 	})
 	return

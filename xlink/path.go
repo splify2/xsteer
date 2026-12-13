@@ -33,6 +33,7 @@ const (
 
 type Capacity struct{ CPU, Uplink, Limit, Busy uint32 }
 type Report struct {
+	Delivery Delivery  `json:"delivery,omitzero"`
 	Classes  qos.Stats `json:"classes"`
 	Received uint64
 	Capacity
@@ -143,9 +144,9 @@ func (d *Detector) Push(s Sample, a, b Capacity) (uint32, uint32, uint32) {
 }
 
 type Counters struct {
-	RTT        uint32
-	Sent, Lost uint64
-	Estimate   uint32
+	RTT               uint32
+	Sent, Lost, Acked uint64
+	Estimate          uint32
 }
 type Meter struct {
 	Detector

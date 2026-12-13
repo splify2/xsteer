@@ -15,6 +15,13 @@ import (
 
 const FlagProvider = 0x10
 const FlagPath = 0x40
+
+// В ответе хаба младшие биты свободны. В предложении клиента это
+// по-прежнему номер соединения. Старому хабу посылаем обычную маску.
+const FlagReceive = 0x01
+const receiveMask = 0x8000
+const MaxReceiveKbps = 10_000_000
+
 const PathMode = 3
 const MeshMode = 4
 const ProbeMode = 5
@@ -35,10 +42,12 @@ func (hs *HS) providerFlag() byte {
 }
 
 type Channel struct {
-	Mask  uint16
-	Mode  byte
-	Until uint64
-	Peer  provider.Cert
+	Receive     bool // запросить расширение даже с нулевой скоростью, после Upgrade — результат согласования
+	ReceiveKbps uint32
+	Mask        uint16
+	Mode        byte
+	Until       uint64
+	Peer        provider.Cert
 }
 
 func (c Channel) Valid() bool { return uint64(time.Now().Unix()) < c.Until }
@@ -109,12 +118,21 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 			return nil, nil, ErrChannel
 		}
 		m := binary.BigEndian.Uint16(offer[2:])
+		c.Receive, c.ReceiveKbps = m&receiveMask != 0, 0
+		if c.Receive {
+			if hs.ReceiveFlag&FlagReceive == 0 {
+				return nil, nil, ErrChannel
+			}
+			m &^= receiveMask
+		}
 		if m&c.Mask != m || c.Mode != 0 && c.Mode != offer[1] {
 			return nil, nil, ErrChannel
 		}
 		c.Mode, c.Mask = offer[1], m
+	} else {
+		c.Receive = hs.Peer.Flags&FlagReceive != 0 && (c.Receive || c.ReceiveKbps != 0)
 	}
-	if !c.allowed() {
+	if !c.allowed() || c.Receive && c.Mask != provider.Down && c.Mask != provider.Tun && c.Mode != ProbeMode {
 		return nil, nil, ErrChannel
 	}
 	cert := c.Mode == 0 || c.Mode >= PathMode
@@ -133,6 +151,16 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 	}
 	if server {
 		chain := offer[4+mlkem.EncapsulationKeySize768:]
+		if c.Receive {
+			if len(chain) < 4 {
+				return nil, nil, ErrChannel
+			}
+			c.ReceiveKbps = binary.BigEndian.Uint32(chain)
+			if c.ReceiveKbps > MaxReceiveKbps {
+				return nil, nil, ErrChannel
+			}
+			chain = chain[4:]
+		}
 		if cert {
 			c.Peer, e = t.Verify(chain, hs.PeerStatic, c.Mode == MeshMode, need, now)
 			if e != nil {
@@ -159,6 +187,13 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 			return nil, nil, e
 		}
 		offer = append([]byte{2, c.Mode, byte(c.Mask >> 8), byte(c.Mask)}, dk.EncapsulationKey().Bytes()...)
+		if c.Receive {
+			if c.ReceiveKbps > MaxReceiveKbps {
+				return nil, nil, ErrChannel
+			}
+			offer[2] |= receiveMask >> 8
+			offer = binary.BigEndian.AppendUint32(offer, c.ReceiveKbps)
+		}
 		if cert {
 			offer = append(offer, t.Chain...)
 		}

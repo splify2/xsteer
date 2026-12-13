@@ -9,9 +9,12 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	cc "github.com/sagernet/quic-go/congestion"
+	"github.com/sagernet/quic-go/monotime"
 	"math/big"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -30,6 +33,7 @@ type conn struct {
 	*quic.Stream
 	q      *quic.Conn
 	socket net.PacketConn
+	acked  atomic.Uint64
 	once   sync.Once
 }
 
@@ -87,16 +91,15 @@ func (c Client) DialQUIC(ctx context.Context, addr string, control func(string, 
 	return &conn{Stream: s, q: q, socket: socket}, nil
 }
 
-type Listener struct {
-	l   *quic.Listener
-	bps uint64
-}
+type Listener struct{ l *quic.Listener }
 
 func Listen(addr string, bps uint64) (*Listener, error) {
 	return Server{}.ListenQUIC(addr, bps)
 }
 
-func (s Server) ListenQUIC(addr string, bps uint64) (*Listener, error) {
+// Старый аргумент оставлен для совместимости. На сервере всегда начинаем
+// с BBR. Изменить скорость можно только для принятого соединения.
+func (s Server) ListenQUIC(addr string, _ uint64) (*Listener, error) {
 	cfg := s.cfg
 	if cfg == nil {
 		var err error
@@ -109,7 +112,7 @@ func (s Server) ListenQUIC(addr string, bps uint64) (*Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Listener{l, bps}, nil
+	return &Listener{l}, nil
 }
 
 func temporaryTLS() (*tls.Config, error) {
@@ -137,13 +140,15 @@ func (l *Listener) Accept(ctx context.Context) (func(context.Context) (net.Conn,
 	return func(ctx context.Context) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		congestion(q, l.bps)
+		c := &conn{q: q}
+		c.setDownlink(0)
 		s, e := q.AcceptStream(ctx)
 		if e != nil || s.StreamID() != 0 {
 			q.CloseWithError(1, "")
 			return nil, net.ErrClosed
 		}
-		return &conn{Stream: s, q: q}, nil
+		c.Stream = s
+		return c, nil
 	}, nil
 }
 
@@ -159,4 +164,52 @@ func (c *conn) SupportsDatagrams() bool {
 func (c *conn) PathStats() (uint32, uint64, uint64) {
 	s := c.q.ConnectionStats()
 	return uint32(s.SmoothedRTT.Microseconds()), s.PacketsSent, s.PacketsLost
+}
+
+// Счётчик подтверждений живёт дольше одного контроллера. BytesSent включает
+// ретрансляции и пакеты в пути, его нельзя выдавать за доставленные байты.
+type countedSender struct {
+	cc.CongestionControlEx
+	acked *atomic.Uint64
+}
+
+func (s *countedSender) OnPacketAcked(n cc.PacketNumber, bytes, prior cc.ByteCount, at monotime.Time) {
+	s.acked.Add(uint64(bytes))
+	s.CongestionControlEx.OnPacketAcked(n, bytes, prior, at)
+}
+func (c *conn) AckedBytes() uint64 { return c.acked.Load() }
+
+// На коротком пути окно Brutal (2 * BDP) может стать меньше одного
+// пакета. Оставляем место для второго пакета до отложенного ACK.
+// Темп по-прежнему ограничивает pacer из sing-quic.
+type downBrutal struct {
+	*brutal.BrutalSender
+}
+
+func (b downBrutal) GetCongestionWindow() cc.ByteCount {
+	return max(2*1500, b.BrutalSender.GetCongestionWindow())
+}
+func (b downBrutal) CanSend(inFlight cc.ByteCount) bool {
+	return inFlight < b.GetCongestionWindow()
+}
+
+func (c *conn) setDownlink(kbps uint32) string {
+	var sender cc.CongestionControlEx
+	mode := "bbr"
+	if kbps > 0 {
+		sender = downBrutal{brutal.NewBrutalSender(uint64(kbps)*125, c.q.InitialPacketSize(), false, nil)}
+		mode = "brutal"
+	} else {
+		sender = bbr.NewBbrSenderWithProfile(c.q.InitialPacketSize(), bbr.ProfileStandard)
+	}
+	c.q.SetCongestionControl(&countedSender{sender, &c.acked})
+	return mode
+}
+
+// Downlink меняет алгоритм отправителя ровно одного соединения.
+func Downlink(nc net.Conn, kbps uint32) string {
+	if c, ok := nc.(*conn); ok {
+		return c.setDownlink(kbps)
+	}
+	return tcpDownlink(nc, kbps)
 }

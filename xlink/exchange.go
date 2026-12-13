@@ -15,12 +15,13 @@ const blocks = 6
 const blockSize = 8000
 
 type Dialer struct {
-	Carrier    transport.Client
-	Priv, Exit [32]byte
-	Trust      provider.Trust
-	SNI        string
-	Brutal     uint64
-	Control    func(string, string, syscall.RawConn) error
+	Carrier     transport.Client
+	Priv, Exit  [32]byte
+	Trust       provider.Trust
+	SNI         string
+	Brutal      uint64
+	ReceiveKbps uint32
+	Control     func(string, string, syscall.RawConn) error
 }
 
 func (d Dialer) Dial(ctx context.Context, p Path) (net.Conn, error) {
@@ -39,7 +40,7 @@ func (d Dialer) Dial(ctx context.Context, p Path) (net.Conn, error) {
 	}
 	if p.Key != d.Exit {
 		stop := context.AfterFunc(ctx, func() { nc.Close() })
-		s, err := noise.Connect(nc, d.Priv, p.Key, d.SNI, d.Trust, noise.Channel{Mode: noise.ProbeMode, Mask: provider.Link})
+		s, err := noise.Connect(nc, d.Priv, p.Key, d.SNI, d.Trust, noise.Channel{Mode: noise.ProbeMode, Mask: provider.Link, ReceiveKbps: d.ReceiveKbps})
 		if err == nil {
 			nc.SetDeadline(time.Now().Add(4 * time.Second))
 			err = Open(s, d.Exit, d.Trust.Names[d.Exit])
@@ -158,13 +159,17 @@ func Stats(nc net.Conn) Counters {
 		PathStats() (uint32, uint64, uint64)
 	}); ok {
 		r, s, l := q.PathStats()
-		return Counters{RTT: r, Sent: s, Lost: l}
+		v := Counters{RTT: r, Sent: s, Lost: l}
+		if a, ok := nc.(interface{ AckedBytes() uint64 }); ok {
+			v.Acked = a.AckedBytes()
+		}
+		return v
 	}
 	return tcpStats(nc)
 }
 func Limit(kbps uint32, brutal uint64) uint32 {
 	if brutal >= 1024 {
-		v := uint32(brutal / 125)
+		v := uint32(min(brutal/125, uint64(^uint32(0))))
 		if kbps == 0 || v < kbps {
 			return v
 		}
