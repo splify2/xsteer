@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -54,6 +55,14 @@ func (g *appGuard) apply(up bool) error {
 			}
 		}
 	}
+	// WFP получает AppID только для существующего файла. Программа из списка,
+	// которой нет на диске, не может работать, и защищать её нечего; одна такая
+	// строка не должна снимать защиту с остальных. Список перепроверяется каждую
+	// секунду (watch), поэтому появившаяся программа сразу получает правила.
+	paths = slices.DeleteFunc(paths, func(path string) bool {
+		_, e := os.Stat(path)
+		return e != nil
+	})
 	slices.Sort(paths)
 	if g.fw != nil && up == g.up && slices.Equal(paths, g.paths) {
 		return nil
@@ -142,7 +151,7 @@ func runApps(ctx context.Context, c *Controller, p Profile, cfg *conf.Conf, sec 
 	closeTraffic = sync.OnceFunc(closeTraffic)
 	defer closeTraffic()
 	defer tun.TeardownRoutes(dev.Name())
-	if g.dynamic {
+	{
 		var wg sync.WaitGroup
 		wg.Go(func() { g.watch(ctx, cancel) })
 		defer wg.Wait()
