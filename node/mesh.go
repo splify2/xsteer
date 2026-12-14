@@ -567,7 +567,7 @@ func (n *Node) hubOptions() hub.Options {
 	for i := range n.data.Network.capacity() {
 		c.Peers = append(c.Peers, conf.Peer{Allowed: []conf.Allowed{{Net: n.data.Network.address(i), Mask: 0xffffffff, Plen: 32}}})
 	}
-	return hub.Options{SetupQueue: n.setupQueue, Conf: c, PeerCA: n.data.Network.TLSCA, Sec: &conf.Secrets{Priv: n.data.Private, HasPriv: true}, Device: tunName, NoTUN: n.cfg.Egress != "nat" && !n.cfg.TUN, Policy: n, Logf: func(string, ...any) {}}
+	return hub.Options{SetupQueue: n.setupQueue, Conf: c, PeerCA: n.data.Network.TLSCA, Sec: &conf.Secrets{Priv: n.data.Private, HasPriv: true}, Device: tunName, NoTUN: n.cfg.Egress != "nat" && !n.cfg.TUN, Policy: n, Logf: n.hubLog()}
 }
 func server(h http.Handler) *http.Server {
 	return &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384, ErrorLog: log.New(io.Discard, "", 0)}
@@ -920,4 +920,13 @@ func (n *Node) rotate(s *Network) error {
 	}
 	n.data.Issuer = next
 	return nil
+}
+
+// hubLog — журнал хаба. По умолчанию выключен: в нём события каждого соединения.
+// XNODE_HUBLOG=1 включает его для разбора обрывов; адреса скрываются conf.LogText (режим провайдера).
+func (n *Node) hubLog() func(string, ...any) {
+	if os.Getenv("XNODE_HUBLOG") != "1" {
+		return func(string, ...any) {}
+	}
+	return func(f string, a ...any) { log.Printf("хаб: "+f, a...) }
 }
