@@ -16,6 +16,7 @@ import (
 	"github.com/splify2/xsteer/route"
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/tun"
+	"github.com/splify2/xsteer/wire"
 )
 
 type packetDevice struct{ in, out chan []byte }
@@ -59,7 +60,7 @@ func TestXTunStriping(t *testing.T) {
 func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 	timeout := 6 * time.Second
 	if conns > 1 {
-		timeout = 65 * time.Second
+		timeout = 10 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
@@ -125,7 +126,7 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 	finished := make(chan error, 1)
 	ready := make(chan *client.Client, 1)
 	go func() {
-		finished <- client.Run(ctx, client.Options{Conf: cc, Sec: cs, Devs: []tun.Device{d}, Managed: true, NoNetWatch: true, Ready: func(c *client.Client) { ready <- c }})
+		finished <- client.Run(ctx, client.Options{Conf: cc, Sec: cs, Conns: conns, Devs: []tun.Device{d}, Managed: true, NoNetWatch: true, Ready: func(c *client.Client) { ready <- c }})
 	}()
 	serve := func() chan struct{} {
 		nc, err := acceptConn()
@@ -139,33 +140,18 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 	done := serve()
 	c := <-ready
 	if conns > 1 {
-		// Клиент начинает с одного соединения. Создаём полку обычным
-		// трафиком, не подменяя число подключений у планировщика.
-		load, stopLoad := context.WithCancel(ctx)
-		defer stopLoad()
-		go func() {
-			tick := time.NewTicker(10 * time.Millisecond)
-			defer tick.Stop()
-			b := make([]byte, 1200)
-			copy(b, []byte{0x45, 0, 4, 176, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1, 0, 55, 0, 56})
-			for {
-				select {
-				case <-load.Done():
-					return
-				case <-tick.C:
-					select {
-					case d.in <- b:
-					case <-load.Done():
-						return
-					}
-				}
-			}
-		}()
+		// Явное число соединений действует до первого пакета TUN.
 		closed := []chan struct{}{done}
 		for len(closed) < conns {
 			closed = append(closed, serve())
 		}
-		stopLoad()
+		for c.Snapshot("").Conns != conns {
+			select {
+			case <-ctx.Done():
+				t.Fatal("число соединений", c.Snapshot("").Conns)
+			case <-time.After(time.Millisecond):
+			}
+		}
 		baseline := make([]uint64, conns)
 		for i := range conns {
 			for h.slots(0)[i].Load() == nil {
@@ -279,6 +265,8 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 			if paths := c.Snapshot(d.Name()).Paths; len(paths) > 0 {
 				if v := paths[0].Peer.Delivery; v.Mode != "brutal" || v.Target != 12000 || v.Requested != 24000 {
 					t.Fatal("нет телеметрии xlink", v)
+				} else if local := paths[0].Local.Delivery; local != v {
+					t.Fatal("режим доставки в состоянии", local, v)
 				}
 				break
 			}
@@ -292,4 +280,35 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 	cancel()
 	<-finished
 	<-done
+}
+
+func TestSilentStream(t *testing.T) {
+	h := new(Hub)
+	a, b := &session{st: new(wire.Stream), out: qos.NewQueue(), classes: true}, &session{st: new(wire.Stream), out: qos.NewQueue(), classes: true}
+	h.opt.Conf = &conf.Conf{Provider: true, Traffic: []qos.Rule{{Protocol: 6, Port: 80, Class: qos.Bulk}}}
+	h.slots(0)[0].Store(a)
+	h.slots(0)[1].Store(b)
+	b.lastAuth.Store(nowMS())
+	a.lastAuth.Store(nowMS() - streamSilentMS - 1)
+	p := make([]byte, 80)
+	p[0], p[9], p[21] = 0x45, 6, 80
+	if h.pick(0, p) != b {
+		t.Fatal("выбран молчащий путь")
+	}
+	h.dispatch(a, p)
+	ctx, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	var sent bool
+	b.out.Run(ctx, &h.qstats, func(pkt *qos.Packet) error { sent = pkt.TCP() && len(pkt.Data()) == len(p); stop(); return nil }, func() { t.Fatal("потеря") })
+	if !sent {
+		t.Fatal("единственный живой путь должен получать TCP без нумерации")
+	}
+	b.lastAuth.Store(nowMS() - streamSilentMS - 1)
+	if h.pick(0, p) != nil {
+		t.Fatal("нет живых путей")
+	}
+	a.lastAuth.Store(nowMS())
+	if h.pick(0, p) != a {
+		t.Fatal("путь не восстановился")
+	}
 }

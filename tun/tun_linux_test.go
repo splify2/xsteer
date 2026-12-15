@@ -64,3 +64,14 @@ func TestOpenRefusesTruncatedName(t *testing.T) {
 		t.Errorf("устройство с невозможным именем %s существует", long)
 	}
 }
+
+func TestWaitReadBufferedGSO(t *testing.T) {
+	d := linuxDev{fd: -1, off: &offload{segN: 2, segI: 1}}
+	if ok, err := d.WaitRead(0); !ok || err != nil {
+		t.Fatal("готовый сегмент не требует poll", ok, err)
+	}
+	d.off.segI++
+	if ok, err := d.WaitRead(0); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+}

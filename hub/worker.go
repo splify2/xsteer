@@ -706,7 +706,7 @@ func (w *worker) tunLoop(ctx context.Context) {
 		frames = frames[:0]
 		used, total := 0, wire.BatchHdr
 		var dst *session
-		for {
+		for reads := 0; reads < wire.BatchFramesMax; reads++ {
 			if len(frames) > 0 && (len(frames) >= int(dst.batchMax.Load()) ||
 				total+2+wire.MTUDefault > wire.MaxPlain-wire.ChannelHeader) {
 				break
@@ -728,6 +728,12 @@ func (w *worker) tunLoop(ctx context.Context) {
 			// прямо сейчас, и каждый кадр обязан быть подрезан тем, что в силе в его миг.
 			if mtu := int(d.mtu.Load()); mtu > 0 {
 				route.MSSClamp(pkt, mtu)
+			}
+			// У xtun пачку собирает писатель пути. Не копируем кадр в row
+			// и не опрашиваем дескриптор между готовыми сегментами GSO.
+			if d.out != nil && wire.FrameKind(pkt) == wire.KindIPv4 {
+				w.h.dispatch(d, pkt)
+				continue
 			}
 			// Пачка собирается только для ОДНОГО получателя: у каждой сессии свои ключи и свой
 			// номер последовательности, и «одна запись двум пирам» бессмысленна. Пакет другому
@@ -785,7 +791,7 @@ func (h *Hub) pick(peer int, pt []byte) *session {
 		start = int(route.FlowHash(pt) % wire.ConnsMax)
 	}
 	for k := 0; k < wire.ConnsMax; k++ {
-		if s := h.slots(peer)[(start+k)%wire.ConnsMax].Load(); s != nil {
+		if s := h.slots(peer)[(start+k)%wire.ConnsMax].Load(); s != nil && s.reachable(nowMS()) {
 			return s
 		}
 	}
@@ -804,7 +810,7 @@ func (w *worker) sendTo(d *session, row []byte, plen int) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.phase != phEst || d.tx == nil {
+	if d.phase != phEst || d.tx == nil || !d.reachable(nowMS()) {
 		return
 	}
 	// Сессия по НАСТОЯЩЕМУ потоку: резать запись на сегменты не нужно, это работа ядра.

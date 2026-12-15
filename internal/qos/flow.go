@@ -137,7 +137,10 @@ func (t *Table) Observe(peer int, p []byte, now time.Time, rules []Rule, sequenc
 		f = new(flow)
 		t.flows[k] = f
 	}
-	if f.id == 0 || ms-f.last > 5000 || ms < f.last || k.proto == 6 && p[off+13]&0x12 == 2 {
+	// Встречный ACK мог попасть под замок раньше сегмента,
+	// хотя его метка времени новее. Это всё тот же поток.
+	ms = max(ms, f.last)
+	if f.id == 0 || ms-f.last > 5000 || k.proto == 6 && p[off+13]&0x12 == 2 {
 		t.serial++
 		*f = flow{id: t.serial, first: ms}
 	}

@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"net"
 	"net/netip"
 	"time"
 
@@ -20,16 +21,7 @@ func (c *Client) updates(ctx context.Context) {
 	timer := time.NewTicker(time.Minute)
 	defer timer.Stop()
 	for {
-		c.updating.Store(true)
-		if c.stats.up.Load() >= 4 {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(time.Second):
-			}
-		}
 		data, e := c.fetchUpdate(ctx)
-		c.updating.Store(false)
 		if e == nil {
 			c.catalogMu.Lock()
 			next, rev, e := c.acceptUpdate(c.currentCatalog().cfg, data, revision)
@@ -138,4 +130,30 @@ func (c *Client) acceptUpdate(cfg *conf.Conf, data []byte, revision uint64) (*co
 		c.updatedPort.Store(uint32(next.Peers[0].EndpointPort))
 	}
 	return next, r.Revision, nil
+}
+
+// Сохраняем исходную цепочку до истечения согласованного срока.
+// Продление сертификата не продлевает и не обрывает открытую сессию.
+func (c *Client) watchTrust(ctx, generation context.Context, initial provider.Trust, peerChain []byte, ch noise.Channel, nc net.Conn) {
+	need := ch.Mask
+	if ch.Mode == noise.PathMode {
+		need |= provider.Link
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-generation.Done():
+		}
+		next, g := c.trust.Snapshot()
+		now := uint64(time.Now().Unix())
+		next.Chain = initial.Chain
+		_, localErr := next.Local(c.opt.Sec.Priv, false, need, now)
+		_, peerErr := next.Verify(peerChain, ch.Peer.Key, true, need, now)
+		if next.Root != initial.Root || localErr != nil || peerErr != nil {
+			nc.Close()
+			return
+		}
+		generation = g
+	}
 }

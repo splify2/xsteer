@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -77,7 +78,7 @@ func usage() {
 
 Ключи для up:
     --dev <имя>       имя устройства (по умолчанию xs0)
-    --conns <N>       соединений к хабу (по умолчанию по одному на ядро, не больше %d)
+    --conns <N>       соединений к хабу (1..%d, по умолчанию автоматически)
     --state <путь>    писать состояние в JSON
     --routes          направить AllowedIPs хаба в устройство (по умолчанию ДА, как в WireGuard;
                       при 0.0.0.0/0 ставится полный туннель: расщепление маршрута и обход хаба)
@@ -347,9 +348,11 @@ func cmdUp(args []string) error {
 			if !ok {
 				return fmt.Errorf("у ключа --conns нет значения")
 			}
-			if _, err := fmt.Sscanf(v, "%d", &opt.Conns); err != nil || opt.Conns < 1 {
-				return fmt.Errorf("--conns: нужно число не меньше 1, а не %q", v)
+			count, err := strconv.Atoi(v)
+			if err != nil || count < 1 || count > wire.ConnsMax {
+				return fmt.Errorf("--conns: нужно число от 1 до %d, получено %q", wire.ConnsMax, v)
 			}
+			opt.Conns = count
 		case "--state":
 			v, ok := value()
 			if !ok {

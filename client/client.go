@@ -53,9 +53,8 @@ type Options struct {
 	Sec           *conf.Secrets
 	// Device — имя устройства. Пустое означает «выбери сам» (xs0).
 	Device string
-	// Conns задаёт число соединений для прежнего протокола. В xsteer 2 числом управляет scale.
-	// Ноль означает «по одному на ядро, но не больше
-	// wire.ConnsMax».
+	// Conns фиксирует число соединений. При нуле xsteer 2 подбирает его
+	// по нагрузке, прежний протокол — по числу ядер.
 	Conns int
 	// AESPreferred — есть ли у процессора аппаратный AES. Решает, какой шифр будет согласован;
 	// см. chello.Build. Ноль знаний тут хуже, чем догадка: по умолчанию берётся ответ от
@@ -150,9 +149,9 @@ type Options struct {
 
 // Client — поднятый туннель.
 type Client struct {
-	parallel             atomic.Bool
-	receiveMu            sync.Mutex
-	updating             atomic.Bool
+	parallel  atomic.Bool
+	receiveMu sync.Mutex
+
 	updatedPort          atomic.Uint32
 	lanes                [wire.ConnsMax]atomic.Pointer[streamLive]
 	flows                qos.Table
@@ -448,6 +447,7 @@ func Run(ctx context.Context, opt Options) error {
 	}
 	conns := opt.Conns
 	if opt.Conf.Provider {
+		// Один читатель TUN. Остальные соединения обслуживает scale.
 		conns = 1
 	}
 	if conns <= 0 {

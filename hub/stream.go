@@ -61,6 +61,33 @@ func (h *Hub) streamLimit() int64 {
 
 const pendingMax = 48
 
+// Для потока последнее свидетельство жизни — входящая запись или
+// DATAGRAM с верным тегом. У сырого транспорта свой сторож.
+const streamSilentMS = 3 * wire.StreamProbeMS
+
+func (s *session) reachable(now int64) bool {
+	return s.st == nil || now-s.lastAuth.Load() <= streamSilentMS
+}
+
+// Даже при остановившемся Write освобождаем слот для переподключения.
+// Таймер переустанавливается раз за интервал тишины, не на каждом ACK.
+func (s *session) watchSilence(ctx context.Context) {
+	timer := time.NewTimer(streamSilentMS * time.Millisecond)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			left := streamSilentMS - (nowMS() - s.lastAuth.Load())
+			if left <= 0 {
+				return
+			}
+			timer.Reset(time.Duration(left) * time.Millisecond)
+		}
+	}
+}
+
 // На QUIC резервируем место ещё до ожидания первого потока. Возвращаем
 // слот сразу после аутентификации, не дожидаясь конца службы или туннеля.
 func (h *Hub) reserveHandshake() (func(), bool) {
@@ -347,12 +374,26 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 			return
 		}
 	}
+	// Пока не известен режим канала, считаем все потоки, включая
+	// рукопожатия. На управляемой ноде есть место для запроса обновления,
+	// даже если этот запрос пришёл раньше четвёртого пути xtun.
+	managed := h.opt.Policy != nil && !initial
 	if hs.Provider && found >= 0 {
-		if hs.Peer.ConnID() >= wire.ConnsMax || !h.reserve(found) {
-			h.logf("отказ при достижении предела соединений %d", h.connections[found].Load())
+		if hs.Peer.ConnID() >= wire.ConnsMax {
 			return
 		}
-		defer h.connections[found].Add(-1)
+		if managed {
+			open := h.openStreams[found].Add(1)
+			defer h.openStreams[found].Add(-1)
+			if open > wire.ConnsMax+1 {
+				return
+			}
+		} else {
+			if !h.reserve(found) {
+				return
+			}
+			defer h.connections[found].Add(-1)
+		}
 	}
 	services := hs.Provider && h.opt.Conf.ServiceDir != ""
 	if found < 0 && !services {
@@ -456,6 +497,12 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 			return
 		}
 		release()
+		if managed && found >= 0 && (ch.Mode != 1 || ch.Mask != provider.Link) {
+			if !h.reserve(found) {
+				return
+			}
+			defer h.connections[found].Add(-1)
+		}
 		if outerUntil > 0 {
 			privateDown := found >= 0 && ch.Mode == 0 && ch.Mask == provider.Down
 			if ch.Mask != provider.Tun && ch.Mode != noise.ProbeMode && !privateDown {
@@ -556,6 +603,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		st: st, nc: nc, tx: tx, rx: rx, phase: phEst, peer: found, connID: connID,
 		handshakeAt: time.Now(), packets: packets, sender: sender,
 	}
+	s.lastAuth.Store(nowMS())
 	s.batchMax.Store(wire.BatchFramesMax)
 	if st.Until != 0 {
 		s.classes = classes
@@ -620,6 +668,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 	}
 	if packets != nil {
 		packets.Start(cctx, func(pt []byte) {
+			s.lastAuth.Store(nowMS())
 			activate()
 			receive.Lock()
 			defer receive.Unlock()
@@ -630,7 +679,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		})
 	}
 	go func() {
-		<-cctx.Done()
+		s.watchSilence(cctx)
 		nc.Close()
 	}()
 	for {
@@ -659,6 +708,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 			s.mu.Unlock()
 			return
 		}
+		s.lastAuth.Store(nowMS())
 		activate()
 		if meter != nil && len(pt) > 0 && pt[0] == 2 {
 			req, id, serial, e := readReport(pt, s.classes, sender != nil && sender.negotiated)

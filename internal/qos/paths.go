@@ -24,6 +24,8 @@ func (p *Paths[T]) Add(item T, datagram bool, priorityUntil *atomic.Int64) {
 	p.n++
 }
 
+func (p *Paths[T]) Len() int { return p.n }
+
 // Select вызывается после классификации. Только хаб нумерует bulk при
 // согласованном расширении. Без номера весь поток идёт по одному пути.
 func (p *Paths[T]) Select(d Decision, hash uint32, limit int, now int64) T {

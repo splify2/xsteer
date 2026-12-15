@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/splify2/xsteer/wire"
 )
 
 func packet(n int, proto byte, rev bool) []byte {
@@ -225,5 +227,93 @@ func TestPathSelection(t *testing.T) {
 		if paths.Select(Decision{Class: Bulk}, 3, 0, 110) == 2 {
 			t.Fatal("срочный путь достался bulk")
 		}
+	}
+}
+
+func TestBulkConcurrentACK(t *testing.T) {
+	var table Table
+	now := time.Now()
+	rules := []Rule{{Protocol: 6, Port: 16, Class: Bulk}}
+	d := table.Observe(0, packet(1400, 6, false), now, rules, true)
+	table.Observe(0, packet(40, 6, true), now.Add(time.Millisecond), rules, false)
+	next := table.Observe(0, packet(1400, 6, false), now, rules, true)
+	if next.Flow != d.Flow || next.Seq != d.Seq+1 {
+		t.Fatal(d, next)
+	}
+}
+
+func TestReorderBurst(t *testing.T) {
+	var r Reorder
+	now := time.Now()
+	next := uint32(2)
+	emit := func(b []byte) {
+		if got := binary.BigEndian.Uint32(b[16:]); got != next {
+			t.Fatalf("%d вместо %d", got, next)
+		}
+		next += 2
+	}
+	for i := uint32(2000); i > 0; i -= 2 {
+		b := make([]byte, 29)
+		b[0], b[9] = Ordered, 0x45
+		binary.BigEndian.PutUint32(b[5:], i)
+		binary.BigEndian.PutUint32(b[25:], i)
+		if !r.Push(b, now, emit) {
+			t.Fatal(i)
+		}
+	}
+	r.Tick(now.Add(40*time.Millisecond), emit)
+	if next != 2002 || r.buffered != 0 {
+		t.Fatal(next, r.buffered)
+	}
+}
+
+func TestPackPreservesUDP(t *testing.T) {
+	q := NewQueue()
+	for _, proto := range []byte{6, 6, 17, 6} {
+		if !q.Push(packet(1400, proto, false), Decision{}) {
+			t.Fatal("очередь")
+		}
+	}
+	first := q.pop(t.Context())
+	var buf [wire.MaxPlain]byte
+	n, count, total := q.Pack(buf[:], first, true)
+	first.Release()
+	seen := 0
+	if count != 2 || total != 2800 || !wire.BatchIter(buf[:n], func(b []byte) {
+		if len(b) != 1400 || b[9] != 6 {
+			t.Fatal("кадр")
+		}
+		seen++
+	}) || seen != 2 {
+		t.Fatal(n, count, total, seen)
+	}
+	for _, proto := range []byte{17, 6} {
+		p := q.pop(t.Context())
+		if p.Data()[9] != proto {
+			t.Fatal(proto)
+		}
+		p.Release()
+	}
+}
+
+func TestLateTCPSegmentOnce(t *testing.T) {
+	var r Reorder
+	now := time.Now()
+	var seen []byte
+	emit := func(b []byte) { seen = append(seen, b[39]) }
+	send := func(seq uint32) bool {
+		b := append(make([]byte, 9), packet(40, 6, false)...)
+		b[0], b[48] = Ordered, byte(seq)
+		binary.BigEndian.PutUint32(b[5:], seq)
+		return r.Push(b, now, emit)
+	}
+	send(2)
+	r.Tick(now.Add(50*time.Millisecond), emit)
+	if len(seen) != 0 {
+		t.Fatal("преждевременная выдача")
+	}
+	r.Tick(now.Add(200*time.Millisecond), emit)
+	if send(2) || !send(1) || send(1) || !slices.Equal(seen, []byte{2, 1}) {
+		t.Fatal(seen)
 	}
 }

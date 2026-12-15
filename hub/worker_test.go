@@ -234,6 +234,7 @@ func newStand(t *testing.T) *stand {
 	st.dst = &session{
 		st: wire.NewStream(st.dsnk), tx: dstTX, phase: phEst, peer: 1, connID: 0,
 	}
+	st.dst.lastAuth.Store(nowMS())
 	st.dst.mtu.Store(wire.MTUDefault)
 	st.dst.batchMax.Store(1)
 	h.peerSess[1][0].Store(st.dst)

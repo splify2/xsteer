@@ -326,8 +326,8 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 		if s.sender.negotiated {
 			s.sender.request(req.Delivery.Requested)
 		}
+		// Заявка клиента не измеряет предел аплинка. Передаём цель отдельно.
 		r.Delivery = s.sender.snapshot()
-		r.Limit = xlink.Limit(r.Limit, uint64(r.Delivery.Target)*125)
 	}
 	r.Uplink, r.Busy = h.paths.book.Update(now, xlink.ID{Key: key, Conn: s.connID}, m.Outgoing, req)
 	r.Class, r.Confidence, r.Shelf = m.Push(xlink.Sample{Rate: r.Rate, RTT: max(r.RTT, req.RTT), Loss: max(r.Loss, req.Loss)}, r.Capacity, req.Capacity)

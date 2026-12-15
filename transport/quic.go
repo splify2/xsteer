@@ -26,7 +26,13 @@ import (
 const alpn = "xsteer/2"
 
 func config() *quic.Config {
-	return &quic.Config{EnableDatagrams: true, MaxIncomingStreams: 1, MaxIncomingUniStreams: -1, HandshakeIdleTimeout: 4 * time.Second, MaxIdleTimeout: 30 * time.Second, MaxStreamReceiveWindow: 2 << 20, MaxConnectionReceiveWindow: 2 << 20}
+	// При 1 Гбит/с и RTT 26 мс в пути до 3,25 МБ. Оставляем запас
+	// для обновления кредита без увеличения начального окна.
+	return &quic.Config{
+		EnableDatagrams: true, MaxIncomingStreams: 1, MaxIncomingUniStreams: -1,
+		HandshakeIdleTimeout: 4 * time.Second, MaxIdleTimeout: 30 * time.Second,
+		MaxStreamReceiveWindow: 8 << 20, MaxConnectionReceiveWindow: 8 << 20,
+	}
 }
 
 type conn struct {

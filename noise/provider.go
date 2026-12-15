@@ -215,6 +215,10 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 		if c.Peer.Name != t.Names[hs.rs] {
 			return nil, nil, provider.ErrCert
 		}
+		if c.Mask == provider.Tun {
+			// readInner переиспользует буфер при чтении Finished.
+			hs.PeerChain = append([]byte(nil), reply[4+mlkem.CiphertextSize768:]...)
+		}
 		ss, e = dk.Decapsulate(reply[4 : 4+mlkem.CiphertextSize768])
 		if e != nil {
 			return nil, nil, e

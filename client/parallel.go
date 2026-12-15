@@ -71,6 +71,11 @@ func (c *Client) scale(ctx context.Context, dev tun.Device, name string) {
 		}
 	}
 	defer resize(1)
+	if c.opt.Conns > 0 {
+		resize(min(c.opt.Conns, wire.ConnsMax))
+		<-ctx.Done()
+		return
+	}
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	var tx, rx uint64
@@ -94,9 +99,6 @@ func (c *Client) scale(ctx context.Context, dev tun.Device, name string) {
 			count := 1
 			if state.expanded {
 				count = wire.ConnsMax
-				if c.updating.Load() {
-					count--
-				}
 			}
 			resize(count)
 		}

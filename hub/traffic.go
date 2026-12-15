@@ -19,18 +19,21 @@ func (h *Hub) classify(peer int, p []byte, sequence bool) qos.Decision {
 }
 
 func (h *Hub) dispatch(d *session, p []byte) {
-	decision := h.classify(d.peer, p, d.classes)
+	now := nowMS()
 	var paths qos.Paths[*session]
 	for i := range wire.ConnsMax {
-		if s := h.slots(d.peer)[i].Load(); s != nil && s.out != nil && s.classes == d.classes {
+		if s := h.slots(d.peer)[i].Load(); s != nil && s.out != nil && s.classes == d.classes && s.reachable(now) {
 			paths.Add(s, s.packets != nil, &s.priorityUntil)
 		}
 	}
 	limit := 0
-	if policy, ok := h.opt.Policy.(interface{ BulkPaths() int }); ok && decision.Class == qos.Bulk {
+	if policy, ok := h.opt.Policy.(interface{ BulkPaths() int }); ok && paths.Len() > 1 {
 		limit = policy.BulkPaths()
 	}
-	d = paths.Select(decision, route.FlowHash(p), limit, nowMS())
+	// Единственный поток уже упорядочен транспортом. Номер,
+	// потерянный до записи, иначе задержит все следующие пакеты.
+	decision := h.classify(d.peer, p, d.classes && paths.Len() > 1 && limit != 1)
+	d = paths.Select(decision, route.FlowHash(p), limit, now)
 	if d != nil && decision.Class == qos.Fast && d.packets != nil {
 		d.sender.priority()
 		if d.packets.Priority(p) {
@@ -50,25 +53,27 @@ func (h *Hub) transmit(ctx context.Context, s *session, nc net.Conn) {
 	err := s.out.Run(ctx, &h.qstats, func(pkt *qos.Packet) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.phase != phEst {
+		if s.phase != phEst || !s.reachable(nowMS()) {
 			return net.ErrClosed
 		}
 		data := pkt.Data()
 		dg := false
 		if pkt.Class == qos.Fast {
 			dg = s.packets.Priority(data)
-		} else if pkt.Class != qos.Bulk {
+		} else if pkt.Class != qos.Bulk && !pkt.TCP() {
 			dg = s.packets.Send(data)
 		}
+		count, total := 1, len(data)
 		if !dg {
-			size := copy(row[wire.HdrRoom:], data)
+			var size int
+			size, count, total = s.out.Pack(row[wire.HdrRoom:], pkt, s.classes && !h.opt.NoBatch)
 			if e := s.tx.WriteTun(s.st, row, size); e != nil {
 				return e
 			}
 		}
-		s.downPkts.Add(1)
-		h.stats.txPkts.Add(1)
-		h.stats.txBytes.Add(uint64(len(data)))
+		s.downPkts.Add(uint64(count))
+		h.stats.txPkts.Add(uint64(count))
+		h.stats.txBytes.Add(uint64(total))
 		return nil
 	}, func() { h.stats.dropped.Add(1) })
 	if err != nil {

@@ -6,12 +6,15 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/splify2/xsteer/bootstrap"
 	"github.com/splify2/xsteer/client"
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/xlink"
@@ -314,5 +317,83 @@ func TestLiveDirectory(t *testing.T) {
 	}
 	if _, _, err = updated.WithDirectory(c.SignedNodes, updated.Trust); err == nil {
 		t.Fatal("откат каталога")
+	}
+}
+
+func TestUpdateWithFourStreams(t *testing.T) {
+	n, err := Open(config(t), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(t, n)
+	link, err := n.issue(grant(), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := bootstrap.Import(t.Context(), link, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, sec, err := conf.Parse(raw, conf.RoleSpoke)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sec.Wipe()
+	cfg.Transport = "quic"
+	ctx, stop := context.WithTimeout(t.Context(), 12*time.Second)
+	defer stop()
+	var attempts atomic.Int32
+	ready := make(chan *client.Client, 1)
+	done := make(chan error, 1)
+	d := &testDevice{make(chan []byte, 1), make(chan []byte, 1)}
+	go func() {
+		done <- client.Run(ctx, client.Options{
+			Managed: true, NoNetWatch: true, Conns: 4, Devs: []tun.Device{d}, Conf: cfg, Sec: sec,
+			Logf: t.Logf,
+			DialControl: func(string, string, syscall.RawConn) error {
+				attempts.Add(1)
+				return nil
+			}, Ready: func(c *client.Client) { ready <- c },
+		})
+	}()
+	var c *client.Client
+	select {
+	case c = <-ready:
+	case e := <-done:
+		t.Fatal(e)
+	}
+	defer func() { stop(); <-done }()
+	// Ждём первый отчёт со всех путей. К этому моменту стартовая
+	// синхронизация профиля успевает освободить служебное соединение.
+	for len(c.Snapshot("").Paths) != 4 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("не подняты четыре пути", c.Snapshot("").Conns)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	nc, err := dialHub(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	nc.SetDeadline(time.Now().Add(4 * time.Second))
+	s, err := noise.Connect(nc, sec.Priv, cfg.Peers[0].Pub, cfg.SNI, cfg.Trust, noise.Channel{Mode: 1, Mask: provider.Link})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.Write(xlink.UpdateOp, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = readParts(s, xlink.UpdateMax); err != nil {
+		t.Fatal(err)
+	}
+	// Четыре пути данных и один стартовый запрос обновления.
+	if got := attempts.Load(); got != 5 {
+		t.Fatal("повторные подключения", got)
+	}
+	if cnt := c.Snapshot("").Conns; cnt != 4 {
+		t.Fatal("обновление закрыло путь", cnt)
 	}
 }

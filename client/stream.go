@@ -38,7 +38,7 @@ import (
 // streamProbeMS — как часто в режиме потока уходит проба живости. Две секунды: сторож маршрута
 // считает канал живым, пока кадры от хаба не старше пяти, так что три пропущенные подряд пробы —
 // уже не случайность.
-const streamProbeMS = 2000
+const streamProbeMS = wire.StreamProbeMS
 
 // streamStallGapMS — с какого перерыва между проверками сторожа мы считаем, что не работали МЫ, а
 // не путь. То же число и тот же смысл, что у link.stallGapMS и XSC_STALL_GAP_MS в C: исправный
@@ -221,16 +221,25 @@ func (c *Client) prepare(ctx context.Context, id int, nc net.Conn, path xlink.Pa
 	if hs.Provider {
 		ch := noise.Channel{Mask: 1, Receive: true, ReceiveKbps: c.opt.Conf.ReceiveRate()}
 		trust, generation := c.trust.Snapshot()
-		p.stopRevoked = context.AfterFunc(generation, func() { nc.Close() })
+
 		if hres.peer.Flags&noise.FlagPath != 0 && noise.SupportsPath(trust) {
 			ch.Mode = noise.PathMode
 			p.enabled = true
 		}
 		tx, rx, err = hs.Upgrade(st, tx, rx, trust, false, &ch)
 		if err != nil {
-			p.stopRevoked()
 			return nil, err
 		}
+		// Первое обновление часто содержит отзывы посторонних ключей.
+		// Перепроверяем именно удостоверения этого соединения.
+		watch, stopWatch := context.WithCancel(context.Background())
+		joined := make(chan struct{})
+		p.stopRevoked = func() { stopWatch(); <-joined }
+		peerChain := hs.PeerChain
+		go func() {
+			defer close(joined)
+			c.watchTrust(watch, generation, trust, peerChain, ch, nc)
+		}()
 		p.channel = ch
 		p.classes = hs.Peer.Flags&hs.ClassFlag != 0
 		st.Until = ch.Until
@@ -404,6 +413,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 	last := nowMS()
 	lastProbe := int64(0)
 	lastReport := nowMS()
+	var more bool
 	send := func(n int) error { live.write.Lock(); defer live.write.Unlock(); return c.streamSend(st, tx, row, n) }
 	for ctx.Err() == nil {
 		// Проба живости. В потоке согласовывать MTU нечем — сегментацией распоряжается ядро, — но
@@ -450,6 +460,10 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 				return ctx.Err()
 			case <-time.After(200 * time.Millisecond):
 			}
+		} else if more {
+			// Wintun сигнализирует о поступлении данных однократно.
+			// Перед новым ожиданием опустошаем кольцо до ErrAgain.
+			ok = true
 		} else {
 			ok, err = dev.WaitRead(200 * time.Millisecond)
 		}
@@ -479,7 +493,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 		// Хаб без 0x80 получает прежние пачки, пока путь один. После
 		// расширения выбираем очередь отдельно для каждого IP-пакета.
 		queued := live.out != nil && (live.classes || live.packets != nil || c.parallel.Load())
-		if c.opt.NoBatch || queued || live.packets != nil {
+		if !queued && (c.opt.NoBatch || live.packets != nil) {
 			maxFrames = 1
 		}
 		for reads := 0; len(frames) < maxFrames && reads < wire.BatchFramesMax; reads++ {
@@ -488,12 +502,14 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 			}
 			n, err := dev.Read(slab[used : used+wire.MTUDefault])
 			if errors.Is(err, tun.ErrAgain) {
+				more = false
 				break
 			}
 			if err != nil {
 				return err
 			}
-			if n <= 0 {
+			more = n > 0
+			if !more {
 				break
 			}
 			f := slab[used : used+n]
@@ -503,15 +519,15 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 				continue
 			}
 			route.MSSClamp(f, mtu)
+			if queued {
+				c.enqueue(f)
+				continue
+			}
 			frames = append(frames, f)
 			used += n
 			total += 2 + n
 		}
 		if len(frames) == 0 {
-			continue
-		}
-		if queued {
-			c.enqueue(frames[0])
 			continue
 		}
 		var pn int

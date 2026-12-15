@@ -236,6 +236,11 @@ func writeFD(fd int, p []byte) (int, error) {
 }
 
 func (d *linuxDev) WaitRead(timeout time.Duration) (bool, error) {
+	// Последний read мог забрать из ядра сразу весь GSO-кадр.
+	// Пока есть готовые сегменты, poll может проспать до следующего ACK.
+	if o := d.off; o != nil && (o.single != nil || o.segI < o.segN) {
+		return true, nil
+	}
 	fds := []unix.PollFd{{Fd: int32(d.fd), Events: unix.POLLIN}}
 	ms := int(timeout / time.Millisecond)
 	for {

@@ -25,7 +25,7 @@ type prepared struct {
 	nc                    net.Conn
 	packets               *noise.TunPackets
 	channel               noise.Channel
-	stopRevoked           func() bool
+	stopRevoked           context.CancelFunc
 	st                    *wire.Stream
 	tx, rx                *noise.Keys
 	mtu                   int
@@ -148,9 +148,13 @@ func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	r.EntryIP, r.Port, r.Transport = prev.EntryIP, prev.Port, prev.Transport
 	r.Action, r.Result = prev.Action, prev.Result
 	r.Capacity = prev.Capacity
+	// Отправитель сообщает фактические режим, цель и подтверждения.
+	// Собственная заявка относится к следующему отчёту.
+	r.Delivery = peer.Delivery
 	r.Delivery.Requested = prev.Delivery.Requested
-	// Без истории ждём два полных интервала доставки bulk через BBR.
-	if m.current.channel.Receive && r.Delivery.Requested == 0 && peer.Delivery.Delivered >= 256 && c.flows.Snapshot(now, &c.qstats).Bulk > 0 {
+	// Без истории не фиксируем скорость на разгоне BBR. Пробуем
+	// Brutal только при повторяющихся потерях на одиночном пути.
+	if m.current.channel.Receive && !c.parallel.Load() && peer.Delivery.Mode == "bbr" && peer.Delivery.Loss > 0 && r.Delivery.Requested == 0 && peer.Delivery.Delivered >= 256 && c.flows.Snapshot(now, &c.qstats).Bulk > 0 {
 		if m.sample != 0 {
 			r.Delivery.Requested = min(noise.MaxReceiveKbps, max(m.sample, peer.Delivery.Delivered))
 		}
@@ -251,7 +255,9 @@ func (c *Client) change(ctx context.Context, m *monitor, ready chan<- *prepared)
 			return
 		case req := <-m.requests:
 			now := time.Now()
-			if c.parallel.Load() || now.Before(c.probeAfter[m.id]) {
+			// При фиксированном числе путей оставляем место для пробы.
+			// Автоматическое расширение само проверяет ограничение канала.
+			if c.parallel.Load() && (c.opt.Conns == 0 || c.opt.Conns >= wire.ConnsMax) || now.Before(c.probeAfter[m.id]) {
 				continue
 			}
 			r := req.report

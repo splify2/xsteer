@@ -263,6 +263,7 @@ func (h *Hub) slots(i int) *sessionRow {
 type Hub struct {
 	downloads   downlinks
 	connections [DeviceSlots]atomic.Int32
+	openStreams [DeviceSlots]atomic.Int32
 	extra       []sessionRow
 	trust       *conf.TrustStore
 	carrier     transport.Server
