@@ -36,6 +36,7 @@ type labPeer struct {
 	Priv  [32]byte
 	Chain []byte
 }
+
 type labClients struct {
 	Hub, Root [32]byte
 	DER       []byte
@@ -44,10 +45,12 @@ type labClients struct {
 	carrier   transport.Client
 	sample    func() labSample
 }
+
 type labSample struct {
-	CPU     time.Duration
-	Pending int64
+	CPU   time.Duration
+	Stats AdmissionStats
 }
+
 type labPolicy struct {
 	Policy
 	trust provider.Trust
@@ -60,6 +63,7 @@ func (p labPolicy) Lookup(key [32]byte, initial bool) (int, provider.Trust, uint
 	}
 	return -1, p.trust, 0
 }
+
 func (labPolicy) Track(int) func() { return func() {} }
 
 func labCheck(t testing.TB, err error) {
@@ -68,6 +72,7 @@ func labCheck(t testing.TB, err error) {
 		t.Fatal(err)
 	}
 }
+
 func TestAdmissionHub(t *testing.T) {
 	if os.Getenv("XSTEER_ADMISSION_CHILD") != "1" {
 		t.Skip("дочерний процесс стенда")
@@ -105,13 +110,21 @@ func TestAdmissionHub(t *testing.T) {
 	c.Hub = pub
 	pol := labPolicy{trust: provider.Trust{Root: c.Root, Chain: server.Chain}, slots: make(map[[32]byte]int)}
 	cfg := &conf.Conf{Provider: true, GetCertificate: get, Trust: pol.trust}
-	for i := range 2 + 2*admissionRounds {
+	count := 2 + 2*admissionRounds
+	if os.Getenv("XSTEER_ADMISSION_BENCH") == "1" {
+		count = 320
+	}
+	for i := range count {
 		pub, peer := makePeer(provider.Device)
 		pol.slots[pub] = i
 		cfg.Peers = append(cfg.Peers, conf.Peer{Pub: pub})
 		c.Devices = append(c.Devices, peer)
 	}
-	h := &Hub{opt: Options{Conf: cfg, Sec: &conf.Secrets{Priv: server.Priv, HasPriv: true}, Policy: pol, Logf: func(string, ...any) {}}, carrier: transport.ManagedServer(get), extra: make([]sessionRow, len(cfg.Peers)-conf.PeersMax)}
+	h := &Hub{
+		opt:     Options{Conf: cfg, Sec: &conf.Secrets{Priv: server.Priv, HasPriv: true}, Policy: pol, Logf: func(string, ...any) {}},
+		carrier: transport.ManagedServer(get),
+		extra:   make([]sessionRow, len(cfg.Peers)-conf.PeersMax),
+	}
 	tcp, err := net.Listen("tcp4", "127.0.0.1:0")
 	labCheck(t, err)
 	udp, err := h.listenQUIC("127.0.0.1:0")
@@ -128,14 +141,18 @@ func TestAdmissionHub(t *testing.T) {
 		}
 		var ru unix.Rusage
 		labCheck(t, unix.Getrusage(unix.RUSAGE_SELF, &ru))
-		labCheck(t, out.Encode(labSample{time.Duration(ru.Utime.Nano() + ru.Stime.Nano()), h.handshakes.Load()}))
+		labCheck(t, out.Encode(labSample{time.Duration(ru.Utime.Nano() + ru.Stime.Nano()), h.pool().snapshot()}))
 	}
 	cancel()
 	h.wg.Wait()
 }
+
 func startLab(t testing.TB) *labClients {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestAdmissionHub$")
 	cmd.Env = append(os.Environ(), "XSTEER_ADMISSION_CHILD=1", "GOMAXPROCS=1")
+	if _, ok := t.(*testing.B); ok {
+		cmd.Env = append(cmd.Env, "XSTEER_ADMISSION_BENCH=1")
+	}
 	cmd.Stderr = os.Stderr
 	out, err := cmd.StdoutPipe()
 	labCheck(t, err)
@@ -183,9 +200,10 @@ func (c *labClients) connect(ctx context.Context, i int, udp bool, local net.IP)
 }
 
 // Половина останавливается в TLS, половина не открывает поток после TLS.
-func (c *labClients) incomplete(ctx context.Context, i int) {
+func (c *labClients) incomplete(t *testing.T, ctx context.Context, i int) {
 	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 2, byte(i%8+1))})
 	if err != nil {
+		t.Error(err)
 		return
 	}
 	defer socket.Close()
@@ -234,14 +252,14 @@ func TestAdmissionLoad(t *testing.T) {
 						case <-ctx.Done():
 							return
 						case <-tick.C:
-							bg.Go(func() { c.incomplete(ctx, i) })
+							bg.Go(func() { c.incomplete(t, ctx, i) })
 						}
 					}
 				})
 			}
 			time.Sleep(150 * time.Millisecond)
 			var samples [4][]time.Duration
-			var peak int64
+			var peak int
 			for r := range admissionRounds {
 				var wg sync.WaitGroup
 				for j, id := range []int{0, 1, 2 + 2*r, 3 + 2*r} {
@@ -253,10 +271,17 @@ func TestAdmissionLoad(t *testing.T) {
 					})
 				}
 				wg.Wait()
-				peak = max(peak, c.sample().Pending)
+				peak = max(peak, c.sample().Stats.Pending)
 				time.Sleep(time.Until(at.Add(150*time.Millisecond + time.Duration(r+1)*100*time.Millisecond)))
 			}
 			end := c.sample()
+			t.Logf("stats=%+v", end.Stats)
+			if sources == 0 && end.Stats.Retry != 0 {
+				t.Error("Retry при свободном пуле")
+			}
+			if sources == 24 && (end.Stats.Retry == 0 || end.Stats.Promoted == 0 || end.Stats.Evicted == 0) {
+				t.Error("стенд не проверил Retry, приоритет и вытеснение")
+			}
 			t.Logf("peak=%d CPU=%.2f%%", peak, 100*float64(end.CPU-start.CPU)/float64(time.Since(at)))
 			for j, name := range []string{"TCP-re", "QUIC-re", "TCP-new", "QUIC-new"} {
 				s := samples[j]
@@ -271,13 +296,66 @@ func TestAdmissionLoad(t *testing.T) {
 }
 
 func BenchmarkAdmissionTLS(b *testing.B) {
+	b.Run("New", func(b *testing.B) { benchmarkAdmission(b, false) })
+	b.Run("Reconnect", func(b *testing.B) { benchmarkAdmission(b, true) })
+}
+
+func benchmarkAdmission(b *testing.B, reconnect bool) {
 	c := startLab(b)
 	labCheck(b, c.connect(b.Context(), 0, false, nil))
 	before := c.sample()
 	b.ResetTimer()
 	for i := range b.N {
-		labCheck(b, c.connect(b.Context(), 0, false, net.IPv4(127, 0, 3, byte(i%254+1))))
+		if reconnect {
+			labCheck(b, c.connect(b.Context(), 0, false, nil))
+		} else {
+			// Цикл длиннее кэша клиента. У каждого нового входа свой ключ
+			// и адрес, стоимость создания удостоверений в замер не входит.
+			id := i%(len(c.Devices)-1) + 1
+			labCheck(b, c.connect(b.Context(), id, false, net.IPv4(127, 0, 3+byte(id/254), byte(id%254+1))))
+		}
 	}
 	b.StopTimer()
-	b.ReportMetric(float64(c.sample().CPU-before.CPU)/float64(b.N)/1e3, "hub-us/op")
+	end := c.sample()
+	if end.Stats.InvalidToken != 0 {
+		b.Fatal("неверный жетон", end.Stats)
+	}
+	b.ReportMetric(float64(end.CPU-before.CPU)/float64(b.N)/1e3, "hub-us/op")
+}
+
+// Жетон с TCP подходит для QUIC. После смены адреса первый вход
+// проходит на общих основаниях и выдаёт новый жетон.
+func TestAdmissionMove(t *testing.T) {
+	c := startLab(t)
+	ctx := t.Context()
+	labCheck(t, c.connect(ctx, 0, false, nil))
+	for i := range 28 {
+		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 1, byte(i/4+1))}}
+		nc, e := d.DialContext(ctx, "tcp4", c.TCP)
+		labCheck(t, e)
+		defer nc.Close()
+	}
+	for until := time.Now().Add(time.Second); ; {
+		s := c.sample().Stats
+		if s.Pending*2 > s.Limit {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("не достигнут порог нагрузки", s)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	labCheck(t, c.connect(ctx, 0, true, nil))
+	if s := c.sample().Stats; s.InvalidToken != 0 || s.Promoted != 1 || s.Retry == 0 {
+		t.Fatal("жетон TCP на QUIC", s)
+	}
+	next := net.IPv4(127, 0, 2, 1)
+	labCheck(t, c.connect(ctx, 0, false, next))
+	if s := c.sample().Stats; s.InvalidToken != 1 || s.Promoted != 1 {
+		t.Fatal("смена адреса", s)
+	}
+	labCheck(t, c.connect(ctx, 0, false, next))
+	if s := c.sample().Stats; s.InvalidToken != 1 || s.Promoted != 2 {
+		t.Fatal("обновлённый жетон", s)
+	}
 }

@@ -42,7 +42,7 @@ var streamIdle = time.Duration(IdleMS) * time.Millisecond
 // streamMax — сколько соединений потока хаб держит одновременно.
 //
 // Предел обязателен, а не «на всякий случай»: соединение занимает горутину и приёмный буфер до
-// пятнадцатисекундного срока рукопожатия, и НИЧЕГО из этого не требует, чтобы стучащийся был
+// окончания рукопожатия, и НИЧЕГО из этого не требует, чтобы стучащийся был
 // описанным пиром — порт публичный по построению. Без предела объём занятой памяти и число
 // занятых дескрипторов выбирал бы тот, кто стучится.
 //
@@ -59,8 +59,6 @@ func (h *Hub) streamLimit() int64 {
 	}
 	return streamMax
 }
-
-const pendingMax = 48
 
 // Для потока последнее свидетельство жизни — входящая запись или
 // DATAGRAM с верным тегом. У сырого транспорта свой сторож.
@@ -87,16 +85,6 @@ func (s *session) watchSilence(ctx context.Context) {
 			timer.Reset(time.Duration(left) * time.Millisecond)
 		}
 	}
-}
-
-// На QUIC резервируем место ещё до ожидания первого потока. Возвращаем
-// слот сразу после аутентификации, не дожидаясь конца службы или туннеля.
-func (h *Hub) reserveHandshake() (func(), bool) {
-	if h.handshakes.Add(1) > pendingMax {
-		h.handshakes.Add(-1)
-		return nil, false
-	}
-	return sync.OnceFunc(func() { h.handshakes.Add(-1) }), true
 }
 
 // streamAcceptPause — пауза после НЕУДАЧНОГО accept. Нужна, чтобы цикл не крутился на полной
@@ -143,14 +131,22 @@ func (h *Hub) streamServe(ctx context.Context, ln net.Listener) error {
 			time.Sleep(streamAcceptPause)
 			continue
 		}
+		start := time.Now()
 		// Место под соединение занимается ДО горутины: иначе предел проверялся бы уже после
 		// того, как горутина и буферы созданы, то есть не проверялся бы вовсе.
 		if h.streamLive.Add(1) > h.streamLimit() {
 			h.streamLive.Add(-1)
+			h.pool().rejectFull()
 			if ok, held := h.rlStream.Allow(nowMS(), wire.LogEveryMS); ok {
 				h.logf("соединений потока больше %d одновременно — этому отказываю%s",
 					h.streamLimit(), wire.HeldSuffix(held))
 			}
+			nc.Close()
+			continue
+		}
+		p := h.reserveTCP(nc, start)
+		if p == nil {
+			h.streamLive.Add(-1)
 			nc.Close()
 			continue
 		}
@@ -162,7 +158,7 @@ func (h *Hub) streamServe(ctx context.Context, ln net.Listener) error {
 		go func() {
 			defer h.wg.Done()
 			defer h.streamLive.Add(-1)
-			h.streamConn(ctx, nc)
+			h.serveStream(ctx, nc, p, 0)
 		}()
 	}
 	return ctx.Err()
@@ -258,7 +254,7 @@ func (h *Hub) streamProxy(nc net.Conn, hello []byte) bool {
 	}
 	_ = up.SetDeadline(time.Time{})
 	// Срок рукопожатия снимается: дальше это обычный разговор двух настоящих сокетов, и
-	// пятнадцатисекундная крышка оборвала бы его на середине страницы.
+	// граница в шесть секунд оборвала бы его на середине страницы.
 	_ = nc.SetDeadline(time.Time{})
 
 	// Перелив в обе стороны с порогом простоя. Порог тот же, что у половины поддельного TCP
@@ -304,17 +300,17 @@ func (h *Hub) streamConn(ctx context.Context, nc net.Conn) {
 }
 
 func (h *Hub) streamInner(ctx context.Context, nc net.Conn, outerUntil uint64) {
-	release, ok := h.reserveHandshake()
-	if !ok {
+	p := h.reserveTCP(nc, time.Now())
+	if p == nil {
 		nc.Close()
 		return
 	}
-	h.serveStream(ctx, nc, release, outerUntil)
+	h.serveStream(ctx, nc, p, outerUntil)
 }
 
-func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), outerUntil uint64) {
-	defer release()
+func (h *Hub) serveStream(ctx context.Context, nc net.Conn, p *handshake, outerUntil uint64) {
 	defer nc.Close()
+	defer p.release()
 	stopConn := context.AfterFunc(ctx, func() { nc.Close() })
 	defer stopConn()
 	if tc, ok := nc.(*net.TCPConn); ok {
@@ -327,7 +323,9 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 
 	// Рукопожатие с крышкой по времени: соединение, которое молчит после SYN, не должно занимать
 	// горутину и память бесконечно — на публичный порт стучится кто угодно.
-	_ = nc.SetDeadline(time.Now().Add(15 * time.Second))
+	if nc.SetDeadline(p.start.Add(helloTimeout)) != nil {
+		return
+	}
 
 	// ClientHello приходит одной записью (тип 0x16): читаем заголовок, потом тело.
 	var hdr [wire.RecHdr]byte
@@ -341,23 +339,26 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		// Присланного целиком у нас здесь нет — только заголовок записи, — и отдавать прикрытию
 		// заголовок без тела было бы хуже, чем не отдавать ничего: настоящий сервер ответил бы
 		// на такое ошибкой. Поэтому у этой развилки прикрытия нет, и она отвечает как alert.
-		if outerUntil == 0 {
+		if outerUntil == 0 && p.release() {
 			h.streamStranger(nc, nil)
 		}
 		return
 	}
 	rec := make([]byte, wire.RecHdr+n)
 	copy(rec, hdr[:])
-	if err := st.ReadFull(rec[wire.RecHdr:]); err != nil {
+	if err := st.ReadFull(rec[wire.RecHdr:]); err != nil || !p.hello() || nc.SetDeadline(p.end) != nil {
 		return
 	}
 
 	hs := &noise.HS{Provider: h.opt.Conf.Provider, TunDatagrams: outerUntil == 0 && noise.CanDatagram(nc)}
 	defer hs.Wipe()
 	if err := hs.ServerRead(h.opt.Sec.Priv, rec, nil); err != nil {
-		if outerUntil == 0 {
+		if outerUntil == 0 && p.release() {
 			h.streamStranger(nc, rec)
 		}
+		return
+	}
+	if !p.admit(hs.CheckReconnect(p.ip, time.Now())) {
 		return
 	}
 	found := -1
@@ -400,7 +401,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 	if found < 0 && !services {
 		h.logf("поток с %s: пир %s не описан в конфигурации — отказ", peerAddr,
 			conf.KeyFP(hs.PeerStatic))
-		if outerUntil == 0 {
+		if outerUntil == 0 && p.release() {
 			h.streamStranger(nc, rec)
 		}
 		return
@@ -415,7 +416,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		// молчанием там, где три соседние развилки отвечают оповещением. Та же правка и по той же
 		// причине сделана на половине поддельного TCP (worker.go, handshake) и в реализации на C
 		// (xshub.c, hs_step).
-		if outerUntil == 0 {
+		if outerUntil == 0 && p.release() {
 			h.streamStranger(nc, rec)
 		}
 		return
@@ -430,6 +431,9 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		hs.PathFlag = noise.FlagPath
 	}
 	if hs.Provider && found >= 0 {
+		if outerUntil == 0 && !initial {
+			hs.ReconnectIP = p.ip
+		}
 		hs.ClassFlag = noise.FlagClasses
 	}
 	if hs.Provider {
@@ -497,7 +501,9 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 			h.logf("проверка провайдера с %s — %v", peerAddr, err)
 			return
 		}
-		release()
+		if !p.finish(found >= 0 && (ch.Peer.Role == provider.Device || ch.Peer.Role == provider.Admin)) {
+			return
+		}
 		if managed && found >= 0 && (initial || ch.Mode != 1 || ch.Mask != provider.Link) {
 			if !h.reserve(found) {
 				return
@@ -587,8 +593,9 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		if packets != nil {
 			defer packets.Close()
 		}
+	} else if !p.release() {
+		return
 	}
-	release()
 	classes := hs.ClassFlag&hs.Peer.Flags != 0
 	connID := hs.Peer.ConnID()
 	if connID >= wire.ConnsMax {
@@ -747,8 +754,18 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 	}
 }
 
+type pendingKey struct{}
+
 func (h *Hub) listenQUIC(addr string) (*transport.Listener, error) {
-	return h.carrier.ListenQUIC(addr, 0)
+	return h.carrier.ListenAdmitted(addr, h.pool().retry, func(ctx context.Context, addr net.Addr) (context.Context, error) {
+		p := h.reserveHandshake(remoteIP(addr), time.Now(), true, nil)
+		if p == nil {
+			return nil, net.ErrClosed
+		}
+		// В том числе при обрыве до первого AcceptPending.
+		context.AfterFunc(ctx, func() { p.quicClosed(ctx) })
+		return context.WithValue(ctx, pendingKey{}, p), nil
+	})
 }
 
 func (h *Hub) quicListen(ctx context.Context, port int) error {
@@ -763,33 +780,33 @@ func (h *Hub) quicListen(ctx context.Context, port int) error {
 func (h *Hub) quicServe(ctx context.Context, l *transport.Listener) error {
 	defer l.Close()
 	for {
-		accept, e := l.Accept(ctx)
+		q, e := l.AcceptPending(ctx)
 		if e != nil {
 			return e
 		}
-		release, ok := h.reserveHandshake()
-		if h.streamLive.Add(1) > h.streamLimit() || !ok {
-			if ok {
-				release()
-			}
-			h.streamLive.Add(-1)
-			dead, stop := context.WithCancel(ctx)
-			stop()
-			if nc, _ := accept(dead); nc != nil {
-				nc.Close()
-			}
+		p := q.Context().Value(pendingKey{}).(*handshake)
+		if !p.attach(q.Close) {
+			q.Close()
 			continue
 		}
-		h.wg.Add(1)
-		go func() {
-			defer h.wg.Done()
+		if h.streamLive.Add(1) > h.streamLimit() {
+			h.streamLive.Add(-1)
+			h.pool().rejectFull()
+			p.release()
+			q.Close()
+			continue
+		}
+		h.wg.Go(func() {
 			defer h.streamLive.Add(-1)
-			nc, e := accept(ctx)
-			if e == nil {
-				h.serveStream(ctx, nc, release, 0)
-			} else {
-				release()
+			wait, cancel := context.WithDeadline(ctx, p.start.Add(helloTimeout))
+			nc, err := q.Stream(wait)
+			cancel()
+			if err != nil {
+				p.quicClosed(q.Context())
+				q.Close()
+				return
 			}
-		}()
+			h.serveStream(ctx, nc, p, 0)
+		})
 	}
 }
