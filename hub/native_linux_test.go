@@ -1,0 +1,258 @@
+//go:build xtunbench
+
+package hub
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/sagernet/gvisor/pkg/buffer"
+	"github.com/sagernet/gvisor/pkg/tcpip"
+	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
+	"github.com/sagernet/gvisor/pkg/tcpip/header"
+	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
+	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv4"
+	"github.com/sagernet/gvisor/pkg/tcpip/stack"
+	"github.com/sagernet/gvisor/pkg/tcpip/transport/tcp"
+	"github.com/splify2/xsteer/client"
+	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/internal/qos"
+	"github.com/splify2/xsteer/route"
+	"github.com/splify2/xsteer/transport"
+	"github.com/splify2/xsteer/tun"
+)
+
+// Стенд без CAP_NET_ADMIN. Задержка стоит между внутренним TCP и
+// чтением TUN. Транспорт самого туннеля работает через loopback.
+type benchTun struct {
+	l     *channel.Endpoint
+	q     chan scheduled
+	ready chan []byte
+	first []byte
+}
+type scheduled struct {
+	b  []byte
+	at time.Time
+}
+
+func (d *benchTun) WaitRead(t time.Duration) (bool, error) {
+	if d.first == nil {
+		select {
+		case d.first = <-d.ready:
+		case <-time.After(t):
+		}
+	}
+	return d.first != nil, nil
+}
+func (d *benchTun) Read(b []byte) (int, error) {
+	p := d.first
+	d.first = nil
+	if p == nil {
+		select {
+		case p = <-d.ready:
+		default:
+			return 0, tun.ErrAgain
+		}
+	}
+	return copy(b, p), nil
+}
+func (d *benchTun) Write(b []byte) (int, error) {
+	p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(bytes.Clone(b))})
+	d.l.InjectInbound(ipv4.ProtocolNumber, p)
+	p.DecRef()
+	return len(b), nil
+}
+func (d *benchTun) schedule(ctx context.Context) {
+	defer close(d.q)
+	var next time.Time
+	for {
+		p := d.l.ReadContext(ctx)
+		if p == nil {
+			return
+		}
+		v := p.ToView()
+		b := bytes.Clone(v.AsSlice())
+		v.Release()
+		p.DecRef()
+		if at := time.Now().Add(13 * time.Millisecond); at.After(next) {
+			next = at
+		}
+		next = next.Add(time.Duration(8*len(b)) * time.Nanosecond)
+		select {
+		case d.q <- scheduled{b, next}:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+func (d *benchTun) deliver(ctx context.Context) {
+	for v := range d.q {
+		if delay := time.Until(v.at); delay > 0 {
+			time.Sleep(delay)
+		}
+		select {
+		case d.ready <- v.b:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+func (*benchTun) Name() string     { return "bench" }
+func (*benchTun) Flush() error     { return nil }
+func (*benchTun) Close() error     { return nil }
+func (*benchTun) SetMTU(int) error { return nil }
+
+// TestNative запускается в двух процессах из tests/xtun/native.sh.
+func TestNative(t *testing.T) {
+	ctx := t.Context()
+	mode, dir := os.Getenv("XS_MODE"), os.Getenv("XS_WORK")
+	if dir == "" {
+		t.Skip("запускайте через tests/xtun/native.sh")
+	}
+	hub := os.Getenv("XS_ROLE") == "hub"
+	slot := byte(2)
+	role := conf.RoleSpoke
+	profile := mode
+	if hub {
+		role = conf.RoleHub
+		slot = 1
+		profile = "hub"
+	}
+	cfg, sec, e := conf.Load(filepath.Join(dir, profile+".conf"), role)
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}})
+	defer s.Close()
+	d := &benchTun{l: channel.New(16384, 1439, ""), q: make(chan scheduled, 16384), ready: make(chan []byte, 16384)}
+	go d.schedule(ctx)
+	go d.deliver(ctx)
+	chk := func(err tcpip.Error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	chk(s.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: 2 << 20, Max: 4 << 20}))
+	chk(s.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: 2 << 20, Max: 4 << 20}))
+	chk(s.CreateNIC(1, d.l))
+	a := tcpip.AddrFrom4([4]byte{10, 79, 0, slot})
+	chk(s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: a.WithPrefix()}, stack.AddressProperties{}))
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+	addr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 79, 0, 1}), Port: 5201}
+	portFile := filepath.Join(dir, "port")
+	if hub {
+		if os.Getenv("XS_BULK") == "1" {
+			cfg.Traffic = []qos.Rule{{Protocol: 6, Port: 5201, Class: qos.Bulk}}
+		}
+		h := &Hub{opt: Options{Sec: sec, Conf: cfg}, router: route.NewRouter(cfg.Peers), dev: shareDevs([]tun.Device{d})}
+		w := &worker{h: h, dev: d}
+		go w.tunLoop(ctx)
+		var port int
+		if mode == "tcp" {
+			l, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			port = l.Addr().(*net.TCPAddr).Port
+			go h.streamServe(ctx, l)
+		} else {
+			l, err := transport.Listen("127.0.0.1:0", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			port = l.Addr().(*net.UDPAddr).Port
+			go func() {
+				for {
+					accept, e := l.Accept(ctx)
+					if e != nil {
+						return
+					}
+					nc, e := accept(ctx)
+					if e != nil {
+						return
+					}
+					go h.streamConn(ctx, nc)
+				}
+			}()
+		}
+		ln, err := gonet.ListenTCP(s, addr, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		if err := os.WriteFile(portFile, []byte(strconv.Itoa(port)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		conn, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		buf := make([]byte, 128<<10)
+		for total := 0; total < 200000000; {
+			n, err := conn.Write(buf[:min(len(buf), 200000000-total)])
+			if err != nil {
+				t.Fatal(err)
+			}
+			total += n
+		}
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		conn.Read(buf)
+		fmt.Printf("Hub dropped %d\n", h.stats.dropped.Load())
+		return
+	}
+	port, e := os.ReadFile(portFile)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cfg.Peers[0].Endpoint = "127.0.0.1"
+	cfg.Peers[0].EndpointPort, e = strconv.Atoi(string(port))
+	if e != nil {
+		t.Fatal(e)
+	}
+	cc, _ := strconv.Atoi(os.Getenv("XS_CONNS"))
+	rate, _ := strconv.Atoi(os.Getenv("XS_RATE"))
+	cfg.ReceiveKbps = uint32(rate)
+	ready := make(chan *client.Client, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- client.Run(ctx, client.Options{AESPreferred: true, Managed: true, NoNetWatch: true, Devs: []tun.Device{d}, Conf: cfg, Sec: sec, Conns: cc, Ready: func(c *client.Client) { ready <- c }})
+	}()
+	var user *client.Client
+	select {
+	case user = <-ready:
+	case e := <-done:
+		t.Fatal(e)
+	}
+	time.Sleep(time.Second)
+	c, err := gonet.DialContextTCP(ctx, s, addr, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	begin := time.Now()
+	total := 0
+	b := make([]byte, 128<<10)
+	for total < 200000000 {
+		n, err := c.Read(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += n
+	}
+	speed := float64(total) * 8 / time.Since(begin).Seconds() / 1e6
+	js, _ := json.Marshal(user.Snapshot(""))
+	fmt.Printf("RESULT %.2f Mbps %d bytes %s\n", speed, total, js)
+	c.Write([]byte{1})
+	time.Sleep(250 * time.Millisecond)
+}
