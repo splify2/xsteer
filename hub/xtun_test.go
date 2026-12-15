@@ -324,14 +324,24 @@ func runXTun(t *testing.T, rights uint16, conns int, mode string, rekey bool) {
 		}
 	}
 	if rights&provider.Link != 0 {
+		// В первом отчёте после замены IK ещё возможна доля 1/2.
+		// Хаб расширяет долю на ближайшем секундном такте, затем
+		// результат виден клиенту в следующем двухсекундном отчёте.
+		restoreBy := time.Now().Add(4 * time.Second)
 		for {
 			if paths := c.Snapshot(d.Name()).Paths; len(paths) > 0 {
-				if v := paths[0].Peer.Delivery; v.Mode != "brutal" || v.Target != 12000 || v.Requested != 24000 {
+				v := paths[0].Peer.Delivery
+				if v.Mode != "brutal" || v.Requested != 24000 {
 					t.Fatal("нет телеметрии xlink", v)
 				} else if local := paths[0].Local.Delivery; local != v {
 					t.Fatal("режим доставки в состоянии", local, v)
 				}
-				break
+				if v.Target == 12000 {
+					break
+				}
+				if !rekey || v.Target != 6000 || time.Now().After(restoreBy) {
+					t.Fatal("не восстановлена доля хаба после замены канала", v)
+				}
 			}
 			select {
 			case <-ctx.Done():
