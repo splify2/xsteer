@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -93,6 +94,7 @@ var streamAcceptPause = 20 * time.Millisecond
 
 // streamListen поднимает слушателя и обслуживает соединения до отмены контекста.
 func (h *Hub) streamListen(ctx context.Context, port int) error {
+	h.watchAdmissionDirectory(ctx)
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
 		return fmt.Errorf("слушатель потока на :%d: %w", port, err)
@@ -323,7 +325,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, p *handshake, outerU
 
 	// Рукопожатие с крышкой по времени: соединение, которое молчит после SYN, не должно занимать
 	// горутину и память бесконечно — на публичный порт стучится кто угодно.
-	if nc.SetDeadline(p.start.Add(helloTimeout)) != nil {
+	if !setDeadline(nc, p.start.Add(helloTimeout)) {
 		return
 	}
 
@@ -346,7 +348,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, p *handshake, outerU
 	}
 	rec := make([]byte, wire.RecHdr+n)
 	copy(rec, hdr[:])
-	if err := st.ReadFull(rec[wire.RecHdr:]); err != nil || !p.hello() || nc.SetDeadline(p.end) != nil {
+	if err := st.ReadFull(rec[wire.RecHdr:]); err != nil || !p.hello() || !setDeadline(nc, p.end) {
 		return
 	}
 
@@ -795,6 +797,7 @@ func (h *Hub) listenQUIC(addr string) (*transport.Listener, error) {
 }
 
 func (h *Hub) quicListen(ctx context.Context, port int) error {
+	h.watchAdmissionDirectory(ctx)
 	l, e := h.listenQUIC(fmt.Sprintf(":%d", port))
 	if e != nil {
 		return e
@@ -852,4 +855,11 @@ func (h *Hub) reserveChannel(peer, id int, tunnel bool) bool {
 		return false
 	}
 	return true
+}
+
+// setDeadline допускает соединения без поддержки сроков (os.File из socketpair в стендах):
+// рукопожатие всё равно ограничено таймером пула приёма, который закрывает соединение.
+func setDeadline(nc net.Conn, t time.Time) bool {
+	err := nc.SetDeadline(t)
+	return err == nil || errors.Is(err, os.ErrNoDeadline)
 }

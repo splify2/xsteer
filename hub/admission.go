@@ -25,7 +25,7 @@ const (
 	// в 6 с; строгий срок нужен только под нагрузкой, где своих пропускает жетон.
 	relaxedTimeout = 15 * time.Second
 	quicTimeout    = 4 * time.Second
-	sourceLimit    = 4
+	sourceLimit    = 12 // C-клиент при переподключении: 4 пути xtun + 1 замена ключей, xlink, dns/down/lossless, до 3 проб
 	sourceHistory  = 4096
 	tokenCost      = time.Second / 10
 	burst          = 20 * tokenCost
@@ -96,18 +96,21 @@ type AdmissionStats struct {
 }
 
 type admission struct {
-	once    sync.Once
-	mu      sync.Mutex
-	stats   AdmissionStats
-	sources map[netip.Addr]*source
-	idle    list.List
-	regular map[*handshake]struct{}
+	once     sync.Once
+	watch    sync.Once
+	mu       sync.Mutex
+	stats    AdmissionStats
+	sources  map[netip.Addr]*source
+	idle     list.List
+	regular  map[*handshake]struct{}
+	nodes    map[netip.Addr]bool
+	nodesEnd uint64
 }
 
 type source struct {
 	key                         netip.Addr
 	idle                        *list.Element
-	normal, checks              handshakeBucket
+	normal                      handshakeBucket
 	knownUntil                  time.Time
 	pending, checking, priority int
 }
@@ -172,9 +175,48 @@ func (a *admission) snapshot() AdmissionStats {
 	return a.stats
 }
 
+// Каталог проверяем до старта слушателей и обновляем вне Accept и
+// ConnContext. Чтение файла и блокировка панели не задерживают приём.
+func (h *Hub) watchAdmissionDirectory(ctx context.Context) {
+	if !h.opt.Conf.Provider || h.opt.Policy == nil && h.opt.Conf.ServiceDir == "" {
+		return
+	}
+	a := h.pool()
+	a.watch.Do(func() {
+		refresh := func() {
+			d, _ := h.directory(h.pathTrust())
+			nodes := make(map[netip.Addr]bool, len(d.Nodes))
+			for _, n := range d.Nodes {
+				nodes[n.Addr.Addr()] = true
+			}
+			a.mu.Lock()
+			a.nodes, a.nodesEnd = nodes, d.End
+			a.mu.Unlock()
+		}
+		refresh()
+		h.wg.Go(func() {
+			tick := time.NewTicker(time.Second)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					refresh()
+				}
+			}
+		})
+	})
+}
+
 // loaded вызывается под mu. Резервные места не входят в общий пул.
 func (a *admission) loaded() bool {
 	return a.stats.Pending*2 > a.stats.Limit
+}
+
+// Исключение действует только для полного внешнего IP из действующего каталога.
+func (a *admission) member(ip netip.Addr, now time.Time) bool {
+	return a.nodes[ip] && uint64(now.Unix()) < a.nodesEnd
 }
 
 func (a *admission) retry() bool {
@@ -248,11 +290,19 @@ func (p *handshake) retire() {
 func (a *admission) victim() *handshake {
 	// У группы за NAT несколько первых записей часто приходят подряд.
 	// Если есть зависшие соединения, даём новой группе время на первый обмен.
-	cutoff := time.Now().Add(-250 * time.Millisecond)
+	now := time.Now()
+	cutoff := now.Add(-250 * time.Millisecond)
 	var oldest *handshake
+	var busiest int
 	for p := range a.regular {
 		if p.abort == nil {
 			continue
+		}
+		// В общем пуле узел и обладатель жетона по-прежнему могут
+		// уступить место из-за задержки, но не из-за соседей за NAT.
+		count := p.src.pending
+		if p.valid || a.member(p.ip, now) {
+			count = 0
 		}
 		if oldest != nil {
 			slow, wasSlow := p.start.Before(cutoff), oldest.start.Before(cutoff)
@@ -261,8 +311,8 @@ func (a *admission) victim() *handshake {
 				if !slow {
 					continue
 				}
-			case p.src.pending != oldest.src.pending:
-				if p.src.pending < oldest.src.pending {
+			case count != busiest:
+				if count < busiest {
 					continue
 				}
 			default:
@@ -271,7 +321,7 @@ func (a *admission) victim() *handshake {
 				}
 			}
 		}
-		oldest = p
+		oldest, busiest = p, count
 	}
 	return oldest
 }
@@ -307,29 +357,30 @@ func (h *Hub) reserveHandshake(ip netip.Addr, start time.Time, quic bool, abort 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	s := a.source(ip)
-	limit := sourceLimit
-	if !a.loaded() {
-		limit = min(2*limit, max(limit, a.stats.Limit/4))
-	}
 	p := &handshake{pool: a, src: s, ip: ip, start: start, abort: abort, deadline: start.Add(helloTimeout), end: start.Add(handshakeTimeout)}
 	if quic {
 		p.end = start.Add(quicTimeout)
 	}
-	// При исчерпании лимита оставляем ограниченный путь до проверки
-	// msg1. Дальше сюда можно пройти только с действительным жетоном.
-	over := ip.IsValid() && (s.pending+s.checking >= limit || !s.normal.take(start))
-	p.charged = !over
-	// У знакомого адреса сначала читаем жетон. При полном пуле это
-	// позволяет провести переподключение без вытеснения другого пира.
-	check := start.Before(s.knownUntil) && s.checking < sourceLimit &&
-		a.stats.Checking < a.stats.Limit/4
+	// До половины пула даже большой всплеск за NAT не тратит ведро.
+	limited := a.loaded() && ip.IsValid() && !a.member(ip, start)
+	over := limited && (s.pending+s.checking >= sourceLimit || !s.normal.take(start))
+	p.charged = limited && !over
+	// Жетон виден только в msg1. Знакомым адресам даём резерв сразу,
+	// остальным в режиме провайдера — при превышении квоты. Так жетон
+	// работает и после перезапуска или вытеснения адреса из истории.
+	provider := h.opt.Conf != nil && h.opt.Conf.Provider
+	check := limited && (start.Before(s.knownUntil) || over && provider)
 	switch {
-	case check && (over || a.loaded()) && s.checks.take(start):
+	case check && a.stats.Checking < a.stats.Limit/4:
 		p.lane = checking
 		s.checking++
 		a.stats.Checking++
 	case over:
-		a.stats.Address++
+		if check {
+			a.stats.Pool++
+		} else {
+			a.stats.Address++
+		}
 		a.park(s)
 		return nil
 	case !a.insert(p):
@@ -408,8 +459,7 @@ func (p *handshake) admit(offered, valid bool) bool {
 	if offered && !valid {
 		a.stats.InvalidToken++
 	}
-	if valid && (a.loaded() || p.lane == checking) &&
-		a.stats.Priority < a.stats.Limit/4 && s.priority < sourceLimit {
+	if valid && (a.loaded() || p.lane == checking) && a.stats.Priority < a.stats.Limit/4 {
 		p.remove()
 		p.lane = priority
 		a.stats.Priority++
@@ -417,7 +467,9 @@ func (p *handshake) admit(offered, valid bool) bool {
 		s.priority++
 	}
 	if p.lane == checking {
-		if !p.charged {
+		// Полный приоритетный резерв не отменяет действительный жетон.
+		// Если нагрузка уже спала, обычное место доступно и без жетона.
+		if !valid && !p.charged && a.loaded() && !a.member(p.ip, time.Now()) {
 			a.stats.Address++
 			p.retire()
 			return false
