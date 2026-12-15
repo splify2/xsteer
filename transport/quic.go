@@ -42,6 +42,11 @@ type conn struct {
 	socket      net.PacketConn
 	acked, lost atomic.Uint64
 	tun         atomic.Bool
+	wide        atomic.Bool
+	ackRun      atomic.Uint32
+	bulkUntil   atomic.Int64
+	bdp         atomic.Int64
+	pathLoss    atomic.Uint32
 	warmUntil   atomic.Int64
 	loss        atomic.Uint32
 	once        sync.Once
@@ -60,7 +65,10 @@ func (c *conn) Close() error {
 	return nil
 }
 func (c *conn) install(sender cc.CongestionControlEx) {
+	_, brutalDown := sender.(downBrutal)
+	_, brutalUp := sender.(*brutal.BrutalSender)
 	c.q.SetCongestionControl(&delaySender{
+		path: c, adaptive: !brutalDown && !brutalUp,
 		CongestionControlEx: &countedSender{CongestionControlEx: sender, acked: &c.acked, lost: &c.lost},
 		enabled:             &c.tun,
 		warmUntil:           &c.warmUntil,
@@ -251,6 +259,8 @@ func (l *Listener) Accept(ctx context.Context) (func(context.Context) (net.Conn,
 
 func (c *conn) SendDatagram(p []byte) error                         { return c.q.SendDatagram(p) }
 func (c *conn) ReceiveDatagram(ctx context.Context) ([]byte, error) { return c.q.ReceiveDatagram(ctx) }
+
+func (c *conn) TryReceiveDatagram() []byte { return c.q.TryReceiveDatagram() }
 
 func (c *conn) SupportsDatagrams() bool {
 	d := c.q.ConnectionState().SupportsDatagrams
