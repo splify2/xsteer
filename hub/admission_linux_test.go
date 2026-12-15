@@ -287,6 +287,9 @@ func TestAdmissionLoad(t *testing.T) {
 				s := samples[j]
 				slices.Sort(s)
 				t.Logf("%s %d/%d", name, len(s), admissionRounds)
+				if len(s) != admissionRounds {
+					t.Errorf("%s: потеряно подключений %d", name, admissionRounds-len(s))
+				}
 				if len(s) > 0 {
 					t.Logf("p50=%v p95=%v", s[(len(s)-1)/2], s[(95*len(s)-1)/100])
 				}

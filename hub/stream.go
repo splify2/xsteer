@@ -93,6 +93,7 @@ var streamAcceptPause = 20 * time.Millisecond
 
 // streamListen поднимает слушателя и обслуживает соединения до отмены контекста.
 func (h *Hub) streamListen(ctx context.Context, port int) error {
+	h.watchAdmissionDirectory(ctx)
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
 		return fmt.Errorf("слушатель потока на :%d: %w", port, err)
@@ -789,6 +790,7 @@ func (h *Hub) listenQUIC(addr string) (*transport.Listener, error) {
 }
 
 func (h *Hub) quicListen(ctx context.Context, port int) error {
+	h.watchAdmissionDirectory(ctx)
 	l, e := h.listenQUIC(fmt.Sprintf(":%d", port))
 	if e != nil {
 		return e

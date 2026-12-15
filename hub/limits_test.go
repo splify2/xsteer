@@ -2,14 +2,20 @@ package hub
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/noise"
+	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/transport"
+	"github.com/splify2/xsteer/xlink"
 )
 
 func TestHandshakeSlots(t *testing.T) {
@@ -28,6 +34,106 @@ func TestHandshakeSlots(t *testing.T) {
 	if a.snapshot().Pool != 1 {
 		t.Fatal(a.snapshot())
 	}
+}
+
+func fillAdmission(t *testing.T, h *Hub, n int) {
+	t.Helper()
+	for i := range n {
+		ip := netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)})
+		p := h.reserveHandshake(ip, time.Now(), false, func() {})
+		if p == nil {
+			t.Fatal("не удалось занять фоновое место", i)
+		}
+		t.Cleanup(func() { p.release() })
+	}
+}
+
+func TestAdmissionDeviceBurst(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		busy int
+	}{{"idle", 0}, {"60%", 24}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newStand(t).h
+			a := h.pool()
+			a.stats.Limit = 40
+			fillAdmission(t, h, tc.busy)
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			h.wg.Go(func() { h.streamServe(ctx, ln) })
+			defer func() { cancel(); h.wg.Wait() }()
+
+			// Все восемь соединений одного ключа держим до подтверждения IK.
+			// Проверяем именно приём, до распределения рабочих слотов xtun.
+			priv, _ := standKeypair(t, 1)
+			_, pub := standKeypair(t, 2)
+			var wg sync.WaitGroup
+			for i := range 8 {
+				wg.Go(func() {
+					nc, err := net.DialTimeout("tcp4", ln.Addr().String(), 2*time.Second)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					t.Cleanup(func() { nc.Close() })
+					nc.SetDeadline(time.Now().Add(2 * time.Second))
+					hs := new(noise.HS)
+					defer hs.Wipe()
+					msg, err := hs.ClientHello(priv, pub, "localhost", 1439, i%4, true, false, nil)
+					if err == nil {
+						_, err = nc.Write(msg)
+					}
+					if err == nil {
+						var hdr [1]byte
+						if _, err = nc.Read(hdr[:]); err == nil && hdr[0] != 0x16 {
+							t.Errorf("ответ IK %x", hdr)
+						}
+					}
+					if err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			wg.Wait()
+			if s := a.snapshot(); s.Pending != tc.busy+8 || s.Address != 0 || s.Pool != 0 {
+				t.Fatal(s)
+			}
+		})
+	}
+}
+
+func TestAdmissionLoadThreshold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &Hub{}
+		a := h.pool()
+		a.stats.Limit = 48
+		ip := netip.MustParseAddr("192.0.2.1")
+		take := func() *handshake { return h.reserveHandshake(ip, time.Now(), false, nil) }
+		for range 50 {
+			if p := take(); p == nil || !p.release() {
+				t.Fatal("адресное ведро сработало без нагрузки", a.snapshot())
+			}
+		}
+		for range 24 {
+			p := take()
+			if p == nil {
+				t.Fatal("адресный предел сработал до половины пула", a.snapshot())
+			}
+			defer p.release()
+		}
+		for range 2 {
+			p := take()
+			if p == nil || take() != nil || !p.release() {
+				t.Fatal("переход через половину пула", a.snapshot())
+			}
+		}
+		if s := a.snapshot(); s.Address != 2 || s.Pending != 24 {
+			t.Fatal(s)
+		}
+	})
 }
 
 func TestAdmissionFairness(t *testing.T) {
@@ -51,16 +157,13 @@ func TestAdmissionFairness(t *testing.T) {
 		}
 		first := add(0, ip)
 		old := add(1, v6)
-		for i := range 3 {
+		for i := range 6 {
 			add(i+2, v6.Next())
-		}
-		for i := range 3 {
-			add(i+5, ip.Next())
 		}
 		if a.retry() {
 			t.Fatal("Retry на половине пула")
 		}
-		add(8, ip.Next().Next())
+		add(8, v6.Next())
 		if !a.retry() {
 			t.Fatal("не включился Retry")
 		}
@@ -93,6 +196,9 @@ func TestAdmissionBucketAndHistory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := &Hub{}
 		a := h.pool()
+		a.stats.Limit = 16
+		const busy = 9
+		fillAdmission(t, h, busy)
 		ip := netip.MustParseAddr("192.0.2.1")
 		take := func() *handshake { return h.reserveHandshake(ip, time.Now(), false, func() {}) }
 		for range 20 {
@@ -113,11 +219,11 @@ func TestAdmissionBucketAndHistory(t *testing.T) {
 			ip = ip.Next()
 			take().release()
 		}
-		if len(a.sources) != sourceHistory+1 || a.sources[held.ip] != held.src {
+		if len(a.sources) != sourceHistory+busy+1 || a.sources[held.ip] != held.src {
 			t.Fatal("история", len(a.sources))
 		}
 		held.release()
-		if len(a.sources) != sourceHistory {
+		if len(a.sources) != sourceHistory+busy {
 			t.Fatal("история", len(a.sources))
 		}
 	})
@@ -144,7 +250,7 @@ func TestAdmissionPriority(t *testing.T) {
 		}
 		for i := range 16 {
 			addr := ip
-			if i >= 4 {
+			if i >= 8 {
 				addr = netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 10)})
 			}
 			add(addr)
@@ -170,6 +276,130 @@ func TestAdmissionPriority(t *testing.T) {
 		synctest.Wait()
 		if s := a.snapshot(); s.Pending+s.Priority+s.Checking != 0 || s.Promoted != 1 || s.InvalidToken != 2 {
 			t.Fatal(s)
+		}
+	})
+}
+
+func TestAdmissionReconnectBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &Hub{opt: Options{Conf: &conf.Conf{Provider: true}}}
+		a := h.pool()
+		a.stats.Limit = 40
+		fillAdmission(t, h, 24)
+		ip := netip.MustParseAddr("192.0.2.1")
+		add := func() *handshake {
+			p := h.reserveHandshake(ip, time.Now(), false, func() {})
+			if p == nil {
+				t.Fatal("отказ до проверки жетона", a.snapshot())
+			}
+			return p
+		}
+		for range 20 {
+			add().release()
+		}
+		// После перезапуска хаба или вытеснения из истории адреса может не
+		// быть среди знакомых. Жетон по-прежнему проверяется по ключу и IP.
+		if add().admit(false, false) || add().admit(true, false) {
+			t.Fatal("без действительного жетона обошли ведро")
+		}
+		if p := add(); !p.admit(true, true) || !p.finish(true) {
+			t.Fatal("верный жетон не прошёл с пустым ведром")
+		}
+		for round := range 3 {
+			var pending [8]*handshake
+			for i := range pending {
+				pending[i] = add()
+			}
+			for _, p := range pending {
+				if !p.admit(true, true) {
+					t.Fatal("адресный предел для верного жетона", a.snapshot())
+				}
+			}
+			if round == 0 {
+				// Заполняем весь приоритет. Следующий жетон даёт право
+				// на обычное место, даже если ведро пусто.
+				for range 2 {
+					p := add()
+					if !p.admit(true, true) {
+						t.Fatal("нет приоритета")
+					}
+					defer p.release()
+				}
+				p := add()
+				if !p.admit(true, true) || p.lane != regular || !p.finish(true) {
+					t.Fatal("не сработал возврат в обычный пул", a.snapshot())
+				}
+			}
+			for _, p := range pending {
+				if !p.finish(true) {
+					t.Fatal("потеряно место")
+				}
+			}
+		}
+		if s := a.snapshot(); s.Address != 2 || s.InvalidToken != 1 || s.Pool != 0 || s.Checking != 0 || s.Priority != 2 || s.Pending != 24 {
+			t.Fatal(s)
+		}
+	})
+}
+
+type admissionPolicy struct {
+	Policy
+	mu    sync.Mutex
+	trust provider.Trust
+	raw   []byte
+}
+
+func (p *admissionPolicy) Directory() (provider.Trust, []byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.trust, p.raw
+}
+
+func TestAdmissionDirectory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		node := xlink.Node{Key: [32]byte{1}, Addr: netip.MustParseAddrPort("192.0.2.1:443"), Modes: 3}
+		dir := xlink.Directory{End: uint64(time.Now().Unix()) + 600, Nodes: []xlink.Node{node}}
+		raw, err := dir.Sign(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pol := &admissionPolicy{trust: provider.Trust{Root: [32]byte(pub)}, raw: raw}
+		h := &Hub{opt: Options{Conf: &conf.Conf{Provider: true}, Policy: pol}}
+		a := h.pool()
+		a.stats.Limit = 80
+		fillAdmission(t, h, 48)
+		ctx, cancel := context.WithCancel(t.Context())
+		h.watchAdmissionDirectory(ctx)
+		defer func() { cancel(); h.wg.Wait() }()
+		ip := node.Addr.Addr()
+		evicted := make(chan struct{}, 32)
+		for i := range 32 {
+			p := h.reserveHandshake(ip, time.Now(), i%2 == 0, func() { evicted <- struct{}{} })
+			if p == nil || !p.admit(false, false) {
+				t.Fatal("узел отсечён по адресу", i, a.snapshot())
+			}
+			defer p.release()
+		}
+		p := h.reserveHandshake(ip.Next(), time.Now(), false, func() {})
+		if p == nil {
+			t.Fatal("нет места для нового адреса")
+		}
+		defer p.release()
+		synctest.Wait()
+		if s := a.snapshot(); s.Address != 0 || s.Pending != 80 || s.Priority+s.Checking != 0 || s.Evicted != 1 || len(evicted) != 0 {
+			t.Fatal(s)
+		}
+		pol.mu.Lock()
+		pol.trust.Blocked = map[[32]byte]bool{node.Key: true}
+		pol.mu.Unlock()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if p := h.reserveHandshake(ip, time.Now(), false, nil); p != nil && p.admit(false, false) {
+			t.Fatal("исключение осталось после отзыва")
 		}
 	})
 }
