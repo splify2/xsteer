@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -154,28 +155,43 @@ func TestNative(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	upload := os.Getenv("XS_UPLOAD") == "1"
+	sender := hub != upload
 	var link *benchLink
 	if os.Getenv("XS_OUTER") != "1" {
-		link = newBenchLink(t, !hub)
+		link = newBenchLink(t, !sender)
 	}
 	size := benchInt(t, "XS_BYTES", 200000000)
 	if size == 0 {
 		t.Fatal("XS_BYTES должен быть положительным")
 	}
-	s, d := newBenchStack(t, ctx, [4]byte{10, 79, 0, slot}, 1439, 4<<20, hub, link)
+	s, d := newBenchStack(t, ctx, [4]byte{10, 79, 0, slot}, 1439, 4<<20, sender, link)
 	addr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 79, 0, 1}), Port: 5201}
 	portFile := filepath.Join(dir, "port")
-	if hub {
+	var dev tun.Device = d
+	var gro *tun.BenchGRO
+	if sender {
 		if os.Getenv("XS_BULK") == "1" {
 			cfg.Traffic = []qos.Rule{{Protocol: 6, Port: 5201, Class: qos.Bulk}}
 		}
-		h := &Hub{opt: Options{Sec: sec, Conf: cfg}, router: route.NewRouter(cfg.Peers), dev: shareDevs([]tun.Device{d})}
-		w := &worker{h: h, dev: d}
-		var gro *tun.BenchGRO
 		if every := benchInt(t, "XS_GRO_EVERY", 0); every > 0 {
 			gro = tun.NewBenchGRO(d, every)
-			w.dev = gro
+			dev = gro
 		}
+		defer func() {
+			var pairs, lost, police uint64
+			if gro != nil {
+				pairs, lost = gro.Stats()
+			}
+			if d.link != nil {
+				police = d.link.dropped.Load()
+			}
+			fmt.Printf("GRO pairs %d drops %d policer %d TCP repeats %d\n", pairs, lost, police, d.repeat.Load())
+		}()
+	}
+	if hub {
+		h := &Hub{opt: Options{Sec: sec, Conf: cfg}, router: route.NewRouter(cfg.Peers), dev: shareDevs([]tun.Device{dev})}
+		w := &worker{h: h, dev: dev}
 		go w.tunLoop(ctx)
 		var port int
 		if mode == "tcp" {
@@ -220,25 +236,19 @@ func TestNative(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer conn.Close()
-		buf := make([]byte, 128<<10)
-		for total := 0; total < size; {
-			n, err := conn.Write(buf[:min(len(buf), size-total)])
-			if err != nil {
+		if upload {
+			elapsed := benchReceive(t, conn, size)
+			if err := binary.Write(conn, binary.BigEndian, elapsed); err != nil {
 				t.Fatal(err)
 			}
-			total += n
+		} else {
+			benchSend(t, conn, size)
 		}
 		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		conn.Read(buf)
-		var pairs, lost uint64
-		if gro != nil {
-			pairs, lost = gro.Stats()
+		if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+			t.Fatal(err)
 		}
-		var police uint64
-		if d.link != nil {
-			police = d.link.dropped.Load()
-		}
-		fmt.Printf("Hub dropped %d GRO pairs %d drops %d policer %d TCP repeats %d\n", h.stats.dropped.Load(), pairs, lost, police, d.repeat.Load())
+		fmt.Printf("Hub dropped %d\n", h.stats.dropped.Load())
 		return
 	}
 	port, e := os.ReadFile(portFile)
@@ -251,12 +261,16 @@ func TestNative(t *testing.T) {
 		t.Fatal(e)
 	}
 	cc, _ := strconv.Atoi(os.Getenv("XS_CONNS"))
-	rate, _ := strconv.Atoi(os.Getenv("XS_RATE"))
-	cfg.ReceiveKbps = uint32(rate)
+	rate := benchInt(t, "XS_RATE", 0)
+	if upload {
+		cfg.BrutalBPS = uint64(rate) * 125
+	} else {
+		cfg.ReceiveKbps = uint32(rate)
+	}
 	ready := make(chan *client.Client, 1)
 	done := make(chan error, 1)
 	go func() {
-		done <- client.Run(ctx, client.Options{AESPreferred: true, Managed: true, NoNetWatch: true, Devs: []tun.Device{d}, Conf: cfg, Sec: sec, Conns: cc, Ready: func(c *client.Client) { ready <- c }})
+		done <- client.Run(ctx, client.Options{AESPreferred: true, Managed: true, NoNetWatch: true, Devs: []tun.Device{dev}, Conf: cfg, Sec: sec, Conns: cc, Ready: func(c *client.Client) { ready <- c }})
 	}()
 	var user *client.Client
 	select {
@@ -270,21 +284,48 @@ func TestNative(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	var elapsed time.Duration
+	if upload {
+		benchSend(t, c, size)
+		// Замер всегда делает получатель. Хаб возвращает длительность
+		// по внутреннему TCP, пока обе стороны туннеля ещё работают.
+		if err := binary.Read(c, binary.BigEndian, &elapsed); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		elapsed = benchReceive(t, c, size)
+	}
+	speed := float64(size) * 8 / elapsed.Seconds() / 1e6
+	js, _ := json.Marshal(user.Snapshot(""))
+	fmt.Printf("RESULT %.2f Mbps %d bytes %s\n", speed, size, js)
+	if _, err := c.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(250 * time.Millisecond)
+}
+
+func benchSend(t *testing.T, c net.Conn, size int) {
+	buf := make([]byte, 128<<10)
+	for total := 0; total < size; {
+		n, err := c.Write(buf[:min(len(buf), size-total)])
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += n
+	}
+}
+
+func benchReceive(t *testing.T, c net.Conn, size int) time.Duration {
 	begin := time.Now()
-	total := 0
 	b := make([]byte, 128<<10)
-	for total < size {
+	for total := 0; total < size; {
 		n, err := c.Read(b)
 		if err != nil {
 			t.Fatal(err)
 		}
 		total += n
 	}
-	speed := float64(total) * 8 / time.Since(begin).Seconds() / 1e6
-	js, _ := json.Marshal(user.Snapshot(""))
-	fmt.Printf("RESULT %.2f Mbps %d bytes %s\n", speed, total, js)
-	c.Write([]byte{1})
-	time.Sleep(250 * time.Millisecond)
+	return time.Since(begin)
 }
 
 func newBenchStack(t *testing.T, ctx context.Context, ip [4]byte, mtu uint32, maxRead int, sender bool, link *benchLink) (*stack.Stack, *benchTun) {
@@ -300,8 +341,11 @@ func newBenchStack(t *testing.T, ctx context.Context, ip [4]byte, mtu uint32, ma
 			t.Fatal(err)
 		}
 	}
-	chk(s.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: 2 << 20, Max: 4 << 20}))
-	chk(s.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: 2 << 20, Max: maxRead}))
+	// Увеличенное окно позволяет воспроизвести всплеск на TUN после
+	// поступления сгруппированных подтверждений.
+	window := benchInt(t, "XS_TCP_BUFFER_KB", 2048) * 1024
+	chk(s.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: window, Max: max(window, 4<<20)}))
+	chk(s.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: window, Max: max(window, maxRead)}))
 	chk(s.CreateNIC(1, d.l))
 	a := tcpip.AddrFrom4(ip)
 	chk(s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: a.WithPrefix()}, stack.AddressProperties{}))

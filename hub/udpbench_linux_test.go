@@ -104,14 +104,15 @@ func TestUDPDelay(t *testing.T) {
 		})
 		return l
 	}
-	up, down := newLane(true), newLane(false)
+	upload := os.Getenv("XS_UPLOAD") == "1"
+	up, down := newLane(!upload), newLane(upload)
 	defer func() {
 		stop()
 		for _, c := range sockets {
 			c.Close()
 		}
 		wg.Wait()
-		fmt.Printf("UDP policer %d\n", down.link.dropped.Load())
+		fmt.Printf("UDP policer %d\n", down.link.dropped.Load()+up.link.dropped.Load())
 	}()
 	route := func(l *lane, c *net.UDPConn, dest netip.AddrPort, b []byte, sz int) {
 		l.Lock()
