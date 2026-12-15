@@ -309,7 +309,7 @@ type Hub struct {
 	streamLive atomic.Int64
 	// Общий предел незавершённых рукопожатий TCP и QUIC. Установившиеся
 	// сессии учитываются только в streamLive.
-	handshakes atomic.Int64
+	admission admission
 
 	// Ограничители частоты слушателя потока. Читаются и пишутся только из streamServe, то есть
 	// из одной горутины: замок им не нужен, как и остальным RateLog в этом движке.
@@ -781,6 +781,9 @@ func Run(ctx context.Context, opt Options) error {
 	}
 	if opt.Conf.Provider && opt.Conf.ServiceDir != "" {
 		h.wg.Go(func() { h.pathLoop(ctx) })
+	}
+	if metrics, ok := opt.Policy.(interface{ ObserveAdmission(AdmissionStats) }); ok {
+		h.wg.Go(func() { h.pool().report(ctx, metrics.ObserveAdmission) })
 	}
 	if opt.Conf.Provider && opt.Conf.Transport != "tcp" {
 		h.wg.Add(1)

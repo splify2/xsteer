@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net/netip"
 	"time"
 
 	"github.com/splify2/xsteer/chello"
@@ -118,6 +119,9 @@ func (p Payload) CanSplit() bool { return p.Flags&FlagSplit != 0 }
 
 // HS — состояние рукопожатия. Живёт от начала до Split и обнуляется сразу после.
 type HS struct {
+	ReconnectIP  netip.Addr // сервер разрешает выдачу после проверки сертификата устройства
+	offered      bool
+	token        reconnectToken
 	ClassFlag    byte
 	PathFlag     byte
 	ReceiveFlag  byte
@@ -350,6 +354,11 @@ func (hs *HS) ClientHello(priv, hubPub [32]byte, sni string, mtu, connID int,
 		return nil, err
 	}
 	hs.sPriv = priv
+	var token reconnectToken
+	var present bool
+	if hs.Provider {
+		token, present = (tokenID{hubPub, ourPub}).lookup()
+	}
 
 	pay := Payload{
 		Ver:   ProtoVer,
@@ -403,6 +412,9 @@ func (hs *HS) ClientHello(priv, hubPub [32]byte, sni string, mtu, connID int,
 			inner = ErrCrypto
 			return inner
 		}
+		if present {
+			return hs.sealReconnect(payload[echUsed:], token)
+		}
 		return nil
 	}
 	car.FillSID = func(sid, hsmsg []byte) error {
@@ -416,6 +428,9 @@ func (hs *HS) ClientHello(priv, hubPub [32]byte, sni string, mtu, connID int,
 		if err := pay.pack(plain[:], hs.rnd); err != nil {
 			inner = err
 			return err
+		}
+		if present {
+			copy(plain[12:], reconnectMarker)
 		}
 		copy(sid, plain[:])
 		if _, err := ak.Seal(sid[:sidPlain+wire.Tag], sidPlain, hsmsg, 0); err != nil {
@@ -698,6 +713,9 @@ func (hs *HS) ServerRead(priv [32]byte, rec []byte, rnd io.Reader) error {
 	if hs.Peer.Ver != ProtoVer || hs.Peer.Flags&FlagProvider != hs.providerFlag() {
 		return ErrVersion
 	}
+	if hs.Provider && string(plain[12:]) == reconnectMarker {
+		hs.readReconnect(ak, rec[ref.ECHOff+echUsed:ref.ECHOff+ref.ECHLen])
+	}
 	copy(hs.sid[:], rec[ref.SIDOff:ref.SIDOff+32])
 	hs.mixHash(rec[ref.HSOff : ref.HSOff+ref.HSLen])
 	return nil
@@ -793,6 +811,9 @@ func (hs *HS) ServerWrite(mtu int) (out []byte, tx, rx *Keys, err error) {
 	out = append(out, 0x17, 0x03, 0x03, byte(body>>8), byte(body))
 	var plain [sidPlain]byte
 	mine := Payload{Ver: ProtoVer, Flags: FlagSplit | hs.providerFlag() | hs.PathFlag | hs.ReceiveFlag | ((hs.datagramFlag() | hs.ClassFlag) & hs.Peer.Flags), MTU: uint16(mtu), Stamp: uint64(time.Now().Unix())}
+	if hs.Provider && hs.ReconnectIP.IsValid() {
+		mine.Flags |= FlagReconnect
+	}
 	if err := mine.pack(plain[:], hs.rnd); err != nil {
 		return nil, nil, nil, err
 	}

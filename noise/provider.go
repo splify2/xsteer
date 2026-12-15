@@ -127,6 +127,7 @@ func (hs *HS) upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 		return nil, nil, e
 	}
 	var offer, reply, ss []byte
+	var reconnect bool
 	var dk *mlkem.DecapsulationKey768
 	if server {
 		offer, e = readInner(s, rx, 1)
@@ -137,6 +138,13 @@ func (hs *HS) upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 			return nil, nil, ErrChannel
 		}
 		m := binary.BigEndian.Uint16(offer[2:])
+		reconnect = m&reconnectMask != 0
+		if reconnect {
+			if !hs.ReconnectIP.IsValid() {
+				return nil, nil, ErrChannel
+			}
+			m &^= reconnectMask
+		}
 		c.Receive, c.ReceiveKbps = m&receiveMask != 0, 0
 		if c.Receive {
 			if hs.ReceiveFlag&FlagReceive == 0 {
@@ -155,6 +163,12 @@ func (hs *HS) upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 		return nil, nil, ErrChannel
 	}
 	cert := c.Mode == 0 || c.Mode >= PathMode
+	if !server {
+		reconnect = hs.Peer.Flags&FlagReconnect != 0 && cert && c.Mode != MeshMode
+	}
+	if reconnect && (!cert || c.Mode == MeshMode) {
+		return nil, nil, ErrChannel
+	}
 	need := c.Mask
 	if c.Mode == PathMode {
 		need |= provider.Link
@@ -206,6 +220,9 @@ func (hs *HS) upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 			return nil, nil, e
 		}
 		offer = append([]byte{2, c.Mode, byte(c.Mask >> 8), byte(c.Mask)}, dk.EncapsulationKey().Bytes()...)
+		if reconnect {
+			offer[2] |= reconnectMask >> 8
+		}
 		if c.Receive {
 			if c.ReceiveKbps > MaxReceiveKbps {
 				return nil, nil, ErrChannel
@@ -279,9 +296,18 @@ func (hs *HS) upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 	if !server {
 		e = sendInner(s, a, 0, digest)
 	}
+	var received reconnectToken
 	if e == nil {
 		var check []byte
 		check, e = readInner(s, b, 0)
+		if e == nil && !server && reconnect {
+			if len(check) != len(digest)+tokenSize {
+				e = ErrAuth
+			} else {
+				copy(received[:], check[len(digest):])
+				check = check[:len(digest)]
+			}
+		}
 		if e == nil && subtle.ConstantTimeCompare(digest, check) != 1 {
 			e = ErrAuth
 		}
@@ -290,6 +316,10 @@ func (hs *HS) upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 		if !c.Valid() {
 			e = provider.ErrCert
 		} else {
+			if reconnect {
+				token := makeToken(hs.sPriv, hs.PeerStatic, hs.ReconnectIP, time.Now().Unix())
+				digest = append(digest, token[:]...)
+			}
 			e = sendInner(s, a, 0, digest)
 		}
 	}
@@ -300,6 +330,9 @@ func (hs *HS) upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 		a.Close()
 		b.Close()
 		return nil, nil, e
+	}
+	if !server && reconnect {
+		(tokenID{hs.rs, local}).store(received)
 	}
 	return a, b, nil
 }

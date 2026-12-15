@@ -26,6 +26,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/splify2/xsteer/hub"
 	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/provider"
@@ -75,6 +76,7 @@ type Member struct {
 	Address, Panel       netip.AddrPort
 }
 type Metrics struct {
+	Admission                                        hub.AdmissionStats
 	PanelPin                                         Key
 	HubUntil                                         uint64
 	LinkKbps                                         uint32
@@ -84,6 +86,7 @@ type Metrics struct {
 	Seen, Measured                                   int64
 	Load, SyncRTT, RTT, Rate, Loss, Slow, Confidence int
 }
+
 type Grant struct {
 	DisplayName, Country string
 	Full                 bool
@@ -181,7 +184,15 @@ func verifyKey(k Key) Key              { return Key(signing(k)[32:]) }
 func passwordHash(password string, salt Key) Key {
 	return Key(argon2.IDKey([]byte(password), salt[:], 3, 64*1024, 1, 32))
 }
-func now() int64                        { return time.Now().Unix() }
+func now() int64 { return time.Now().Unix() }
+func (n *Node) ObserveAdmission(s hub.AdmissionStats) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	m := n.stats[n.id]
+	m.Admission = s
+	n.stats[n.id] = m
+}
+
 func (n *Node) path(name string) string { return filepath.Join(n.cfg.Dir, name) }
 func write(path string, b []byte) error {
 	dir := filepath.Dir(path)

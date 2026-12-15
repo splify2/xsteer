@@ -9,8 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	cc "github.com/sagernet/quic-go/congestion"
-	"github.com/sagernet/quic-go/monotime"
+	"errors"
 	"math/big"
 	"net"
 	"sync"
@@ -19,6 +18,8 @@ import (
 	"time"
 
 	quic "github.com/sagernet/quic-go"
+	cc "github.com/sagernet/quic-go/congestion"
+	"github.com/sagernet/quic-go/monotime"
 	bbr "github.com/sagernet/sing-quic/congestion_meta2"
 	brutal "github.com/sagernet/sing-quic/hysteria/congestion"
 )
@@ -108,7 +109,14 @@ func (c Client) DialQUIC(ctx context.Context, addr string, control func(string, 
 	return nc, nil
 }
 
-type Listener struct{ l *quic.Listener }
+type Listener struct {
+	l interface {
+		Accept(context.Context) (*quic.Conn, error)
+		Close() error
+		Addr() net.Addr
+	}
+	transport *quic.Transport
+}
 
 func Listen(addr string, bps uint64) (*Listener, error) {
 	return Server{}.ListenQUIC(addr, bps)
@@ -117,19 +125,53 @@ func Listen(addr string, bps uint64) (*Listener, error) {
 // Старый аргумент оставлен для совместимости. На сервере всегда начинаем
 // с BBR. Изменить скорость можно только для принятого соединения.
 func (s Server) ListenQUIC(addr string, _ uint64) (*Listener, error) {
-	cfg := s.cfg
-	if cfg == nil {
-		var err error
-		cfg, err = temporaryTLS()
-		if err != nil {
-			return nil, err
-		}
+	cfg, err := s.quicTLS()
+	if err != nil {
+		return nil, err
 	}
 	l, err := quic.ListenAddr(addr, cfg, config())
 	if err != nil {
 		return nil, err
 	}
-	return &Listener{l}, nil
+	return &Listener{l: l}, nil
+}
+
+// ListenAdmitted вызывает start перед выделением состояния TLS, уже
+// после Retry. Контекст живёт до закрытия QUIC, включая ошибку TLS.
+func (s Server) ListenAdmitted(addr string, loaded func() bool, start func(context.Context, net.Addr) (context.Context, error)) (*Listener, error) {
+	cfg, err := s.quicTLS()
+	if err != nil {
+		return nil, err
+	}
+	socket, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	tr := &quic.Transport{
+		Conn:                socket,
+		VerifySourceAddress: func(net.Addr) bool { return loaded() },
+		ConnContext: func(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
+			return start(ctx, info.RemoteAddr)
+		},
+	}
+	// В этой версии quic-go абсолютный предел равен двум idle timeout.
+	// Ограничиваем и те Initial, после которых ещё нет quic.Conn у хаба.
+	c := config()
+	c.HandshakeIdleTimeout = 2 * time.Second
+	l, err := tr.ListenEarly(cfg, c)
+	if err != nil {
+		tr.Close()
+		socket.Close()
+		return nil, err
+	}
+	return &Listener{l: l, transport: tr}, nil
+}
+
+func (s Server) quicTLS() (*tls.Config, error) {
+	if s.cfg != nil {
+		return s.cfg, nil
+	}
+	return temporaryTLS()
 }
 
 func temporaryTLS() (*tls.Config, error) {
@@ -144,28 +186,66 @@ func temporaryTLS() (*tls.Config, error) {
 	}
 	return &tls.Config{NextProtos: []string{alpn}, MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}, nil
 }
-func (l *Listener) Addr() net.Addr { return l.l.Addr() }
-func (l *Listener) Close() error   { return l.l.Close() }
 
-// Accept возвращает функцию ожидания первого потока. Медленный клиент
-// не должен задержать приём остальных соединений на том же UDP-порту.
-func (l *Listener) Accept(ctx context.Context) (func(context.Context) (net.Conn, error), error) {
+func (l *Listener) Addr() net.Addr { return l.l.Addr() }
+func (l *Listener) Close() error {
+	err := l.l.Close()
+	if tr := l.transport; tr != nil {
+		err = errors.Join(err, tr.Close(), tr.Conn.Close())
+	}
+	return err
+}
+
+// Pending позволяет хабу вытеснить соединение во время TLS.
+// До HandshakeComplete ни один байт приложения не обрабатывается.
+type Pending struct{ q *quic.Conn }
+
+func (l *Listener) AcceptPending(ctx context.Context) (*Pending, error) {
 	q, e := l.l.Accept(ctx)
 	if e != nil {
 		return nil, e
 	}
+	return &Pending{q}, nil
+}
+
+func (p *Pending) Context() context.Context { return p.q.Context() }
+func (p *Pending) Close()                   { p.q.CloseWithError(1, "") }
+func (p *Pending) Stream(ctx context.Context) (net.Conn, error) {
+	q := p.q
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-q.Context().Done():
+		return nil, net.ErrClosed
+	case <-q.HandshakeComplete():
+	}
+	s, e := q.AcceptStream(ctx)
+	if e != nil {
+		return nil, e
+	}
+	if s.StreamID() != 0 {
+		return nil, net.ErrClosed
+	}
+	c := &conn{Stream: s, q: q}
+	c.setDownlink(0)
+	return c, nil
+}
+
+// Accept возвращает функцию ожидания первого потока. Медленный клиент
+// не должен задержать приём остальных соединений на том же UDP-порту.
+func (l *Listener) Accept(ctx context.Context) (func(context.Context) (net.Conn, error), error) {
+	p, e := l.AcceptPending(ctx)
+	if e != nil {
+		return nil, e
+	}
 	return func(ctx context.Context) (net.Conn, error) {
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		c := &conn{q: q}
-		c.setDownlink(0)
-		s, e := q.AcceptStream(ctx)
-		if e != nil || s.StreamID() != 0 {
-			q.CloseWithError(1, "")
-			return nil, net.ErrClosed
+		nc, e := p.Stream(ctx)
+		if e != nil {
+			p.Close()
 		}
-		c.Stream = s
-		return c, nil
+		return nc, e
 	}, nil
 }
 
@@ -206,6 +286,7 @@ func (s *countedSender) OnPacketAcked(n cc.PacketNumber, bytes, prior cc.ByteCou
 	}
 	s.CongestionControlEx.OnPacketAcked(n, bytes, prior, at)
 }
+
 func (c *conn) AckedBytes() uint64 { return c.acked.Load() }
 
 // На коротком пути окно Brutal (2 * BDP) может стать меньше одного
@@ -218,6 +299,7 @@ type downBrutal struct {
 func (b downBrutal) GetCongestionWindow() cc.ByteCount {
 	return max(2*1500, b.BrutalSender.GetCongestionWindow())
 }
+
 func (b downBrutal) CanSend(inFlight cc.ByteCount) bool {
 	return inFlight < b.GetCongestionWindow()
 }
