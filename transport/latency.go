@@ -61,15 +61,17 @@ func (s *delaySender) GetCongestionWindow() cc.ByteCount {
 }
 
 // Даже при ограниченном окне серия ACK может сразу разрешить передачу
-// десятков килобайт. Кредит не накапливается дольше 1,5 мс. Таймер
+// десятков килобайт. Кредит не накапливается дольше 2,5 мс. Таймер
 // обслуживает сам QUIC, писатель и отправитель DATAGRAM не спят под замком.
 func (s *delaySender) OnPacketSent(at monotime.Time, prior cc.ByteCount, n cc.PacketNumber, b cc.ByteCount, inFlight bool) {
 	s.CongestionControlEx.OnPacketSent(at, prior, n, b, inFlight)
 	if !inFlight || s.guard.limit == 0 {
 		return
 	}
-	gap := time.Duration(int64(b) * int64(s.rtt.MinRTT()+time.Millisecond) / int64(s.guard.limit))
-	s.paced = max(s.paced, at.Add(-1500*time.Microsecond)).Add(gap)
+	// Запас для очереди уже учтён в limit. Удлинение интервала
+	// сверх MinRTT второй раз ограничивало скорость на чистом пути.
+	gap := time.Duration(int64(b) * int64(s.rtt.MinRTT()) / int64(s.guard.limit))
+	s.paced = max(s.paced, at.Add(-2500*time.Microsecond)).Add(gap)
 }
 func (s *delaySender) HasPacingBudget(now monotime.Time) bool {
 	return (s.guard.limit == 0 || s.paced <= now) && s.CongestionControlEx.HasPacingBudget(now)
@@ -109,10 +111,23 @@ func (g *flightGuard) ack(now monotime.Time, base, rtt time.Duration, b, prior c
 		*g = flightGuard{start: now, lowest: rtt}
 		return
 	}
-	g.lowest = min(g.lowest, rtt)
+	// В установившемся режиме отсчёт на границе принадлежит
+	// закончившемуся интервалу. Не разгоняемся дважды по одному ACK.
+	if g.limit != 0 && g.delivered == 0 {
+		g.lowest = rtt
+	} else {
+		g.lowest = min(g.lowest, rtt)
+	}
 	g.delivered += b
 	g.peak = max(g.peak, prior)
-	if elapsed < max(10*time.Millisecond, base/2) {
+	// Первую растущую очередь обнаруживаем за половину RTT.
+	// После изменения окна ждём полный оборот, иначе запаздывающие
+	// ACK второй раз урежут окно за ту же очередь.
+	interval := base
+	if g.limit == 0 {
+		interval /= 2
+	}
+	if elapsed < max(10*time.Millisecond, interval) {
 		return
 	}
 	const floor = 16 * 1500
@@ -120,15 +135,15 @@ func (g *flightGuard) ack(now monotime.Time, base, rtt time.Duration, b, prior c
 	if g.peak >= floor && g.delivered >= floor/4 {
 		// Коррекция по отношению RTT устойчива к сгруппированным
 		// подтверждениям. Не уменьшаем окно по одиночному провалу скорости.
-		target := cc.ByteCount(int64(g.peak) * (base + 1500*time.Microsecond).Microseconds() / g.lowest.Microseconds())
+		target := cc.ByteCount(int64(g.peak) * (base + 2*time.Millisecond).Microseconds() / g.lowest.Microseconds())
 		switch {
 		case extra > 3*time.Millisecond && (g.limit == 0 || g.peak >= g.limit*9/10):
 			if g.limit == 0 {
 				g.limit = g.peak
 			}
 			g.limit = max(floor, g.limit*7/8, min(g.limit, target))
-		case g.limit != 0 && extra < 2*time.Millisecond && g.peak >= g.limit*9/10:
-			g.limit += max(6000, g.limit/32)
+		case g.limit != 0 && extra < 2500*time.Microsecond && g.peak >= g.limit*9/10:
+			g.limit += max(6000, g.limit/24)
 		}
 	}
 	g.start, g.lowest, g.delivered, g.peak = now, rtt, 0, 0

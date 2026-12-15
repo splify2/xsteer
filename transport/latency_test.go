@@ -13,22 +13,26 @@ func TestFlightGuard(t *testing.T) {
 	var g flightGuard
 	now := monotime.Now()
 	// При 200 Мбит/с в пути за 40 мс один миллион байт.
-	feed := func(ms int, flight cc.ByteCount) {
-		for range 21 {
+	feed := func(ms int, flight cc.ByteCount, samples int) {
+		for range samples {
 			g.ack(now, 40*time.Millisecond, time.Duration(ms)*time.Millisecond, 25000, flight)
 			now = now.Add(time.Millisecond)
 		}
 	}
-	feed(40, 2000000)
+	feed(40, 2000000, 21)
 	if g.limit != 0 {
 		t.Fatal("ограничение без очереди", g.limit)
 	}
-	for i := range 10 {
+	for i := range 12 {
 		f := g.limit
 		if f == 0 {
 			f = 2000000
 		}
-		feed(int(f/25000), f)
+		samples := 40
+		if g.limit == 0 {
+			samples = 20
+		}
+		feed(int(f/25000), f, samples)
 		if i == 0 && g.limit != 0 {
 			t.Fatal("реакция на один выброс")
 		}
@@ -37,13 +41,13 @@ func TestFlightGuard(t *testing.T) {
 		t.Fatal("окно", g.limit)
 	}
 	prev := g.limit
-	feed(40, prev)
-	feed(40, prev)
+	feed(40, prev, 40)
+	feed(40, prev, 40)
 	if g.limit <= prev {
 		t.Fatal("нет роста")
 	}
 	now = now.Add(time.Second)
-	feed(40, 100000)
+	feed(40, 100000, 40)
 	if g.limit != 0 {
 		t.Fatal("устаревшее ограничение")
 	}
@@ -80,10 +84,10 @@ func TestBurstBudget(t *testing.T) {
 	now := monotime.Now().Add(time.Second)
 	parent := &testSender{}
 	s := delaySender{CongestionControlEx: parent, rtt: testClockRTT{}}
-	s.guard.limit = 40000 // 1 МБ/с
-	for i := range 2 {
+	s.guard.limit = 39000 // 1 МБ/с
+	for i := range 3 {
 		if !s.HasPacingBudget(now) {
-			t.Fatal("кредит меньше 1,5 мс")
+			t.Fatal("кредит меньше 2,5 мс")
 		}
 		s.OnPacketSent(now, 0, cc.PacketNumber(i), 1000, true)
 	}
@@ -128,5 +132,20 @@ func TestStripingGrace(t *testing.T) {
 	}
 	if s.guard.limit == 0 || s.guard.limit >= 100000 {
 		t.Fatal("регулятор не вернулся после разгона", s.guard.limit)
+	}
+}
+
+func TestFlightGuardWaitsForFeedback(t *testing.T) {
+	var g flightGuard
+	start := monotime.Now()
+	for i := range 60 {
+		g.ack(start.Add(time.Duration(i)*time.Millisecond), 40*time.Millisecond, 60*time.Millisecond, 25000, 1500000)
+		if i >= 20 && g.limit != 1500000*7/8 {
+			t.Fatalf("повторная коррекция через %d мс: %d", i-20, g.limit)
+		}
+	}
+	g.ack(start.Add(60*time.Millisecond), 40*time.Millisecond, 60*time.Millisecond, 25000, 1500000)
+	if g.limit >= 1500000*7/8 {
+		t.Fatal("длительная очередь", g.limit)
 	}
 }
