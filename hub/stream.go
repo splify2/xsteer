@@ -15,6 +15,7 @@ import (
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
+	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/wire"
 	"github.com/splify2/xsteer/xlink"
 )
@@ -746,13 +747,21 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 	}
 }
 
+func (h *Hub) listenQUIC(addr string) (*transport.Listener, error) {
+	return h.carrier.ListenQUIC(addr, 0)
+}
+
 func (h *Hub) quicListen(ctx context.Context, port int) error {
-	l, e := h.carrier.ListenQUIC(fmt.Sprintf(":%d", port), 0)
+	l, e := h.listenQUIC(fmt.Sprintf(":%d", port))
 	if e != nil {
 		return e
 	}
-	defer l.Close()
 	h.logf("слушаю QUIC на UDP %d", port)
+	return h.quicServe(ctx, l)
+}
+
+func (h *Hub) quicServe(ctx context.Context, l *transport.Listener) error {
+	defer l.Close()
 	for {
 		accept, e := l.Accept(ctx)
 		if e != nil {
