@@ -10,7 +10,7 @@ import (
 	"github.com/splify2/xsteer/wire"
 )
 
-func (c *Client) enqueue(b []byte) {
+func (c *Client) enqueue(ctx context.Context, b []byte) {
 	d := c.flows.Observe(0, b, time.Now(), c.opt.Conf.Traffic, false)
 	var paths qos.Paths[*streamLive]
 	for i := range c.lanes {
@@ -25,7 +25,13 @@ func (c *Client) enqueue(b []byte) {
 		c.stats.txBytes.Add(uint64(len(b)))
 		return
 	}
-	if live == nil || !live.out.Push(b, d) {
+	var queued bool
+	if paths.Len() == 1 {
+		queued = live.out.PushSingle(ctx, b, d)
+	} else if live != nil {
+		queued = live.out.Push(b, d)
+	}
+	if !queued {
 		c.stats.queueDrop.Add(1)
 		c.stats.dropped.Add(1)
 	}

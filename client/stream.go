@@ -540,7 +540,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 			if queued {
 				// enqueue копирует или шифрует пакет сразу. Можно повторно
 				// читать в то же место без нового WaitRead на каждый пакет.
-				c.enqueue(f)
+				c.enqueue(ctx, f)
 				continue
 			}
 			frames = append(frames, f)

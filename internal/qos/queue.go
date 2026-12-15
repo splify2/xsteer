@@ -35,6 +35,17 @@ func NewQueue() *Queue {
 	return &Queue{lanes: [3]chan *Packet{make(chan *Packet, 1024), make(chan *Packet, 32), make(chan *Packet, 2048)}}
 }
 func (q *Queue) Push(b []byte, d Decision) bool {
+	return q.push(nil, b, d)
+}
+
+// PushSingle применяется только у клиента с одним путём. Когда QUIC
+// ждёт подтверждений, притормаживаем чтение TUN вместо сброса всей
+// следующей серии TCP. Ограничиваем паузу сроком срочного пакета.
+func (q *Queue) PushSingle(ctx context.Context, b []byte, d Decision) bool {
+	return q.push(ctx, b, d)
+}
+
+func (q *Queue) push(single context.Context, b []byte, d Decision) bool {
 	if len(b) == 0 || len(b) > 2039 {
 		return false
 	}
@@ -54,10 +65,18 @@ func (q *Queue) Push(b []byte, d Decision) bool {
 	case q.lanes[d.Class] <- p:
 		return true
 	default:
-		// Писатель может не получить кванта на одном ядре до заполнения
-		// очереди. Ждём только для TCP. Если сокет завис, следующие пакеты
-		// не должны задерживать общего читателя TUN на каждом обращении.
-		if d.Class != Fast && len(b) >= 20 && b[9] == 6 && p.at.UnixMilli() >= q.blockedUntil.Load() {
+	}
+	if d.Class != Fast && len(b) >= 20 && b[0]>>4 == 4 && b[9] == 6 {
+		if single != nil {
+			select {
+			case q.lanes[d.Class] <- p:
+				return true
+			case <-single.Done():
+			case <-time.After(40 * time.Millisecond):
+			}
+		} else if p.at.UnixMilli() >= q.blockedUntil.Load() {
+			// На хабе или при нескольких путях зависший сокет не должен
+			// надолго задерживать чтение TUN для других соединений.
 			select {
 			case q.lanes[d.Class] <- p:
 				return true
@@ -65,10 +84,11 @@ func (q *Queue) Push(b []byte, d Decision) bool {
 				q.blockedUntil.Store(time.Now().UnixMilli() + 10)
 			}
 		}
-		p.Release()
-		return false
 	}
+	p.Release()
+	return false
 }
+
 func (q *Queue) pop(ctx context.Context) *Packet {
 	p := q.take(ctx)
 	if p != nil {

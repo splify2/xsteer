@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/splify2/xsteer/conf"
@@ -43,13 +44,13 @@ func TestFlowQueues(t *testing.T) {
 	b[0], b[9], b[23] = 0x45, 17, 99
 	for i := range 12 {
 		b[21] = byte(i)
-		c.enqueue(b)
+		c.enqueue(t.Context(), b)
 	}
 	b[9], b[23] = 6, 80
 	for i := range 64 {
 		b[21] = byte(i)
-		c.enqueue(b)
-		c.enqueue(b)
+		c.enqueue(t.Context(), b)
+		c.enqueue(t.Context(), b)
 	}
 	var total int
 	for id := range c.lanes {
@@ -77,4 +78,42 @@ func TestFlowQueues(t *testing.T) {
 	if total != 140 || c.stats.txPkts.Load() != 0 {
 		t.Fatal("пакеты должны учитываться только при отправке", total)
 	}
+}
+
+// Один обратный пакет ACK может разблокировать сразу много данных.
+// Задержка писателя на 20 мс не должна терять хвост такой серии.
+func TestSinglePathBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &Client{opt: Options{Conf: &conf.Conf{Provider: true}}}
+		q := qos.NewQueue()
+		c.lanes[0].Store(&streamLive{out: q, classes: true})
+		b := make([]byte, 1400)
+		b[0], b[9] = 0x45, 6
+		for range 1024 {
+			c.enqueue(t.Context(), b)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			q.Run(ctx, &c.qstats, func(p *qos.Packet) error { cancel(); return nil }, func() { t.Error("сброс") })
+		}()
+		c.enqueue(t.Context(), b)
+		if n := c.stats.queueDrop.Load(); n != 0 {
+			t.Fatal("сброшено", n)
+		}
+		// После остановки писателя ожидание ограничено, отмена немедленна.
+		start := time.Now()
+		c.enqueue(t.Context(), b)
+		if time.Since(start) != 40*time.Millisecond || c.stats.queueDrop.Load() != 1 {
+			t.Fatal("нет таймаута")
+		}
+		start = time.Now()
+		c.enqueue(ctx, b)
+		b[9] = 17
+		c.enqueue(t.Context(), b)
+		if time.Since(start) != 0 || c.stats.queueDrop.Load() != 3 {
+			t.Fatal("лишнее ожидание")
+		}
+	})
 }
