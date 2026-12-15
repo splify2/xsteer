@@ -201,6 +201,8 @@ type Client struct {
 	noIPAt atomic.Int64
 
 	stats struct {
+		tunDrop, queueDrop, orderDrop, batchDrop  atomic.Uint64
+		datagramTX, datagramRX, fecDrop           atomic.Uint64
 		txPkts, txBytes, rxPkts, rxBytes, dropped atomic.Uint64
 		up                                        atomic.Int64 // сколько соединений живо
 		lastHandshake                             atomic.Int64
@@ -1463,7 +1465,8 @@ func (c *Client) onFrame(s *sess, id int, pt []byte, dev tun.Device) {
 	switch wire.FrameKind(pt) {
 	case wire.KindIPv4, wire.KindIPv6:
 		route.MSSClamp(pt, int(c.mtuNow.Load()))
-		if _, err := dev.Write(pt); err != nil {
+		if n, err := dev.Write(pt); err != nil || n != len(pt) {
+			c.stats.tunDrop.Add(1)
 			c.stats.dropped.Add(1)
 			return
 		}

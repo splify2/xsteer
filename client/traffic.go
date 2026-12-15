@@ -26,6 +26,7 @@ func (c *Client) enqueue(b []byte) {
 		return
 	}
 	if live == nil || !live.out.Push(b, d) {
+		c.stats.queueDrop.Add(1)
 		c.stats.dropped.Add(1)
 	}
 }
@@ -47,7 +48,7 @@ func (c *Client) sendQueued(ctx context.Context, p *prepared, live *streamLive) 
 		c.stats.txPkts.Add(1)
 		c.stats.txBytes.Add(uint64(len(b)))
 		return nil
-	}, func() { c.stats.dropped.Add(1) })
+	}, func() { c.stats.queueDrop.Add(1); c.stats.dropped.Add(1) })
 }
 func (c *Client) receive(s *sess, id int, pt []byte, dev tun.Device, live *streamLive) {
 	deliver := func(b []byte) {
@@ -58,9 +59,17 @@ func (c *Client) receive(s *sess, id int, pt []byte, dev tun.Device, live *strea
 	}
 	if live.classes && len(pt) > 0 && pt[0] == qos.Ordered {
 		if !c.order.Push(pt, time.Now(), deliver) {
+			c.stats.orderDrop.Add(1)
 			c.stats.dropped.Add(1)
 		}
 		return
 	}
 	deliver(pt)
+}
+
+func (c *Client) flush(dev tun.Device) {
+	if err := dev.Flush(); err != nil {
+		c.stats.tunDrop.Add(1)
+		c.stats.dropped.Add(1)
+	}
 }

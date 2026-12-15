@@ -234,7 +234,17 @@ func (c *Client) prepare(ctx context.Context, id int, nc net.Conn, path xlink.Pa
 		p.channel = ch
 		p.classes = hs.Peer.Flags&hs.ClassFlag != 0
 		st.Until = ch.Until
-		p.packets, err = hs.NewTunPackets(nc, tx, rx, ch, func() { c.stats.dropped.Add(1) })
+		p.packets, err = hs.NewTunPacketsWithStats(nc, tx, rx, ch, func(reason noise.DropReason) {
+			switch reason {
+			case noise.DropSend:
+				c.stats.datagramTX.Add(1)
+			case noise.DropReceive:
+				c.stats.datagramRX.Add(1)
+			case noise.DropFEC:
+				c.stats.fecDrop.Add(1)
+			}
+			c.stats.dropped.Add(1)
+		})
 		if err != nil {
 			p.stopRevoked()
 			tx.Close()
@@ -566,7 +576,7 @@ func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *nois
 					flush := false
 					c.order.Tick(now, func(b []byte) { c.receive(s, id, b, dev, live); flush = true })
 					if flush {
-						_ = dev.Flush()
+						c.flush(dev)
 					}
 					mu.Unlock()
 				}
@@ -579,7 +589,7 @@ func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *nois
 			defer mu.Unlock()
 			live.rx.Store(nowMS())
 			c.receive(s, id, pt, dev, live)
-			_ = dev.Flush()
+			c.flush(dev)
 		})
 	}
 	for ctx.Err() == nil {
@@ -609,6 +619,7 @@ func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *nois
 		mu.Lock()
 		if len(pt) > 0 && pt[0] == wire.CtlBatch {
 			if !wire.BatchIter(pt, func(f []byte) { c.receive(s, id, f, dev, live) }) {
+				c.stats.batchDrop.Add(1)
 				c.stats.dropped.Add(1)
 			}
 		} else {
@@ -624,7 +635,7 @@ func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *nois
 		// работало это лишь потому, что режим потока пока применялся там, где накопления нет.
 		//
 		// Там, где Flush ничего не делает, вызов ничего и не стоит.
-		_ = dev.Flush()
+		c.flush(dev)
 		mu.Unlock()
 	}
 	return ctx.Err()

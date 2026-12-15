@@ -30,11 +30,22 @@ func ip4str(v uint32) string {
 	return fmt.Sprintf("%d.%d.%d.%d", byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
 }
 
+type DropStats struct {
+	TUN        uint64 `json:"tun"`
+	Queue      uint64 `json:"queue"`
+	Reorder    uint64 `json:"reorder"`
+	Batch      uint64 `json:"batch"`
+	DatagramTX uint64 `json:"datagram_tx"`
+	DatagramRX uint64 `json:"datagram_rx"`
+	FEC        uint64 `json:"fec"`
+}
+
 // State — снимок состояния для того, кто спросит: службы надзора, графического клиента, отладки.
 //
 // Секретов здесь нет ни одного, и это не обещание, а следствие: собирается снимок из счётчиков и
 // из conf.Conf, до приватного ключа отсюда не дотянуться.
 type State struct {
+	Drops        DropStats    `json:"drops"`
 	Classes      qos.Stats    `json:"classes"`
 	Paths        []PathStatus `json:"xlink,omitempty"`
 	Schema       int          `json:"schema"`
@@ -85,6 +96,10 @@ func (c *Client) Snapshot(devName string) State {
 		RXPackets:    c.stats.rxPkts.Load(),
 		RXBytes:      c.stats.rxBytes.Load(),
 		Dropped:      c.stats.dropped.Load(),
+		Drops: DropStats{
+			TUN: c.stats.tunDrop.Load(), Queue: c.stats.queueDrop.Load(), Reorder: c.stats.orderDrop.Load(), Batch: c.stats.batchDrop.Load(),
+			DatagramTX: c.stats.datagramTX.Load(), DatagramRX: c.stats.datagramRX.Load(), FEC: c.stats.fecDrop.Load(),
+		},
 	}
 }
 

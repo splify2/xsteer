@@ -35,6 +35,14 @@ type queuedPacket struct {
 	at     time.Time
 }
 
+type DropReason byte
+
+const (
+	DropSend DropReason = iota
+	DropReceive
+	DropFEC
+)
+
 // Две очереди на направление передачи. Запись в QUIC может блокироваться:
 // она выполняется вне замков сессии и не удерживает отправителя другого пира.
 type TunPackets struct {
@@ -49,12 +57,16 @@ type TunPackets struct {
 	nc             net.Conn
 	keys           *Datagrams
 	out            chan queuedPacket
-	drop           func()
+	drop           func(DropReason)
 	wg             sync.WaitGroup
 	sent, received atomic.Uint64
 }
 
 func (hs *HS) NewTunPackets(nc net.Conn, tx, rx *Keys, ch Channel, drop func()) (*TunPackets, error) {
+	return hs.NewTunPacketsWithStats(nc, tx, rx, ch, func(DropReason) { drop() })
+}
+
+func (hs *HS) NewTunPacketsWithStats(nc net.Conn, tx, rx *Keys, ch Channel, drop func(DropReason)) (*TunPackets, error) {
 	if hs.Peer.Flags&hs.datagramFlag() == 0 {
 		return nil, nil
 	}
@@ -114,7 +126,7 @@ func (p *TunPackets) enqueue(b []byte, q chan queuedPacket) {
 		default:
 		}
 	}
-	p.drop()
+	p.drop(DropSend)
 }
 func (p *TunPackets) next(ctx context.Context, burst *int) (queuedPacket, bool) {
 	if *burst < 8 {
@@ -159,7 +171,7 @@ func (p *TunPackets) Start(ctx context.Context, deliver func([]byte)) {
 				ttl = 40 * time.Millisecond
 			}
 			if time.Since(q.at) > ttl || !p.keys.ch.Valid() || conn.SendDatagram(q.sealed) != nil {
-				p.drop()
+				p.drop(DropSend)
 			}
 		}
 	})
@@ -175,12 +187,12 @@ func (p *TunPackets) Start(ctx context.Context, deliver func([]byte)) {
 				if p.decoder.Receive(packet, time.Now(), p.counters, deliver) {
 					p.received.Add(uint64(len(packet)))
 				} else {
-					p.drop()
+					p.drop(DropFEC)
 				}
 				continue
 			}
 			if err != nil || wire.FrameKind(packet) != wire.KindIPv4 {
-				p.drop()
+				p.drop(DropReceive)
 				continue
 			}
 			p.received.Add(uint64(len(packet)))
