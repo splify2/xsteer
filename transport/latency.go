@@ -19,18 +19,30 @@ func TuneTun(nc net.Conn) func() {
 	return tuneTCP(nc)
 }
 
+// StartStriping вызывается писателем один раз при первой записи 07.
+// На новых соединениях первая серия делит канал с уже разогнавшимся
+// потоком. Если принять её задержку за устойчивую очередь, малое окно
+// одного отправителя сдержит все последующие номера на приёмнике.
+// Первые 400 мс работают штатные окно и pacer BBR или Brutal.
+func StartStriping(nc net.Conn) {
+	if c, ok := nc.(*conn); ok {
+		c.warmUntil.Store(int64(monotime.Now().Add(400 * time.Millisecond)))
+	}
+}
+
 // DATAGRAM обходит блокировку потока, но разделяет с ним окно. Пока
 // очередь растёт, разрешаем держать в пути доставленный за минимальный
 // RTT объём с небольшим запасом. Управляем только верхней границей,
 // исходные pacer, восстановление потерь и предел BBR/Brutal остаются.
 type delaySender struct {
 	cc.CongestionControlEx
-	enabled *atomic.Bool
-	loss    *atomic.Uint32
-	sample  lossSample
-	rtt     cc.RTTStatsProvider
-	guard   flightGuard
-	paced   monotime.Time
+	enabled   *atomic.Bool
+	warmUntil *atomic.Int64
+	loss      *atomic.Uint32
+	sample    lossSample
+	rtt       cc.RTTStatsProvider
+	guard     flightGuard
+	paced     monotime.Time
 }
 
 func (s *delaySender) SetRTTStatsProvider(p cc.RTTStatsProvider) {
@@ -73,6 +85,10 @@ func (s *delaySender) TimeUntilSend(prior cc.ByteCount) monotime.Time {
 func (s *delaySender) OnPacketAcked(n cc.PacketNumber, b, prior cc.ByteCount, at monotime.Time) {
 	s.CongestionControlEx.OnPacketAcked(n, b, prior, at)
 	if s.enabled.Load() {
+		if at < monotime.Time(s.warmUntil.Load()) {
+			s.guard = flightGuard{}
+			return
+		}
 		s.guard.ack(at, s.rtt.MinRTT(), s.rtt.LatestRTT(), b, prior)
 	}
 }

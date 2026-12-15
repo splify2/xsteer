@@ -51,6 +51,7 @@ func (h *Hub) dispatch(d *session, p []byte) {
 
 func (h *Hub) transmit(ctx context.Context, s *session, nc net.Conn) {
 	tune := transport.TuneTun(nc)
+	striped := false
 	scratch := make([]byte, wire.HdrRoom+wire.MaxRecord)
 	err := s.out.Run(ctx, &h.qstats, func(pkt *qos.Packet) error {
 		if tune != nil && pkt.Class != qos.Fast {
@@ -62,6 +63,10 @@ func (h *Hub) transmit(ctx context.Context, s *session, nc net.Conn) {
 			return net.ErrClosed
 		}
 		data := pkt.Data()
+		if !striped && pkt.Class == qos.Bulk && data[0] == qos.Ordered {
+			transport.StartStriping(nc)
+			striped = true
+		}
 		dg := false
 		if pkt.Class == qos.Fast {
 			dg = !pkt.ACK && s.packets.Priority(data)

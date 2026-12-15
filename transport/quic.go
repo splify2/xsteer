@@ -37,12 +37,13 @@ func config() *quic.Config {
 
 type conn struct {
 	*quic.Stream
-	q      *quic.Conn
-	socket net.PacketConn
-	acked  atomic.Uint64
-	tun    atomic.Bool
-	loss   atomic.Uint32
-	once   sync.Once
+	q         *quic.Conn
+	socket    net.PacketConn
+	acked     atomic.Uint64
+	tun       atomic.Bool
+	warmUntil atomic.Int64
+	loss      atomic.Uint32
+	once      sync.Once
 }
 
 func (c *conn) ConnectionState() tls.ConnectionState { return c.q.ConnectionState().TLS }
@@ -58,7 +59,12 @@ func (c *conn) Close() error {
 	return nil
 }
 func (c *conn) install(sender cc.CongestionControlEx) {
-	c.q.SetCongestionControl(&delaySender{CongestionControlEx: sender, enabled: &c.tun, loss: &c.loss})
+	c.q.SetCongestionControl(&delaySender{
+		CongestionControlEx: sender,
+		enabled:             &c.tun,
+		warmUntil:           &c.warmUntil,
+		loss:                &c.loss,
+	})
 }
 
 func Dial(ctx context.Context, addr string, control func(string, string, syscall.RawConn) error, bps uint64) (net.Conn, error) {

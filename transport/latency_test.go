@@ -101,3 +101,32 @@ func TestBurstBudget(t *testing.T) {
 		t.Fatal("ограничение без нагрузки")
 	}
 }
+
+func (testClockRTT) LatestRTT() time.Duration                                               { return 49 * time.Millisecond }
+func (testSender) OnPacketAcked(cc.PacketNumber, cc.ByteCount, cc.ByteCount, monotime.Time) {}
+
+func TestStripingGrace(t *testing.T) {
+	var c conn
+	TuneTun(&c)
+	s := delaySender{
+		CongestionControlEx: testSender{},
+		enabled:             &c.tun, warmUntil: &c.warmUntil, rtt: testClockRTT{},
+	}
+	s.guard.limit = 64000
+	before := monotime.Now()
+	StartStriping(&c)
+	due := monotime.Time(c.warmUntil.Load())
+	if due < before.Add(400*time.Millisecond) || due > monotime.Now().Add(400*time.Millisecond) {
+		t.Fatal("длительность разгона", due.Sub(before))
+	}
+	s.OnPacketAcked(1, 1500, 100000, due.Add(-time.Millisecond))
+	if s.guard.limit != 0 || !s.guard.start.IsZero() {
+		t.Fatal("сохранился предел до разделения потока")
+	}
+	for i := range 25 {
+		s.OnPacketAcked(cc.PacketNumber(i+2), 1500, 100000, due.Add(time.Duration(i)*time.Millisecond))
+	}
+	if s.guard.limit == 0 || s.guard.limit >= 100000 {
+		t.Fatal("регулятор не вернулся после разгона", s.guard.limit)
+	}
+}
