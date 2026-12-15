@@ -1,0 +1,10 @@
+EVENT wg d 1.018 0.77
+EVENT wg e 0.523 6.81
+EVENT kernel d 0.711 1.07
+EVENT kernel e 0.685 2.37
+EVENT quic d 1.608 0.96
+EVENT quic e 3.01 NA
+EVENT tcp d 0.941 1.65
+EVENT tcp e 1.739 4.82
+EVENT auto d 1.194 0.87
+EVENT auto e 1.714 NA
