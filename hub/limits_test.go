@@ -207,11 +207,8 @@ func TestAdmissionDeadlines(t *testing.T) {
 					if _, e = client.Read(make([]byte, 4096)); e != nil {
 						t.Fatal(e)
 					}
-					// Вне нагрузки TCP получает relaxedTimeout от первой записи (через 2 с).
+					// Вне нагрузки TCP и QUIC получают relaxedTimeout от первой записи (через 2 с).
 					want = 2*time.Second + relaxedTimeout
-					if stage == "quic" {
-						want = 4 * time.Second
-					}
 				}
 				<-done
 				if elapsed := time.Since(p.start); elapsed != want {
