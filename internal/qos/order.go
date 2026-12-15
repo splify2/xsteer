@@ -11,8 +11,8 @@ import (
 const reorderLimit = 4096
 
 type pending struct {
-	data []byte
-	at   time.Time
+	data     []byte
+	deadline time.Time
 }
 type orderedFlow struct {
 	next    uint32
@@ -24,7 +24,8 @@ type Reorder struct {
 	mu       sync.Mutex
 	flows    map[uint32]*orderedFlow
 	buffered int
-	sweep    time.Time
+	next     time.Time
+	wake     chan struct{}
 }
 
 func (r *Reorder) Push(b []byte, now time.Time, emit func([]byte)) bool {
@@ -47,6 +48,7 @@ func (r *Reorder) Push(b []byte, now time.Time, emit func([]byte)) bool {
 		}
 		f = &orderedFlow{next: 1, buffer: make(map[uint32]pending)}
 		r.flows[id] = f
+		r.schedule(now.Add(30 * time.Second))
 	}
 	f.last = now
 	if seq < f.next {
@@ -72,8 +74,14 @@ func (r *Reorder) Push(b []byte, now time.Time, emit func([]byte)) bool {
 	if r.buffered >= reorderLimit {
 		return false
 	}
-	f.buffer[seq] = pending{append([]byte(nil), b[9:]...), now}
+	timeout := 40 * time.Millisecond
+	if b[18] == 6 {
+		timeout = 150 * time.Millisecond
+	}
+	deadline := now.Add(timeout)
+	f.buffer[seq] = pending{append([]byte(nil), b[9:]...), deadline}
 	r.buffered++
+	r.schedule(deadline)
 	return true
 }
 
@@ -91,6 +99,11 @@ func (f *orderedFlow) advance(seq uint32) {
 	}
 	f.missing[seq%reorderLimit/64] &^= uint64(1) << (seq % 64)
 	f.next = seq + 1
+	// Старый хаб пропускает ноль и продолжает с тем же id.
+	if f.next == 0 {
+		f.next = 1
+		clear(f.missing[:])
+	}
 }
 
 func (r *Reorder) drain(f *orderedFlow, emit func([]byte)) {
@@ -105,37 +118,59 @@ func (r *Reorder) drain(f *orderedFlow, emit func([]byte)) {
 		emit(p.data)
 	}
 }
+
+// Единственный таймер обслуживает все пути. Канал сообщает, что срок
+// стал ближе. Проверка next и подписка выполняются под одним замком.
+func (r *Reorder) Deadline() (time.Time, <-chan struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.wake == nil {
+		r.wake = make(chan struct{}, 1)
+	}
+	return r.next, r.wake
+}
+
+func (r *Reorder) schedule(at time.Time) {
+	if r.next.IsZero() || at.Before(r.next) {
+		r.next = at
+		select {
+		case r.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (r *Reorder) Tick(now time.Time, emit func([]byte)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.buffered == 0 && now.Before(r.sweep) {
+	if r.next.IsZero() || now.Before(r.next) {
 		return
 	}
+	var next time.Time
+	earlier := func(at time.Time) {
+		if next.IsZero() || at.Before(next) {
+			next = at
+		}
+	}
 	for id, f := range r.flows {
-		if len(f.buffer) == 0 && now.Sub(f.last) > 30*time.Second {
-			delete(r.flows, id)
-			continue
-		}
-		var through uint32
+		// При нескольких пропусках выпускаем все участки вплоть до
+		// последнего просроченного номера, сохраняя порядок.
+		var last uint32
 		for i, p := range f.buffer {
-			timeout := 40 * time.Millisecond
-			if p.data[9] == 6 {
-				timeout = 150 * time.Millisecond
-			}
-			if now.Sub(p.at) >= timeout {
-				through = max(through, i)
+			if !now.Before(p.deadline) {
+				last = max(last, i)
 			}
 		}
-		if through != 0 {
-			// Пропускаем все просроченные разрывы за один тик.
-			ready := make([]uint32, 0, len(f.buffer))
+		if last != 0 {
+			var seq [256]uint32
+			keys := seq[:0]
 			for i := range f.buffer {
-				if i <= through {
-					ready = append(ready, i)
+				if i <= last {
+					keys = append(keys, i)
 				}
 			}
-			slices.Sort(ready)
-			for _, i := range ready {
+			slices.Sort(keys)
+			for _, i := range keys {
 				emit(f.buffer[i].data)
 				f.advance(i)
 				delete(f.buffer, i)
@@ -143,6 +178,18 @@ func (r *Reorder) Tick(now time.Time, emit func([]byte)) {
 			}
 			r.drain(f, emit)
 		}
+		if len(f.buffer) == 0 {
+			expiry := f.last.Add(30 * time.Second)
+			if now.Before(expiry) {
+				earlier(expiry)
+			} else {
+				delete(r.flows, id)
+			}
+			continue
+		}
+		for _, p := range f.buffer {
+			earlier(p.deadline)
+		}
 	}
-	r.sweep = now.Add(time.Second)
+	r.next = next
 }

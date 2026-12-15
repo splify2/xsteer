@@ -88,7 +88,10 @@ func aeadOfSuite(s uint16) AEAD {
 type Keys struct {
 	aead sealer
 	iv   [12]byte
-	kind AEAD
+	// У направления один владелец. Сохраняем рабочую область nonce
+	// здесь, чтобы вызов через интерфейс не выделял память на запись.
+	scratch [12]byte
+	kind    AEAD
 
 	// ---- эпохи: периодическая смена ключей без единого байта на проводе (см. epoch.go) ----
 	//
@@ -265,6 +268,7 @@ func (k *Keys) Close() {
 	}
 	clear(k.root[:])
 	clear(k.iv[:])
+	clear(k.scratch[:])
 	clear(k.prevIV[:])
 	if k.aead != nil {
 		k.aead.close()
@@ -312,8 +316,8 @@ func (k *Keys) Seal(buf []byte, n int, aad []byte, seq uint64) ([]byte, error) {
 			return nil, err
 		}
 	}
-	nc := k.nonce(seq)
-	return k.aead.seal(buf[:0], nc[:], buf[:n], aad)
+	k.scratch = k.nonce(seq)
+	return k.aead.seal(buf[:0], k.scratch[:], buf[:n], aad)
 }
 
 // Open расшифровывает НА МЕСТЕ и возвращает открытый текст.
@@ -329,8 +333,8 @@ func (k *Keys) Open(buf []byte, aad []byte, seq uint64) ([]byte, error) {
 			// обычный случай — текущая эпоха
 		case k.prevOK && e+1 == k.epoch:
 			// Запись прошлой эпохи: расшифровываем прошлым ключом и НЕ откатываем состояние.
-			nc := k.nonceWith(k.prevIV, seq)
-			out, err := k.prevAEAD.open(buf[:0], nc[:], buf, aad)
+			k.scratch = k.nonceWith(k.prevIV, seq)
+			out, err := k.prevAEAD.open(buf[:0], k.scratch[:], buf, aad)
 			if err != nil {
 				return nil, ErrAuth
 			}
@@ -344,8 +348,8 @@ func (k *Keys) Open(buf []byte, aad []byte, seq uint64) ([]byte, error) {
 			return nil, ErrAuth
 		}
 	}
-	nc := k.nonce(seq)
-	out, err := k.aead.open(buf[:0], nc[:], buf, aad)
+	k.scratch = k.nonce(seq)
+	out, err := k.aead.open(buf[:0], k.scratch[:], buf, aad)
 	if err != nil {
 		return nil, ErrAuth
 	}

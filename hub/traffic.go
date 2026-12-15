@@ -49,7 +49,7 @@ func (h *Hub) dispatch(d *session, p []byte) {
 }
 
 func (h *Hub) transmit(ctx context.Context, s *session, nc net.Conn) {
-	row := make([]byte, wire.HdrRoom+wire.MaxRecord+wire.Tag)
+	scratch := make([]byte, wire.HdrRoom+wire.MaxRecord)
 	err := s.out.Run(ctx, &h.qstats, func(pkt *qos.Packet) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -63,17 +63,18 @@ func (h *Hub) transmit(ctx context.Context, s *session, nc net.Conn) {
 		} else if pkt.Class != qos.Bulk && !pkt.TCP() {
 			dg = s.packets.Send(data)
 		}
-		count, total := 1, len(data)
+		packets, payload := 1, len(data)
 		if !dg {
-			var size int
-			size, count, total = s.out.Pack(row[wire.HdrRoom:], pkt, s.classes && !h.opt.NoBatch)
-			if e := s.tx.WriteTun(s.st, row, size); e != nil {
+			batch := !h.opt.NoBatch && s.classes && (s.packets == nil || pkt.Class == qos.Bulk || pkt.TCP())
+			row, n, count, size := s.out.StreamRecord(pkt, scratch, batch)
+			packets, payload = count, size
+			if e := s.tx.WriteTun(s.st, row, n); e != nil {
 				return e
 			}
 		}
-		s.downPkts.Add(uint64(count))
-		h.stats.txPkts.Add(uint64(count))
-		h.stats.txBytes.Add(uint64(total))
+		s.downPkts.Add(uint64(packets))
+		h.stats.txPkts.Add(uint64(packets))
+		h.stats.txBytes.Add(uint64(payload))
 		return nil
 	}, func() { h.stats.dropped.Add(1) })
 	if err != nil {

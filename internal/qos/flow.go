@@ -99,6 +99,16 @@ func (t *Table) Snapshot(now time.Time, c *Counters) Stats {
 	s.QueueUS = c.Delay.Load()
 	return s
 }
+
+// Под замком таблицы. Нулевой id означает свободное состояние.
+func (t *Table) nextID() uint32 {
+	t.serial++
+	if t.serial == 0 {
+		t.serial++
+	}
+	return t.serial
+}
+
 func (t *Table) Observe(peer int, p []byte, now time.Time, rules []Rule, sequence bool) Decision {
 	if len(p) < 28 || p[0]>>4 != 4 || p[6]&63 != 0 || p[7] != 0 || p[9] != 6 && p[9] != 17 {
 		return Decision{}
@@ -141,8 +151,7 @@ func (t *Table) Observe(peer int, p []byte, now time.Time, rules []Rule, sequenc
 	// хотя его метка времени новее. Это всё тот же поток.
 	ms = max(ms, f.last)
 	if f.id == 0 || ms-f.last > 5000 || k.proto == 6 && p[off+13]&0x12 == 2 {
-		t.serial++
-		*f = flow{id: t.serial, first: ms}
+		*f = flow{id: t.nextID(), first: ms}
 	}
 	f.last = ms
 	a, b := &f.side[side], &f.side[1-side]
@@ -187,10 +196,14 @@ func (t *Table) Observe(peer int, p []byte, now time.Time, rules []Rule, sequenc
 			break
 		}
 	}
-	d := Decision{Class: f.class, Flow: f.id}
 	if sequence && f.class == Bulk {
+		// В кадре 07 seq начинается с единицы. Пока ещё не закончились
+		// номера, выделяем новый поток для следующего участка.
+		if f.seq == ^uint32(0) {
+			f.id, f.seq = t.nextID(), 0
+		}
 		f.seq++
-		d.Seq = f.seq
+		return Decision{Class: f.class, Flow: f.id, Seq: f.seq}
 	}
-	return d
+	return Decision{Class: f.class, Flow: f.id}
 }

@@ -13,13 +13,13 @@ import (
 const Ordered = 0x07
 
 type Packet struct {
-	buf   [2048]byte
+	buf   [wire.HdrRoom + 2048 + wire.Tag]byte
 	n     int
 	Class Class
 	at    time.Time
 }
 
-func (p *Packet) Data() []byte { return p.buf[:p.n] }
+func (p *Packet) Data() []byte { return p.buf[wire.HdrRoom : wire.HdrRoom+p.n] }
 func (p *Packet) Release()     { pool.Put(p) }
 
 var pool = sync.Pool{New: func() any { return new(Packet) }}
@@ -35,20 +35,21 @@ func NewQueue() *Queue {
 	return &Queue{lanes: [3]chan *Packet{make(chan *Packet, 1024), make(chan *Packet, 32), make(chan *Packet, 2048)}}
 }
 func (q *Queue) Push(b []byte, d Decision) bool {
-	if len(b) > 2039 {
+	if len(b) == 0 || len(b) > 2039 {
 		return false
 	}
 	p := pool.Get().(*Packet)
 	p.Class = d.Class
 	p.at = time.Now()
+	buf := p.buf[wire.HdrRoom:]
 	pos := 0
 	if d.Seq != 0 {
-		p.buf[0] = Ordered
-		binary.BigEndian.PutUint32(p.buf[1:], d.Flow)
-		binary.BigEndian.PutUint32(p.buf[5:], d.Seq)
+		buf[0] = Ordered
+		binary.BigEndian.PutUint32(buf[1:], d.Flow)
+		binary.BigEndian.PutUint32(buf[5:], d.Seq)
 		pos = 9
 	}
-	p.n = pos + copy(p.buf[pos:], b)
+	p.n = pos + copy(buf[pos:], b)
 	select {
 	case q.lanes[d.Class] <- p:
 		return true
@@ -92,7 +93,7 @@ func (q *Queue) take(ctx context.Context) *Packet {
 		default:
 		}
 	}
-	if q.pending != nil {
+	if q.pending != nil && (q.pending.Class == Bulk || q.ordinary < 4 || len(q.lanes[Bulk]) == 0) {
 		p := q.pending
 		q.pending = nil
 		return p
@@ -155,48 +156,51 @@ func (q *Queue) Run(ctx context.Context, c *Counters, send func(*Packet) error, 
 // TCP, включая короткие ACK, передаём потоком. Для них переполнение
 // очереди DATAGRAM и обгон данных подтверждениями создают потери.
 func (p *Packet) TCP() bool {
-	return p.n >= 20 && p.buf[0]>>4 == 4 && p.buf[9] == 6
+	b := p.Data()
+	return len(b) >= 20 && b[0]>>4 == 4 && b[9] == 6
 }
 
-// Pack забирает только готовые кадры того же класса. Вызывает один
-// писатель из Run. Возвращает размер записи, число пакетов и их байты.
-func (q *Queue) Pack(dst []byte, first *Packet, batch bool) (size, count, total int) {
-	class := first.Class
-	if !batch || class == Fast || class == Normal && !first.TCP() || len(q.lanes[class]) == 0 {
-		return copy(dst, first.Data()), 1, first.n
+// StreamRecord вызывается единственным писателем внутри Run. Одиночный
+// пакет можно запечатать прямо в его буфере. В пачку идут лишь готовые
+// пакеты того же класса, без ожидания и без нарушения чередования очередей.
+// У старого клиента C нумерованные кадры распознаются только вне пачки.
+func (q *Queue) StreamRecord(first *Packet, scratch []byte, batch bool) (row []byte, n, packets, payload int) {
+	row, n, packets, payload = first.buf[:], first.n, 1, first.n
+	k := first.Class
+	if !batch || k == Fast || first.n == 0 || first.Data()[0] == Ordered || len(scratch) < wire.HdrRoom+wire.MaxRecord {
+		return
 	}
-	var packets [wire.BatchFramesMax]*Packet
-	var frames [wire.BatchFramesMax][]byte
-	packets[0], frames[0] = first, first.Data()
-	count, total = 1, first.n
-	for count < len(frames) && wire.BatchHdr+2*(count+1)+total+len(first.buf) <= wire.MaxPlain-wire.ChannelHeader {
-		if len(q.lanes[Fast]) > 0 || class == Normal && q.ordinary >= 4 && len(q.lanes[Bulk]) > 0 ||
-			class == Bulk && (len(q.lanes[Normal]) > 0 || q.pending != nil) {
+	lane := q.lanes[k]
+	dst := scratch[wire.HdrRoom:]
+	used := wire.BatchHdr + 2 + first.n
+	for packets < wire.BatchFramesMax && used+2+2048 <= wire.MaxPlain-wire.ChannelHeader &&
+		len(lane) > 0 && len(q.lanes[Fast]) == 0 {
+		if q.pending != nil || k == Bulk && len(q.lanes[Normal]) > 0 || k == Normal && q.ordinary >= 4 && len(q.lanes[Bulk]) > 0 {
 			break
 		}
-		select {
-		case p := <-q.lanes[class]:
-			if class == Normal && !p.TCP() {
-				q.pending = p
-				break
-			}
-			if class == Normal {
-				q.ordinary++
-			}
-			packets[count], frames[count] = p, p.Data()
-			count++
-			total += p.n
-			continue
-		default:
+		// В очередь только добавляют. Единственный читатель видит
+		// минимум один элемент после проверки len(lane).
+		p := <-lane
+		// Состав путей может измениться между двумя Push. Проверяем
+		// каждый кадр, чтобы 07 не попал в пачку, а UDP сохранил DATAGRAM.
+		if p.Data()[0] == Ordered || k == Normal && first.TCP() != p.TCP() {
+			q.pending = p
+			break
 		}
-		break
-	}
-	if count == 1 {
-		return copy(dst, first.Data()), 1, first.n
-	}
-	size = wire.BatchBuild(dst, frames[:count])
-	for _, p := range packets[1:count] {
+		if packets == 1 {
+			dst[0] = wire.CtlBatch
+			binary.BigEndian.PutUint16(dst[1:], uint16(first.n))
+			copy(dst[3:], first.Data())
+		}
+		binary.BigEndian.PutUint16(dst[used:], uint16(p.n))
+		used += 2 + copy(dst[used+2:], p.Data())
+		payload += p.n
+		packets++
+		if k == Normal {
+			q.ordinary++
+		}
 		p.Release()
+		row, n = scratch, used
 	}
 	return
 }

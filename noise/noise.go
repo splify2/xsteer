@@ -606,14 +606,20 @@ func (hs *HS) ClientFinish(in []byte) (tx, rx *Keys, consumed int, err error) {
 // X25519.
 func (hs *HS) ClientConfirm(tx *Keys) ([]byte, error) {
 	out := make([]byte, finRec)
+	if err := hs.clientConfirm(tx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// out выделен и обнулён вызывающим.
+func (hs *HS) clientConfirm(tx *Keys, out []byte) error {
 	out[0], out[1], out[2] = 0x17, 0x03, 0x03
 	out[3], out[4] = byte(finBody>>8), byte(finBody)
 	copy(out[wire.RecHdr:], hs.h[:])
 	out[wire.RecHdr+32] = ProtoVer
-	if _, err := tx.Seal(out[wire.RecHdr:], finPlain, hs.h[:], 0); err != nil {
-		return nil, err
-	}
-	return out, nil
+	_, err := tx.Seal(out[wire.RecHdr:], finPlain, hs.h[:], 0)
+	return err
 }
 
 // ---- хаб --------------------------------------------------------------------

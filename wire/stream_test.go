@@ -2,6 +2,7 @@ package wire
 
 import (
 	"bytes"
+	"io"
 	"testing"
 )
 
@@ -87,5 +88,79 @@ func TestStreamOffsetDoesNotWrap(t *testing.T) {
 	s.txOff += 1 << 40
 	if s.txOff <= nearWrap+64 {
 		t.Fatalf("смещение перестало расти после терабайта: %d", s.txOff)
+	}
+}
+
+type zeroProgressStream struct {
+	bytes.Buffer
+	calls int
+}
+
+func (s *zeroProgressStream) Write(p []byte) (int, error) {
+	s.calls++
+	return 0, nil
+}
+
+func TestStreamFatalWrite(t *testing.T) {
+	dst := new(zeroProgressStream)
+	s := NewStream(dst)
+	for range 2 {
+		if err := s.WriteRaw([]byte{1}); err != io.ErrShortWrite {
+			t.Fatal(err)
+		}
+	}
+	if err := s.WriteRecord(nil, 1, func(uint64) error {
+		t.Fatal("повторное шифрование после отказа")
+		return nil
+	}); err != io.ErrShortWrite {
+		t.Fatal(err)
+	}
+	if dst.calls != 1 {
+		t.Fatal("повторная запись после отказа")
+	}
+	s = NewStream(dst)
+	s.txOff = ^uint64(0) - 1
+	if s.WriteRaw([]byte{1, 2}) != ErrStreamRecord || dst.calls != 1 {
+		t.Fatal("переполнение позиции потока")
+	}
+}
+
+func TestStreamBorrowedRecord(t *testing.T) {
+	// Следующий заголовок пересекает границу буфера. Данные и AAD
+	// разрешается менять на месте, соседняя запись должна сохраниться.
+	rec := make([]byte, RecHdr+MaxRecord)
+	if err := RecBuild(rec, MaxRecord); err != nil {
+		t.Fatal(err)
+	}
+	prefix := bytes.Repeat([]byte{1}, streamReadBuf-RecHdr-2)
+	var src bytes.Buffer
+	src.Write(prefix)
+	src.Write(rec)
+	src.Write(rec)
+	src.WriteString("abcd")
+	s := NewStream(&src)
+	if err := s.ReadFull(prefix); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		b, h, off, err := s.ReadRecord()
+		if err != nil || off != uint64(1+len(prefix)+i*len(rec)) || cap(b) != len(b) || cap(h) != len(h) || !bytes.Equal(h, rec[:RecHdr]) || !bytes.Equal(b, rec[RecHdr:]) {
+			t.Fatal(i, err, off)
+		}
+		b[len(b)-1] = 42
+		h[0] = 0
+	}
+	var tail [4]byte
+	if n, err := s.ReadRaw(tail[:2]); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+	if err := s.ReadFull(tail[2:]); err != nil || string(tail[:]) != "abcd" {
+		t.Fatal(tail, err)
+	}
+	for _, n := range []int{1, 4, 5, len(rec) - 1} {
+		s := NewStream(bytes.NewBuffer(rec[:n]))
+		if _, _, _, err := s.ReadRecord(); err != io.ErrUnexpectedEOF {
+			t.Fatal(n, err)
+		}
 	}
 }

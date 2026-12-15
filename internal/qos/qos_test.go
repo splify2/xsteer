@@ -84,6 +84,44 @@ func TestReorder(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+func TestOrderWrap(t *testing.T) {
+	now := time.Now()
+	var table Table
+	b := packet(64, 17, false)
+	rules := []Rule{{Protocol: 17, Port: 15, Class: Bulk}}
+	first := table.Observe(0, b, now, rules, true)
+	if first.Seq != 1 {
+		t.Fatal(first)
+	}
+	for _, f := range table.flows {
+		f.seq = ^uint32(0) - 1
+	}
+	last := table.Observe(0, b, now, rules, true)
+	next := table.Observe(0, b, now, rules, true)
+	if last.Seq != ^uint32(0) || next.Seq != 1 || next.Flow == last.Flow || next.Flow == 0 {
+		t.Fatal(last, next)
+	}
+	// Предыдущая версия хаба повторно использует номер потока.
+	var r Reorder
+	n := 0
+	emit := func([]byte) { n++ }
+	ordered := append(make([]byte, 9), b...)
+	ordered[0] = Ordered
+	binary.BigEndian.PutUint32(ordered[1:], last.Flow)
+	binary.BigEndian.PutUint32(ordered[5:], last.Seq)
+	r.Push(ordered, now, emit)
+	now = now.Add(40 * time.Millisecond)
+	r.Tick(now, emit)
+	binary.BigEndian.PutUint32(ordered[5:], 1)
+	if !r.Push(ordered, now, emit) || n != 2 {
+		t.Fatal(n)
+	}
+	binary.BigEndian.PutUint32(ordered[1:], next.Flow)
+	if !r.Push(ordered, now, emit) || n != 3 {
+		t.Fatal(n)
+	}
+}
+
 func TestShare(t *testing.T) {
 	q := NewQueue()
 	for i := 0; i < 32; i++ {
@@ -275,11 +313,11 @@ func TestPackPreservesUDP(t *testing.T) {
 		}
 	}
 	first := q.pop(t.Context())
-	var buf [wire.MaxPlain]byte
-	n, count, total := q.Pack(buf[:], first, true)
+	var buf [wire.HdrRoom + wire.MaxRecord]byte
+	row, n, count, total := q.StreamRecord(first, buf[:], true)
 	first.Release()
 	seen := 0
-	if count != 2 || total != 2800 || !wire.BatchIter(buf[:n], func(b []byte) {
+	if count != 2 || total != 2800 || !wire.BatchIter(row[wire.HdrRoom:wire.HdrRoom+n], func(b []byte) {
 		if len(b) != 1400 || b[9] != 6 {
 			t.Fatal("кадр")
 		}
@@ -308,6 +346,9 @@ func TestLateTCPSegmentOnce(t *testing.T) {
 		return r.Push(b, now, emit)
 	}
 	send(2)
+	if at, _ := r.Deadline(); at.Sub(now) != 150*time.Millisecond {
+		t.Fatal(at)
+	}
 	r.Tick(now.Add(50*time.Millisecond), emit)
 	if len(seen) != 0 {
 		t.Fatal("преждевременная выдача")
@@ -315,5 +356,135 @@ func TestLateTCPSegmentOnce(t *testing.T) {
 	r.Tick(now.Add(200*time.Millisecond), emit)
 	if send(2) || !send(1) || send(1) || !slices.Equal(seen, []byte{2, 1}) {
 		t.Fatal(seen)
+	}
+}
+
+func TestReorderDeadline(t *testing.T) {
+	var r Reorder
+	now := time.Now()
+	at, wake := r.Deadline()
+	if !at.IsZero() {
+		t.Fatal(at)
+	}
+	var got []byte
+	emit := func(b []byte) { got = append(got, b[19]) }
+	for _, i := range []byte{6, 2, 4, 9} {
+		var b [29]byte
+		b[0], b[4], b[8], b[9], b[28] = Ordered, 1, i, 0x45, i
+		arrival := now
+		if i == 9 {
+			arrival = arrival.Add(10 * time.Millisecond)
+		}
+		if !r.Push(b[:], arrival, emit) {
+			t.Fatal("не принят", i)
+		}
+	}
+	select {
+	case <-wake:
+	default:
+		t.Fatal("нет пробуждения")
+	}
+	at, _ = r.Deadline()
+	if at.Sub(now) != 40*time.Millisecond {
+		t.Fatal(at)
+	}
+	r.Tick(at.Add(-time.Nanosecond), emit)
+	if len(got) != 0 {
+		t.Fatal(got)
+	}
+	r.Tick(at, emit)
+	if !slices.Equal(got, []byte{2, 4, 6}) {
+		t.Fatal(got)
+	}
+	at, _ = r.Deadline()
+	if at.Sub(now) != 50*time.Millisecond {
+		t.Fatal(at)
+	}
+	r.Tick(at, emit)
+	r.Tick(now.Add(31*time.Second), emit)
+	at, _ = r.Deadline()
+	if !at.IsZero() || !slices.Equal(got, []byte{2, 4, 6, 9}) {
+		t.Fatal(at, got)
+	}
+}
+
+func TestStreamRecord(t *testing.T) {
+	scratch := make([]byte, wire.HdrRoom+wire.MaxRecord)
+	for _, tc := range []struct {
+		size           int
+		class          Class
+		batch, ordered bool
+		want           int
+	}{
+		{64, Normal, true, false, 8}, {64, Bulk, true, false, 8}, {1200, Bulk, true, false, 6},
+		{1439, Bulk, true, false, 5}, {2039, Bulk, true, false, 3}, {64, Normal, false, false, 1},
+		{64, Fast, true, false, 1}, {64, Bulk, true, true, 1},
+	} {
+		q := NewQueue()
+		for i := range 10 {
+			b := make([]byte, tc.size)
+			b[0], b[1] = 0x45, byte(i)
+			d := Decision{Class: tc.class}
+			if tc.ordered {
+				d.Seq = uint32(i + 1)
+			}
+			if !q.Push(b, d) {
+				t.Fatal(tc)
+			}
+		}
+		p := q.pop(t.Context())
+		row, n, count, payload := q.StreamRecord(p, scratch, tc.batch)
+		if count != tc.want || n > wire.MaxPlain-wire.ChannelHeader || len(q.lanes[tc.class]) != 10-count {
+			t.Fatal(tc, count, n)
+		}
+		if count == 1 {
+			if &row[wire.HdrRoom] != &p.Data()[0] || n != len(p.Data()) || n != payload {
+				t.Fatal(tc)
+			}
+		} else {
+			i := 0
+			if !wire.BatchIter(row[wire.HdrRoom:wire.HdrRoom+n], func(packet []byte) {
+				if len(packet) != tc.size || packet[0] != 0x45 || packet[1] != byte(i) {
+					t.Fatal(tc, i)
+				}
+				i++
+			}) || i != count || payload != count*tc.size {
+				t.Fatal(tc)
+			}
+		}
+		p.Release()
+	}
+	q := NewQueue()
+	for range 8 {
+		q.Push([]byte{0x45}, Decision{Class: Normal})
+	}
+	q.Push([]byte{0x45}, Decision{Class: Bulk})
+	p := q.pop(t.Context())
+	_, _, count, _ := q.StreamRecord(p, scratch, true)
+	p.Release()
+	if count != 4 || q.pop(t.Context()).Class != Bulk {
+		t.Fatal("не соблюдено чередование", count)
+	}
+}
+
+// Смена числа путей не должна вложить кадр 07 в обычную пачку.
+func TestStreamRecordChangePaths(t *testing.T) {
+	q := NewQueue()
+	for i, seq := range []uint32{0, 0, 1, 0} {
+		b := packet(64, 6, false)
+		b[40] = byte(i)
+		if !q.Push(b, Decision{Class: Bulk, Flow: 1, Seq: seq}) {
+			t.Fatal(i)
+		}
+	}
+	scratch := make([]byte, wire.HdrRoom+wire.MaxRecord)
+	for i, want := range []int{2, 1, 1} {
+		p := q.pop(t.Context())
+		row, n, count, _ := q.StreamRecord(p, scratch, true)
+		b := row[wire.HdrRoom : wire.HdrRoom+n]
+		if count != want || b[0] != []byte{wire.CtlBatch, Ordered, 0x45}[i] {
+			t.Fatalf("запись %d, кадров %d, тип %x", i, count, b[0])
+		}
+		p.Release()
 	}
 }

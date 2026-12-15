@@ -73,12 +73,17 @@ func (c *Client) doClientHandshake(hs *noise.HS, t helloTransport, mtuSay, connI
 	if err != nil {
 		return nil, fmt.Errorf("хаб не признал нас или ответил не тем: %w", err)
 	}
-	confirm, err := hs.ClientConfirm(tx)
-	if err != nil {
-		return nil, err
-	}
-	if err := t.sendConfirm(confirm); err != nil {
-		return nil, err
+	// В xsteer 2 подтверждение отправится вместе с предложением Upgrade.
+	if !hs.Provider {
+		confirm, err := hs.ClientConfirm(tx)
+		if err == nil {
+			err = t.sendConfirm(confirm)
+		}
+		if err != nil {
+			tx.Close()
+			rx.Close()
+			return nil, err
+		}
 	}
 	return &handshaken{tx: tx, rx: rx, peer: hs.Peer}, nil
 }
