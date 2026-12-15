@@ -44,13 +44,30 @@ import (
 func config(t *testing.T) Config {
 	t.Helper()
 	var ports []int
-	for range 3 {
-		l, e := net.Listen("tcp4", "127.0.0.1:0")
+	// Нода слушает на всех интерфейсах. Для хаба нужен один порт,
+	// свободный и для потока TCP, и для QUIC.
+	for range 32 {
+		l, e := net.Listen("tcp", ":0")
 		if e != nil {
 			t.Fatal(e)
 		}
+		port := l.Addr().(*net.TCPAddr).Port
+		if len(ports) == 2 {
+			udp, err := net.ListenPacket("udp", fmt.Sprintf(":%d", port))
+			if err != nil {
+				l.Close()
+				continue
+			}
+			defer udp.Close()
+		}
 		defer l.Close()
-		ports = append(ports, l.Addr().(*net.TCPAddr).Port)
+		ports = append(ports, port)
+		if len(ports) == 3 {
+			break
+		}
+	}
+	if len(ports) != 3 {
+		t.Fatal("нет общего порта для TCP и QUIC")
 	}
 	// Тесты не должны менять маршруты и nftables даже на хосте с NET_ADMIN.
 	return Config{Egress: "off", Dir: t.TempDir(), IP: "127.0.0.1", HTTP: ports[0], HTTPS: ports[1], Hub: ports[2], Directory: "off"}
