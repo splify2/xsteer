@@ -31,3 +31,4 @@ internal/*
 !build/apk/
 !third_party/
 !third_party/twemoji-flags/
+!third_party/quic-go/

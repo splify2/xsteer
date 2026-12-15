@@ -44,3 +44,5 @@ tool (
 	golang.org/x/mobile/cmd/gobind
 	golang.org/x/mobile/cmd/gomobile
 )
+
+replace github.com/sagernet/quic-go => ../third_party/quic-go

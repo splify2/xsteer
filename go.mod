@@ -43,3 +43,5 @@ require (
 	golang.org/x/xerrors v0.0.0-20200804184101-5ec99f83aff1 // indirect
 	honnef.co/go/tools v0.3.2 // indirect
 )
+
+replace github.com/sagernet/quic-go => ./third_party/quic-go

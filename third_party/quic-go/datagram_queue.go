@@ -15,10 +15,12 @@ const (
 )
 
 type datagramQueue struct {
+	sendLimit int
 	sendMx    sync.Mutex
 	sendQueue ringbuffer.RingBuffer[*wire.DatagramFrame]
 	sent      chan struct{} // used to notify Add that a datagram was dequeued
 
+	rcvLimit int
 	rcvMx    sync.Mutex
 	rcvQueue [][]byte
 	rcvd     chan struct{} // used to notify Receive that a new datagram was received
@@ -33,11 +35,13 @@ type datagramQueue struct {
 
 func newDatagramQueue(hasData func(), logger utils.Logger) *datagramQueue {
 	return &datagramQueue{
-		hasData: hasData,
-		rcvd:    make(chan struct{}, 1),
-		sent:    make(chan struct{}, 1),
-		closed:  make(chan struct{}),
-		logger:  logger,
+		hasData:   hasData,
+		rcvLimit:  maxDatagramRcvQueueLen,
+		sendLimit: maxDatagramSendQueueLen,
+		rcvd:      make(chan struct{}, 1),
+		sent:      make(chan struct{}, 1),
+		closed:    make(chan struct{}),
+		logger:    logger,
 	}
 }
 
@@ -48,7 +52,7 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 	h.sendMx.Lock()
 
 	for {
-		if h.sendQueue.Len() < maxDatagramSendQueueLen {
+		if h.sendQueue.Len() < h.sendLimit {
 			h.sendQueue.PushBack(f)
 			h.sendMx.Unlock()
 			h.hasData()
@@ -95,7 +99,7 @@ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	copy(data, f.Data)
 	var queued bool
 	h.rcvMx.Lock()
-	if len(h.rcvQueue) < maxDatagramRcvQueueLen {
+	if len(h.rcvQueue) < h.rcvLimit {
 		h.rcvQueue = append(h.rcvQueue, data)
 		queued = true
 		select {
@@ -112,14 +116,9 @@ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 // Receive gets a received DATAGRAM frame.
 func (h *datagramQueue) Receive(ctx context.Context) ([]byte, error) {
 	for {
-		h.rcvMx.Lock()
-		if len(h.rcvQueue) > 0 {
-			data := h.rcvQueue[0]
-			h.rcvQueue = h.rcvQueue[1:]
-			h.rcvMx.Unlock()
+		if data := h.tryReceive(); data != nil {
 			return data, nil
 		}
-		h.rcvMx.Unlock()
 		select {
 		case <-h.rcvd:
 			continue
@@ -134,4 +133,38 @@ func (h *datagramQueue) Receive(ctx context.Context) ([]byte, error) {
 func (h *datagramQueue) CloseWithError(e error) {
 	h.closeErr = e
 	close(h.closed)
+}
+
+// EnableDatagramWindow is opt-in. The stream and handshake keep their
+// existing flow control and packet number spaces.
+func (c *Conn) EnableDatagramWindow() {
+	if q := c.datagramQueue; q != nil {
+		q.sendMx.Lock()
+		q.sendLimit = 8
+		q.sendMx.Unlock()
+		q.rcvMx.Lock()
+		q.rcvLimit = 1024
+		q.rcvMx.Unlock()
+		c.receivedPacketHandler.RetainDatagrams()
+	}
+}
+
+// TryReceiveDatagram returns nil if there is no queued DATAGRAM.
+func (c *Conn) TryReceiveDatagram() []byte {
+	if c.datagramQueue == nil {
+		return nil
+	}
+	return c.datagramQueue.tryReceive()
+}
+
+func (h *datagramQueue) tryReceive() []byte {
+	h.rcvMx.Lock()
+	defer h.rcvMx.Unlock()
+	if len(h.rcvQueue) == 0 {
+		return nil
+	}
+	data := h.rcvQueue[0]
+	h.rcvQueue[0] = nil
+	h.rcvQueue = h.rcvQueue[1:]
+	return data
 }

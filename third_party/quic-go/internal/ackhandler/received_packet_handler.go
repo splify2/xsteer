@@ -2,6 +2,7 @@ package ackhandler
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"github.com/sagernet/quic-go/internal/monotime"
 	"github.com/sagernet/quic-go/internal/protocol"
@@ -10,6 +11,7 @@ import (
 )
 
 type ReceivedPacketHandler struct {
+	retainDatagrams  uint32
 	initialPackets   *receivedPacketTracker
 	handshakePackets *receivedPacketTracker
 	appDataPackets   appDataReceivedPacketTracker
@@ -58,7 +60,19 @@ func (h *ReceivedPacketHandler) ReceivedPacket(
 	}
 }
 
+// RetainDatagrams keeps a bounded history for reordered 1-RTT packets.
+// Called by the application after it negotiates unreliable delivery.
+func (h *ReceivedPacketHandler) RetainDatagrams() {
+	atomic.StoreUint32(&h.retainDatagrams, 1)
+}
+
 func (h *ReceivedPacketHandler) IgnorePacketsBelow(pn protocol.PacketNumber) {
+	// An ACK of an ACK only proves delivery of the reported ranges.
+	// A gap below its LargestAcked can still be filled by a DATAGRAM.
+	// Keep the original range count bound and duplicate checks.
+	if atomic.LoadUint32(&h.retainDatagrams) != 0 {
+		pn = max(0, pn-2048)
+	}
 	h.appDataPackets.IgnoreBelow(pn)
 }
 
