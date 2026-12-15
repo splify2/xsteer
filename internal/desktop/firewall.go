@@ -107,3 +107,18 @@ func crashPlan(plan []rule, kill bool) []rule {
 	}
 	return out
 }
+
+// Один список для WFP, сокетов службы и клиента. Разрешение только
+// процессу службы и только на подписанные пары IP:порт данного запуска.
+type endpoints map[netip.AddrPort]bool
+
+func (e endpoints) permits(addr netip.AddrPort) bool { return e[addr] }
+
+func (e endpoints) extend(plan []rule, primary netip.AddrPort, exe string) []rule {
+	for addr := range e {
+		if addr != primary {
+			plan = append(plan, rule{Priority: 100, Allow: true, App: exe, Remote: netip.PrefixFrom(addr.Addr(), 32), Port: addr.Port()})
+		}
+	}
+	return plan
+}

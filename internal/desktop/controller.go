@@ -48,6 +48,10 @@ type Runner func(context.Context, Profile, *Controller) error
 
 // Один туннель на машину. Пока очистка не закончена, новый запуск запрещён.
 type Controller struct {
+	device      [32]byte
+	previous    xlink.Route
+	permitted   endpoints
+	directory   xlink.Directory
 	live        atomic.Pointer[Profile]
 	ReleaseIdle func() error
 	mu          sync.Mutex
@@ -68,8 +72,24 @@ func (c *Controller) Ready(live *client.Client) {
 }
 func (c *Controller) Negotiated(i client.StreamInfo) {
 	c.mu.Lock()
-	c.status.Transport = i.Transport
-	c.status.Cipher = i.Cipher
+	if i.Connection == 0 {
+		c.status.Transport = i.Transport
+		c.status.Cipher = i.Cipher
+		if p := c.live.Load(); p != nil && p.AutoNode && i.Channel.Peer.Name != "" {
+			for j, node := range p.Nodes {
+				if node.Endpoint == i.Channel.Peer.Name && node.Key == conf.KeyEncodeURL(i.Channel.Peer.Key) {
+					selected := *p
+					selected.Selected = j
+					c.live.Store(&selected)
+					c.status.Endpoint = node.Endpoint
+					if v, ok := c.directory.Find(i.Channel.Peer.Key); ok {
+						c.status.DisplayName, c.status.Country = v.DisplayName, v.Country
+					}
+					break
+				}
+			}
+		}
+	}
 	c.mu.Unlock()
 	if i.Channel.Mask != 0 {
 		c.Logf("xsteer 2, %s, X25519 + ML-KEM-768, маска 0x%02x, хаб %s до %s",
@@ -125,6 +145,12 @@ func pathState(path client.PathStatus) (out PathState) {
 			out.Relay = path.Entry
 		}
 	}
+	if r.Switch != nil {
+		out.Reroute = r.Switch.Reason.Text() + " · " + path.Summary
+		if r.Switch.To.Entry != r.Switch.To.Exit {
+			out.Relay = path.Entry
+		}
+	}
 	return out
 }
 
@@ -133,6 +159,7 @@ func (c *Controller) start(parent context.Context, p Profile) error {
 	if e != nil {
 		return e
 	}
+	device := Public(s)
 	s.Wipe()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -142,9 +169,14 @@ func (c *Controller) start(parent context.Context, p Profile) error {
 	ctx, cancel := context.WithCancel(parent)
 	c.cancel = cancel
 	c.done = make(chan struct{})
+	if c.device != device {
+		c.previous = xlink.Route{}
+	}
+	c.device = device
+	c.permitted = p.endpoints(cfg)
 	c.full = p.Policy.Full
 	c.status = Status{Active: true, Endpoint: p.Nodes[p.Selected].Endpoint}
-	c.status.server(cfg)
+	c.directory = c.status.server(cfg)
 	p.live = &c.live
 	c.live.Store(&p)
 	go func() {
@@ -153,6 +185,11 @@ func (c *Controller) start(parent context.Context, p Profile) error {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.cancel = nil
+		if c.current != nil {
+			if route := c.current.StateNow().Route; route.Entry.IsValid() {
+				c.previous = route
+			}
+		}
 		c.current = nil
 		c.live.Store(nil)
 		c.status.Active = false
@@ -264,7 +301,7 @@ func (c *Controller) updateCatalog(raw []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.status.Directory = raw
-	c.status.server(cfg)
+	c.directory = c.status.server(cfg)
 	c.live.Store(&next)
 	return nil
 }
@@ -279,7 +316,14 @@ func (c *Controller) runClient(ctx context.Context, cfg *conf.Conf, sec *conf.Se
 	if cfg.Provider {
 		conns = 0
 	}
+	p := c.live.Load()
+	pinned := p == nil || !p.AutoNode
+	var prev xlink.Route
+	if pinned && c.previous.Exit.IsValid() && c.previous.Exit.String() != fmt.Sprintf("%s:%d", cfg.Peers[0].Endpoint, cfg.Peers[0].EndpointPort) {
+		prev = c.previous
+	}
 	return client.Run(ctx, client.Options{
+		Pinned: pinned, Previous: prev, AllowEndpoint: c.permitted.permits,
 		Credentials: func(u conf.Credentials) error {
 			p := c.live.Load()
 			if p == nil {
@@ -297,12 +341,12 @@ func (c *Controller) runClient(ctx context.Context, cfg *conf.Conf, sec *conf.Se
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			c.status.Credentials = &u
-			c.status.server(current)
+			c.directory = c.status.server(current)
 			c.live.Store(&next)
 			return nil
 		},
 		StreamState: streamState, SaveDirectory: c.updateCatalog,
-		Conf: cfg, Sec: sec, Stream: true, Managed: true, GuardDefault: full, KeepDefaultRoute: kill, FixedEndpoint: true,
+		Conf: cfg, Sec: sec, Stream: true, Managed: true, GuardDefault: full, KeepDefaultRoute: kill, FixedEndpoint: len(c.permitted) == 0,
 		Conns: conns, Devs: []tun.Device{dev}, ExternalDeviceOwner: true, AESPreferred: true,
 		DialControl: control, Ready: c.Ready, Logf: c.Logf, Negotiated: c.Negotiated,
 	})

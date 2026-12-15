@@ -1,9 +1,11 @@
 package desktop
 
 import (
+	"net/netip"
 	"testing"
 	"time"
 
+	"github.com/splify2/xsteer/client"
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/xlink"
 )
@@ -32,5 +34,38 @@ func TestServerList(t *testing.T) {
 	p.AutoNode = false
 	if p.Choose(rtt).Selected != 0 {
 		t.Fatal("подменён ручной выбор")
+	}
+}
+
+func TestRoutingEndpointAndStatus(t *testing.T) {
+	a, b := netip.MustParseAddrPort("192.0.2.1:443"), netip.MustParseAddrPort("192.0.2.2:8443")
+	permits := endpoints{a: true, b: true}
+	rules := permits.extend(nil, a, "svc")
+	if len(rules) != 1 || !rules[0].Allow || rules[0].App != "svc" || rules[0].Remote != netip.PrefixFrom(b.Addr(), 32) || rules[0].Port != b.Port() || permits.permits(netip.AddrPortFrom(b.Addr(), 443)) {
+		t.Fatal(rules)
+	}
+	key := [32]byte{123}
+	p := Profile{AutoNode: true, Nodes: []Node{{"aa", "a"}, {"ac", conf.KeyEncodeURL(key)}}}
+	c := NewController(nil)
+	c.directory = xlink.Directory{Nodes: []xlink.Node{{Key: key, Name: "ac", DisplayName: "Запасной", Country: "DE"}}}
+	c.live.Store(&p)
+	var info client.StreamInfo
+	info.Channel.Peer.Key = key
+	info.Channel.Peer.Name = "ac"
+	info.Connection = 1
+	c.Negotiated(info)
+	if c.live.Load().Selected != 0 {
+		t.Fatal("дополнительное соединение сменило выход")
+	}
+	info.Connection = 0
+	c.Negotiated(info)
+	if s := c.Snapshot(); s.Endpoint != "ac" || s.DisplayName != "Запасной" || s.Country != "DE" || c.live.Load().Selected != 1 {
+		t.Fatal(s)
+	}
+	p.AutoNode = false
+	c.live.Store(&p)
+	c.Negotiated(info)
+	if c.live.Load().Selected != 0 {
+		t.Fatal("ручной выбор изменён")
 	}
 }

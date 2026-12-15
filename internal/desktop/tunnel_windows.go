@@ -126,6 +126,7 @@ func RunTunnel(ctx context.Context, p Profile, c *Controller) (result error) {
 		return runApps(ctx, c, p, cfg, sec, dev, uint64(luid), exe, ep)
 	}
 	plan := firewallPlan(p.Policy, ep, exe, cfg.Provider, cfg.DNS, routes)
+	plan = c.permitted.extend(plan, ep, exe)
 	if e = persist(crashPlan(plan, p.Policy.Kill)); e != nil {
 		return fmt.Errorf("постоянная защита WFP — %w", e)
 	}

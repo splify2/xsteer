@@ -22,6 +22,7 @@ import (
 )
 
 type appGuard struct {
+	permitted       endpoints
 	mu              sync.Mutex
 	rules           appvpn.Rules
 	ep              netip.AddrPort
@@ -68,7 +69,7 @@ func (g *appGuard) apply(up bool) error {
 		return nil
 	}
 	if g.fw == nil || !slices.Equal(paths, g.paths) {
-		if err = persist(appFirewall(g.rules.Mode, paths, g.ep, g.exe, g.systemHost, false)); err != nil {
+		if err = persist(g.permitted.extend(appFirewall(g.rules.Mode, paths, g.ep, g.exe, g.systemHost, false), g.ep, g.exe)); err != nil {
 			return err
 		}
 	}
@@ -76,7 +77,7 @@ func (g *appGuard) apply(up bool) error {
 	if err != nil {
 		return err
 	}
-	if err = install(next, g.luid, appFirewall(g.rules.Mode, paths, g.ep, g.exe, g.systemHost, up), nil); err != nil {
+	if err = install(next, g.luid, g.permitted.extend(appFirewall(g.rules.Mode, paths, g.ep, g.exe, g.systemHost, up), g.ep, g.exe), nil); err != nil {
 		next.Close()
 		return err
 	}
@@ -116,7 +117,7 @@ func runApps(ctx context.Context, c *Controller, p Profile, cfg *conf.Conf, sec 
 		return err
 	}
 	policy := p.Policy
-	g := appGuard{rules: appvpn.NewRules(policy.Mode, policy.Apps, policy.Children), exe: exe, systemHost: filepath.Join(system, "svchost.exe"), ep: ep, luid: luid, dynamic: policy.Children}
+	g := appGuard{permitted: c.permitted, rules: appvpn.NewRules(policy.Mode, policy.Apps, policy.Children), exe: exe, systemHost: filepath.Join(system, "svchost.exe"), ep: ep, luid: luid, dynamic: policy.Children}
 	for _, s := range policy.Apps {
 		if appvpn.Name(s) == s {
 			g.dynamic = true
@@ -141,7 +142,7 @@ func runApps(ctx context.Context, c *Controller, p Profile, cfg *conf.Conf, sec 
 	live, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	traffic, closeTraffic, err := appvpn.Open(ctx, dev, appvpn.Options{
-		Rules: g.rules, Address: addr, Node: ep, SystemHost: g.systemHost,
+		Rules: g.rules, Address: addr, Node: ep, AllowNode: c.permitted.permits, SystemHost: g.systemHost,
 		BlockDoH: policy.BlockDoH, Query: resolver.query, Guard: g.refresh, Fail: cancel,
 	})
 	if err != nil {
