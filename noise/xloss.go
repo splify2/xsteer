@@ -3,6 +3,7 @@ package noise
 import (
 	"context"
 	"encoding/binary"
+	"net/netip"
 	"sync/atomic"
 	"time"
 
@@ -27,12 +28,16 @@ func (hs *HS) offerXLoss() bool {
 }
 
 type datagramPath struct {
-	probe, echo atomic.Uint64
-	blocked     atomic.Bool
-	measured    atomic.Uint32 // 0 неизвестно, иначе потеря в тысячных + 1
-	buf         [XLossMTU + 18 + 32]byte
-	bulk        qos.BulkEncoder
-	decoder     *qos.BulkDecoder
+	// Адрес на момент IK нужен только для выбора способа распределения
+	// пакетов. Не использовать его для проверки подлинности или доступа.
+	peerIP       netip.Addr
+	initialUntil time.Time
+	probe, echo  atomic.Uint64
+	blocked      atomic.Bool
+	measured     atomic.Uint32 // 0 неизвестно, иначе потеря в тысячных + 1
+	buf          [XLossMTU + 18 + 32]byte
+	bulk         qos.BulkEncoder
+	decoder      *qos.BulkDecoder
 	// Приёмник считает уникальные аутентифицированные номера. Поздние
 	// пакеты компенсируют пробелы до подведения итогов интервала.
 	since           time.Time
@@ -65,6 +70,26 @@ func (p *TunPackets) seal(dst, b []byte) ([]byte, error) {
 		return nil, ErrChannel
 	}
 	return p.keys.sealTo(dst, b)
+}
+
+// SharedPath применим только к соединениям одного пира. Равный IP
+// служит подсказкой об общем канале, порты QUIC могут различаться.
+func (p *TunPackets) SharedPath(other *TunPackets) bool {
+	return p.Wide() && other.Wide() && p.path.peerIP.IsValid() && p.path.peerIP == other.path.peerIP
+}
+
+// SeedBulk вызывается писателем перед первыми данными. Пока собственное
+// измерение не готово, потеря в начале slow start переводит внутренний TCP
+// в медленный линейный рост. У соседнего QUIC уже могут быть пробы Fast.
+// Заимствуем только признак потерь, не окно и не счётчики другого пути.
+func (p *TunPackets) SeedBulk(other *TunPackets) {
+	if other == p || !p.SharedPath(other) || !other.Available() {
+		return
+	}
+	local, ok := other.nc.(interface{ BulkLoss() uint32 })
+	if other.path.measured.Load() >= 4 || other.Loss.Load() >= 3 || ok && local.BulkLoss() >= 3 {
+		p.path.initialUntil = time.Now().Add(3 * time.Second)
+	}
 }
 
 // Единственный писатель Normal/Bulk не удерживает sendMu при ожидании
@@ -117,6 +142,9 @@ func (p *TunPackets) sendData(pkt *qos.Packet, b []byte) bool {
 		loss := p.path.measured.Load()
 		if loss != 0 {
 			loss--
+			p.path.initialUntil = time.Time{}
+		} else if !p.path.initialUntil.IsZero() && time.Now().Before(p.path.initialUntil) {
+			loss = 3
 		}
 		if c, ok := p.nc.(interface{ BulkLoss() uint32 }); ok {
 			// До первого длинного замера приёмника уже может быть

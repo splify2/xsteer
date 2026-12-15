@@ -22,8 +22,12 @@ func (h *Hub) classify(peer int, p []byte, sequence bool) qos.Decision {
 func (h *Hub) dispatch(d *session, p []byte) {
 	now := nowMS()
 	var paths qos.Paths[*session]
+	shared := true
 	for i := range wire.ConnsMax {
 		if s := h.slots(d.peer)[i].Load(); s != nil && s.out != nil && s.classes == d.classes && s.reachable(now) {
+			if s != d && !d.packets.SharedPath(s.packets) {
+				shared = false
+			}
 			paths.Add(s, s.packets != nil, &s.priorityUntil)
 		}
 	}
@@ -31,9 +35,12 @@ func (h *Hub) dispatch(d *session, p []byte) {
 	if policy, ok := h.opt.Policy.(interface{ BulkPaths() int }); ok && paths.Len() > 1 {
 		limit = policy.BulkPaths()
 	}
-	// Единственный поток уже упорядочен транспортом. Номер,
-	// потерянный до записи, иначе задержит все следующие пакеты.
-	decision := h.classify(d.peer, p, d.classes && paths.Len() > 1 && limit != 1)
+	// У нескольких XLD1 на один адрес общая очередь линии. Делим TCP
+	// между ними по потокам. Переход из Normal на чередование по пакетам
+	// посреди окна TCP обгоняет накопленный хвост и вызывает повторы.
+	// Явную настройку BulkPaths и разнородные пути сохраняем.
+	sequence := d.classes && paths.Len() > 1 && stripeBulk(p, limit, shared)
+	decision := h.classify(d.peer, p, sequence)
 	d = paths.Select(decision, route.FlowHash(p), limit, now)
 	if d != nil && decision.Class == qos.Fast && d.packets != nil {
 		d.sender.priority()
@@ -49,9 +56,14 @@ func (h *Hub) dispatch(d *session, p []byte) {
 	}
 }
 
+func stripeBulk(ip []byte, limit int, shared bool) bool {
+	return limit != 1 && !(limit == 0 && shared && len(ip) >= 20 && ip[9] == 6)
+}
+
 func (h *Hub) transmit(ctx context.Context, s *session, nc net.Conn) {
 	tune := transport.TuneTun(nc)
 	striped := false
+	seeded := false
 	scratch := make([]byte, wire.HdrRoom+wire.MaxRecord)
 	err := s.out.Run(ctx, &h.qstats, func(pkt *qos.Packet) error {
 		if tune != nil && pkt.Class != qos.Fast {
@@ -63,6 +75,14 @@ func (h *Hub) transmit(ctx context.Context, s *session, nc net.Conn) {
 			return net.ErrClosed
 		}
 		data := pkt.Data()
+		if !seeded && pkt.Class != qos.Fast && s.packets.Wide() {
+			seeded = true
+			for i := range wire.ConnsMax {
+				if alt := h.slots(s.peer)[i].Load(); alt != nil {
+					s.packets.SeedBulk(alt.packets)
+				}
+			}
+		}
 		if !striped && pkt.Class == qos.Bulk && data[0] == qos.Ordered {
 			transport.StartStriping(nc)
 			striped = true

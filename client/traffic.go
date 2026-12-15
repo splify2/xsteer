@@ -39,11 +39,20 @@ func (c *Client) enqueue(ctx context.Context, b []byte) {
 }
 
 func (c *Client) sendQueued(ctx context.Context, p *prepared, live *streamLive) error {
+	seeded := false
 	tune := transport.TuneTun(p.nc)
 	scratch := make([]byte, wire.HdrRoom+wire.MaxRecord)
 	return live.out.Run(ctx, &c.qstats, func(pkt *qos.Packet) error {
 		if tune != nil && pkt.Class != qos.Fast {
 			tune()
+		}
+		if !seeded && pkt.Class != qos.Fast && p.packets.Wide() {
+			seeded = true
+			for i := range c.lanes {
+				if alt := c.lanes[i].Load(); alt != nil {
+					p.packets.SeedBulk(alt.packets)
+				}
+			}
 		}
 		row, n, packets, payload := p.packets.Record(live.out, pkt, scratch, !c.opt.NoBatch && live.classes)
 		if !pkt.Datagram {

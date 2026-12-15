@@ -140,7 +140,7 @@ OFFLINE=1 sh contrib/build-node.sh amd64 arm64
 | Lossless | XNODE_LOSSLESS | 0, иначе порт UDP получателя на петле для xlossless |
 | DSCP | XNODE_DSCP | без маркировки. Для игр и звонков доступны EF и AF41 |
 | Queue | XNODE_QUEUE | без смены очереди. В режиме NAT доступны fq и prio |
-| BulkPaths | XNODE_BULK_PATHS | все доступные пути для загрузок. Лимит от 1 до 4 |
+| BulkPaths | XNODE_BULK_PATHS | все доступные пути для загрузок. При общем IP и XLD1 распределение TCP по потокам. Лимит от 1 до 4, при 2–4 разрешено чередование пакетов одного TCP |
 | UpdateKey | XNODE_UPDATE_KEY | открытый ключ издателя Ed25519 в base64 для проверки обновлений |
 | TOTP | XNODE_TOTP | пусто, второй фактор выключен |
 | Egress | XNODE_EGRESS | `nat` в Compose, для связи только между устройствами укажите `off` |

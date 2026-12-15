@@ -86,7 +86,13 @@ func (hs *HS) NewTunPacketsWithStats(nc net.Conn, tx, rx *Keys, ch Channel, drop
 			nc.EnableXLoss()
 		}
 	}
-	return &TunPackets{client: hs.roleInit, fec: hs.ClassFlag&hs.Peer.Flags&FlagClasses != 0, high: make(chan queuedPacket, 16), nc: nc, keys: keys, legacyACK: make(chan queuedPacket, 4), drop: drop}, nil
+	p := &TunPackets{client: hs.roleInit, fec: hs.ClassFlag&hs.Peer.Flags&FlagClasses != 0, high: make(chan queuedPacket, 16), nc: nc, keys: keys, legacyACK: make(chan queuedPacket, 4), drop: drop}
+	if hs.XLoss {
+		if peer, ok := nc.RemoteAddr().(*net.UDPAddr); ok {
+			p.path.peerIP = peer.AddrPort().Addr().Unmap()
+		}
+	}
+	return p, nil
 }
 
 func (p *TunPackets) SetCounters(c *qos.Counters) {

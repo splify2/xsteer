@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -173,5 +174,51 @@ func TestXLossReport(t *testing.T) {
 	d.delivered++
 	if got := d.observe(&w, now.Add(time.Second)); got != 11 {
 		t.Fatal("ожидалось 3 пропуска из 300", got)
+	}
+}
+
+func TestXLossSeedBulk(t *testing.T) {
+	w := &packetWire{limit: 1250}
+	p := testWide(t, w)
+	other := testWide(t, &packetWire{})
+	p.path.peerIP = netip.MustParseAddr("192.0.2.1")
+	other.path.peerIP = netip.MustParseAddr("192.0.2.2")
+	other.path.measured.Store(11)
+	p.SeedBulk(other)
+	if p.SharedPath(other) || !p.path.initialUntil.IsZero() {
+		t.Fatal("перенос оценки на другой адрес")
+	}
+	other.path.peerIP = p.path.peerIP
+	other.path.measured.Store(1)
+	p.SeedBulk(other)
+	if !p.SharedPath(other) || !p.path.initialUntil.IsZero() {
+		t.Fatal("лишняя защита чистого пути")
+	}
+	other.path.measured.Store(11)
+	other.path.blocked.Store(true)
+	p.SeedBulk(other)
+	if !p.path.initialUntil.IsZero() {
+		t.Fatal("перенос оценки недоступного соединения")
+	}
+	other.path.blocked.Store(false)
+	p.SeedBulk(other)
+	if time.Until(p.path.initialUntil) <= 0 || p.path.measured.Load() != 0 {
+		t.Fatal("нет начальной защиты или изменён собственный отчёт")
+	}
+	b := make([]byte, 1200)
+	b[0], b[9] = 0x45, 6
+	binary.BigEndian.PutUint16(b[2:], 1200)
+	pkt := &qos.Packet{Class: qos.Bulk}
+	for range 15 {
+		if !p.sendData(pkt, b) {
+			t.Fatal("не отправлен оригинал")
+		}
+	}
+	if len(w.data) != 18 {
+		t.Fatal("нет группы 15+3")
+	}
+	p.path.measured.Store(1)
+	if !p.sendData(pkt, b) || len(w.data[18]) != 1232 || !p.path.initialUntil.IsZero() {
+		t.Fatal("не учтена собственная оценка")
 	}
 }
