@@ -17,15 +17,23 @@ import (
 
 	"github.com/splify2/xsteer/client"
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/route"
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/xlink"
 )
 
+type testLine struct {
+	rtt        atomic.Int64
+	drop       atomic.Bool
+	sent, lost atomic.Uint64
+}
+
 // Локальная линия с задержкой в обе стороны. Один клиент на порт.
 // Пакеты QUIC, таймеры, сертификаты и смена каталога настоящие.
-func delayedHub(t *testing.T, ctx context.Context, wg *sync.WaitGroup, h *Hub, rtt *atomic.Int64) (netip.AddrPort, netip.AddrPort) {
+func delayedHub(t *testing.T, ctx context.Context, wg *sync.WaitGroup, h *Hub, line *testLine) (netip.AddrPort, netip.AddrPort) {
 	q, e := transport.Listen("127.0.0.1:0", 0)
 	if e != nil {
 		t.Fatal(e)
@@ -49,10 +57,30 @@ func delayedHub(t *testing.T, ctx context.Context, wg *sync.WaitGroup, h *Hub, r
 		}
 	})
 	dst := q.Addr().(*net.UDPAddr).AddrPort()
+	// Одинаковая задержка у серии пакетов не должна вносить случайную
+	// перестановку и потери при одновременном пробуждении таймеров.
+	type datagram struct {
+		at      time.Time
+		to      netip.AddrPort
+		payload []byte
+	}
+	pending := make(chan datagram, 256)
 	wg.Go(func() {
+		for d := range pending {
+			time.Sleep(time.Until(d.at))
+			if ctx.Err() != nil {
+				return
+			}
+			if _, err := relay.WriteToUDPAddrPort(d.payload, d.to); err != nil && ctx.Err() == nil {
+				t.Error(err)
+			}
+		}
+	})
+	wg.Go(func() {
+		defer close(pending)
 		var remote netip.AddrPort
+		packet := make([]byte, 65535)
 		for {
-			packet := make([]byte, 65535)
 			n, from, err := relay.ReadFromUDPAddrPort(packet)
 			if err != nil {
 				return
@@ -62,8 +90,17 @@ func delayedHub(t *testing.T, ctx context.Context, wg *sync.WaitGroup, h *Hub, r
 				to = remote
 			} else {
 				remote = from
+				if line.drop.Load() && line.sent.Add(1)%20 == 0 {
+					line.lost.Add(1)
+					continue
+				}
 			}
-			wg.Go(func() { time.Sleep(time.Duration(rtt.Load()) / 2); relay.WriteToUDPAddrPort(packet[:n], to) })
+			arrival := time.Now().Add(time.Duration(line.rtt.Load()) / 2)
+			select {
+			case pending <- datagram{arrival, to, slices.Clone(packet[:n])}:
+			case <-ctx.Done():
+				return
+			}
 		}
 	})
 	return relay.LocalAddr().(*net.UDPAddr).AddrPort(), dst
@@ -73,17 +110,34 @@ func TestIdleRoutingSoak(t *testing.T) {
 	if os.Getenv("XSTEER_ROUTING_SOAK") != "1" {
 		t.Skip("XSTEER_ROUTING_SOAK=1, запуск с -timeout 35m")
 	}
-	benchRouting(t, false)
+	benchRouting(t, "idle")
 }
 
 func TestLatencyRoutingBench(t *testing.T) {
 	if os.Getenv("XSTEER_ROUTING_LATENCY") != "1" {
 		t.Skip("XSTEER_ROUTING_LATENCY=1, около четырёх минут")
 	}
-	benchRouting(t, true)
+	t.Parallel()
+	benchRouting(t, "delay")
 }
 
-func benchRouting(t *testing.T, degradation bool) {
+func TestLossRoutingBench(t *testing.T) {
+	if os.Getenv("XSTEER_ROUTING_DROP") != "1" {
+		t.Skip("XSTEER_ROUTING_DROP=1, около двух минут")
+	}
+	t.Parallel()
+	benchRouting(t, "loss")
+}
+
+func TestBusyRoutingBench(t *testing.T) {
+	if os.Getenv("XSTEER_ROUTING_BUSY") != "1" {
+		t.Skip("XSTEER_ROUTING_BUSY=1, полторы минуты")
+	}
+	t.Parallel()
+	benchRouting(t, "busy")
+}
+
+func benchRouting(t *testing.T, scenario string) {
 	a, b, d, sk := network(t)
 	key, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
@@ -97,7 +151,9 @@ func benchRouting(t *testing.T, degradation bool) {
 	}
 	c := identity{[32]byte(key.Bytes()), pub, provider.Trust{Root: a.trust.Root, Chain: cert}}
 	dir, backend := t.TempDir(), t.TempDir()
-	var delay [3]atomic.Int64
+	var lines [3]testLine
+	sink := new(flowSink)
+	var guest identity
 	var exit netip.AddrPort
 	ctx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
@@ -110,8 +166,29 @@ func benchRouting(t *testing.T, degradation bool) {
 		}
 		h := meshHub(s, d, root)
 		h.opt.Conf.LinkKbps = []uint32{40000, 120000, 240000}[i]
-		delay[i].Store(int64([]time.Duration{30, 80, 150}[i] * time.Millisecond))
-		addr, direct := delayedHub(t, ctx, &wg, h, &delay[i])
+		lines[i].rtt.Store(int64([]time.Duration{30, 80, 150}[i] * time.Millisecond))
+		if i == 0 && scenario == "busy" {
+			key, err := ecdh.X25519().GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pub := [32]byte(key.PublicKey().Bytes())
+			cert, err := (provider.Cert{Role: provider.Device, Key: pub, Rights: 3, Start: start, End: start + 3600}).Sign(sk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			guest = identity{[32]byte(key.Bytes()), pub, provider.Trust{Root: a.trust.Root, Chain: cert}}
+			// pacedDevice шлёт с .1, поэтому .3 оставляем холостому клиенту.
+			cfg := h.opt.Conf
+			cfg.Peers[0].Allowed[0].Net = 0x0a4d0003
+			cfg.Peers = append(cfg.Peers, conf.Peer{Pub: pub, Allowed: []conf.Allowed{{Net: 0x0a4d0001, Mask: 0xffffffff, Plen: 32}}})
+			cfg.LinkKbps = 3000
+			h.router = route.NewRouter(cfg.Peers)
+		}
+		if i == 0 && (scenario == "loss" || scenario == "busy") {
+			h.dev = []tun.Device{sink}
+		}
+		addr, direct := delayedHub(t, ctx, &wg, h, &lines[i])
 		if i == 0 {
 			exit = direct
 		}
@@ -144,7 +221,11 @@ func benchRouting(t *testing.T, degradation bool) {
 	var sessions atomic.Int32
 	ready := make(chan *client.Client, 1)
 	opt := client.Options{Managed: true, NoNetWatch: true, Conns: 1, Devs: []tun.Device{&devicePair{}}, Conf: cfg, Sec: &conf.Secrets{Priv: d.priv, HasPriv: true}, Ready: func(v *client.Client) { ready <- v }, Negotiated: func(client.StreamInfo) { sessions.Add(1) }}
-	done := make(chan error, 1)
+	if scenario == "loss" {
+		cfg.Traffic = []qos.Rule{{Protocol: 17, Port: 1025, Class: qos.Fast}}
+		opt.Devs = []tun.Device{&pacedDevice{}}
+	}
+	done := make(chan error, 2)
 	wg.Go(func() { done <- client.Run(ctx, opt) })
 	var live *client.Client
 	select {
@@ -155,7 +236,88 @@ func benchRouting(t *testing.T, degradation bool) {
 	var delays []uint32
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
-	if degradation {
+	if scenario == "busy" {
+		foreign, stop := context.WithCancel(ctx)
+		defer stop()
+		other := &conf.Conf{Provider: true, TLSMode: "legacy", Trust: guest.trust, Transport: "quic", SNI: "localhost", Peers: []conf.Peer{{Pub: a.pub, Endpoint: "127.0.0.1", EndpointPort: int(exit.Port())}}}
+		wg.Go(func() {
+			done <- client.Run(foreign, client.Options{Managed: true, NoNetWatch: true, Conns: 1, Devs: []tun.Device{&pacedDevice{}}, Conf: other, Sec: &conf.Secrets{Priv: guest.priv, HasPriv: true}})
+		})
+		var occupied int
+		for sec := 2; sec <= 90; sec += 2 {
+			<-tick.C
+			st := live.StateNow()
+			if !st.Up || len(st.Switches) != 0 || sessions.Load() != 1 {
+				t.Fatal(sec, st.Switches, sessions.Load())
+			}
+			if sec == 12 {
+				lines[0].rtt.Store(int64(220 * time.Millisecond))
+			}
+			if sec == 70 {
+				lines[0].rtt.Store(int64(30 * time.Millisecond))
+				stop()
+			}
+			if len(st.Paths) == 0 {
+				continue
+			}
+			r := st.Paths[0]
+			if sec%10 == 0 {
+				t.Log(sec, st.Route, "Busy", r.Peer.Busy)
+			}
+			if r.Local.Class == xlink.Congestion || r.Local.Rate >= 32 {
+				t.Fatal(sec, r.Local)
+			}
+			if r.Peer.Busy > 750 && r.Local.RTT >= 180000 {
+				occupied++
+			}
+			if sec >= 82 && r.Peer.Busy != 0 {
+				t.Fatal("не снята занятость", r.Peer.Busy)
+			}
+		}
+		t.Log("замеров с высокой задержкой и чужой нагрузкой", occupied, "пакетов второго клиента", sink.packets.Load())
+		if occupied < 22 || sink.packets.Load() < 5000 {
+			t.Fatal(occupied, sink.packets.Load())
+		}
+		return
+	}
+	if scenario == "loss" {
+		var switched int
+		var packets uint64
+		for sec := 2; sec <= 120; sec += 2 {
+			select {
+			case <-tick.C:
+			case e := <-done:
+				t.Fatal(e)
+			}
+			st := live.StateNow()
+			if !st.Up || st.Classes.Fast == 0 {
+				t.Fatal(sec, "нет активного xlossless", st.Route, st.Classes)
+			}
+			if sec%10 == 0 {
+				t.Log(sec, st.Route)
+			}
+			if sec == 40 {
+				lines[0].drop.Store(true)
+			}
+			if len(st.Switches) > 0 {
+				e := st.Switches[0]
+				if len(st.Switches) != 1 || sec < 70 || e.Reason != xlink.Loss || e.From.Loss < 20 || e.To.Entry != list.Nodes[1].Addr || e.To.Exit != list.Nodes[0].Addr {
+					t.Fatal(sec, e)
+				}
+				if switched == 0 {
+					t.Log(sec, e)
+					switched, packets = sec, sink.packets.Load()
+				}
+			}
+		}
+		total, lost := lines[0].sent.Load(), lines[0].lost.Load()
+		t.Logf("внешних пакетов %d, отброшено %d, доставлено после перехода %d", total, lost, sink.packets.Load()-packets)
+		if switched == 0 || sessions.Load() != 2 || lost != total/20 || packets == 0 || sink.packets.Load() <= packets+100 {
+			t.Fatal(switched, sessions.Load(), total, lost, packets)
+		}
+		return
+	}
+	if scenario == "delay" {
 		var moved int
 		for sec := 2; sec <= 240; sec += 2 {
 			select {
@@ -180,11 +342,11 @@ func benchRouting(t *testing.T, degradation bool) {
 			}
 			switch sec {
 			case 20, 70:
-				delay[0].Store(int64(220 * time.Millisecond))
+				lines[0].rtt.Store(int64(220 * time.Millisecond))
 			case 44, 144:
-				delay[0].Store(int64(30 * time.Millisecond))
+				lines[0].rtt.Store(int64(30 * time.Millisecond))
 			case 162:
-				delay[1].Store(int64(240 * time.Millisecond))
+				lines[1].rtt.Store(int64(240 * time.Millisecond))
 			}
 		}
 		if moved != 2 || sessions.Load() != 3 {
