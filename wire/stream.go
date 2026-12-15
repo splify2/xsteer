@@ -68,7 +68,7 @@ type Stream struct {
 	// это обязательно: наполняя буфер, ядро может отдать сверх запрошенного заранее байты фазы
 	// данных, приехавшие вплотную за рукопожатием, — и потерять их, читая мимо буфера, значило бы
 	// не расшифровать первую же запись. Запись идёт мимо буфера, прямо в rw.
-	r io.Reader
+	r *bufio.Reader
 
 	// Смещения ШЕСТИДЕСЯТИЧЕТЫРЁХБИТНЫЕ, и это условие стойкости, а не запас на будущее.
 	//
@@ -89,7 +89,8 @@ type Stream struct {
 	txOff uint64 // смещение следующего байта, который мы отправим
 	rxOff uint64 // смещение следующего байта, который мы прочитаем
 
-	rbuf []byte // буфер под одну запись целиком
+	borrowed int   // выданные Peek байты освобождаются перед следующим чтением
+	writeErr error // после неполной записи продолжать с тем же ключом нельзя
 }
 
 // NewStream заводит поток. Счётчики начинаются с единицы: нулевое смещение занято подтверждением
@@ -99,28 +100,50 @@ func NewStream(rw io.ReadWriter) *Stream {
 		rw:    rw,
 		r:     bufio.NewReaderSize(rw, streamReadBuf),
 		txOff: 1, rxOff: 1,
-		rbuf: make([]byte, RecHdr+MaxRecord+Tag),
 	}
+}
+
+// CheckWrite проверяет состояние и запас смещения до шифрования записи
+// или группы записей. После ошибки записи направление навсегда закрыто.
+func (s *Stream) CheckWrite(size int) error {
+	if s.writeErr == nil && (size < 0 || uint64(size) > ^uint64(0)-s.txOff) {
+		s.writeErr = ErrStreamRecord
+	}
+	return s.writeErr
 }
 
 // WriteRaw отправляет байты как есть и учитывает их в смещении. Нужно рукопожатию: его записи
 // идут по тому же потоку и так же двигают счётчик — иначе смещения сторон разъедутся на длину
 // рукопожатия, и первый же пакет данных не расшифруется.
 func (s *Stream) WriteRaw(b []byte) error {
-	n, err := s.rw.Write(b)
-	s.txOff += uint64(n)
-	if n != len(b) && err == nil {
-		return io.ErrShortWrite
+	if err := s.CheckWrite(len(b)); err != nil {
+		return err
 	}
+	n, err := s.rw.Write(b)
+	if n != len(b) && err == nil {
+		err = io.ErrShortWrite
+	}
+	s.txOff += uint64(n)
+	s.writeErr = err
 	return err
 }
 
 // TxNext — смещение, с которым уйдёт следующая запись: им её и надо шифровать.
 func (s *Stream) TxNext() uint64 { return s.txOff }
 
+// Discard всегда укладывается в ранее успешный Peek. До следующего чтения
+// ни заголовок, ни тело записи не сдвигаются, в том числе при WriteRaw.
+func (s *Stream) release() {
+	if s.borrowed > 0 {
+		_, _ = s.r.Discard(s.borrowed)
+		s.borrowed = 0
+	}
+}
+
 // ReadRaw читает столько, сколько попросили, и учитывает это в смещении. Нужно рукопожатию,
 // которому байты приходят до того, как известны границы записей.
 func (s *Stream) ReadRaw(b []byte) (int, error) {
+	s.release()
 	n, err := s.r.Read(b)
 	s.rxOff += uint64(n)
 	return n, err
@@ -130,6 +153,7 @@ func (s *Stream) ReadRaw(b []byte) (int, error) {
 // приходит несколькими записями разных типов, и собрать их надо ЦЕЛИКОМ до разбора — разбор
 // вбирает прочитанное в транскрипт, и повторный вызов на неполном ответе посчитал бы его дважды.
 func (s *Stream) ReadFull(b []byte) error {
+	s.release()
 	n, err := io.ReadFull(s.r, b)
 	s.rxOff += uint64(n)
 	return err
@@ -140,23 +164,30 @@ func (s *Stream) ReadFull(b []byte) error {
 // Возвращает шифротекст с тегом, заголовок (он же AAD) и смещение для nonce. Буфер переиспользуется:
 // следующий вызов затрёт отданное.
 func (s *Stream) ReadRecord() (body, hdr []byte, rel uint64, err error) {
+	s.release()
 	rel = s.rxOff
-	if _, err = io.ReadFull(s.r, s.rbuf[:RecHdr]); err != nil {
+	hdr, err = s.r.Peek(RecHdr)
+	if err != nil {
+		if err == io.EOF && len(hdr) != 0 {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, nil, 0, err
 	}
-	s.rxOff += RecHdr
-	if s.rbuf[0] != recType || s.rbuf[1] != recV0 || s.rbuf[2] != recV1 {
+	n := int(hdr[3])<<8 | int(hdr[4])
+	if hdr[0] != recType || hdr[1] != recV0 || hdr[2] != recV1 || n < Tag || n > MaxRecord || uint64(RecHdr+n) > ^uint64(0)-rel {
 		return nil, nil, 0, ErrStreamRecord
 	}
-	n := int(s.rbuf[3])<<8 | int(s.rbuf[4])
-	if n < Tag || n > MaxRecord {
-		return nil, nil, 0, ErrStreamRecord
-	}
-	if _, err = io.ReadFull(s.r, s.rbuf[RecHdr:RecHdr+n]); err != nil {
+	// Повторный Peek может сдвинуть заголовок к началу буфера.
+	record, err := s.r.Peek(RecHdr + n)
+	if err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, nil, 0, err
 	}
-	s.rxOff += uint64(n)
-	return s.rbuf[RecHdr : RecHdr+n], s.rbuf[:RecHdr], rel, nil
+	s.borrowed = len(record)
+	s.rxOff += uint64(len(record))
+	return record[RecHdr:len(record):len(record)], record[:RecHdr:RecHdr], rel, nil
 }
 
 // WriteRecord отправляет готовую запись, лежащую по row[HdrRoom-RecHdr:], и шифрует её тем
@@ -166,6 +197,9 @@ func (s *Stream) ReadRecord() (body, hdr []byte, rel uint64, err error) {
 // TCP: выдать смещение, зашифровать им и отправить нужно как одно действие, иначе два пакета
 // уедут под одним nonce.
 func (s *Stream) WriteRecord(row []byte, plen int, seal func(rel uint64) error) error {
+	if err := s.CheckWrite(plen); err != nil {
+		return err
+	}
 	if seal != nil {
 		if err := seal(s.txOff); err != nil {
 			return err

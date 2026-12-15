@@ -30,7 +30,7 @@ func (c *Conf) WithDirectory(raw []byte, trust provider.Trust) (*Conf, xlink.Dir
 	d, err := xlink.Verify(raw, trust, now)
 	peer := c.Peers[0]
 	n, ok := d.Find(peer.Pub)
-	if err != nil || d.Serial <= old.Serial || d.Pool != old.Pool || d.CAHash != old.CAHash || d.CAHash != sha256.Sum256(c.TLSCA) || !ok || n.Name != peer.Name || n.Addr.Addr().String() != peer.Endpoint || int(n.Addr.Port()) != peer.EndpointPort {
+	if err != nil || d.Start < old.Start || d.Serial <= old.Serial || d.Pool != old.Pool || d.CAHash != old.CAHash || d.CAHash != sha256.Sum256(c.TLSCA) || !ok || n.Name != peer.Name || n.Addr.Addr().String() != peer.Endpoint || int(n.Addr.Port()) != peer.EndpointPort {
 		return nil, zero, provider.ErrCert
 	}
 	next := *c

@@ -22,6 +22,10 @@ func (s *Session) SendFile(r io.ReaderAt, off int64, left int, id uint32) error 
 			return ErrChannel
 		}
 		n := min(left, 8*payload)
+		records := (n + payload - 1) / payload
+		if err := s.S.CheckWrite(n + records*(stride-payload)); err != nil {
+			return err
+		}
 		if _, e := r.ReadAt(batch[:n], off); e != nil {
 			return e
 		}

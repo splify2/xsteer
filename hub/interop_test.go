@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/route"
@@ -360,7 +361,7 @@ func TestInterop(t *testing.T) {
 							nc.SetDeadline(time.Now().Add(4 * time.Second))
 							if fault == "meter" {
 								report := xlink.Report{Capacity: xlink.Capacity{CPU: 90000}, Rate: 8000, Class: xlink.Plateau, Confidence: 95}
-								if e = s.Tx.WriteLink(s.S, xlink.ReportOp, 1, report.Encode()); e != nil {
+								if e = s.Tx.WriteLink(s.S, xlink.ReportOp, 1, append(report.Encode(), 0, 0, 0, 0, 0, 0, 0, 7)); e != nil {
 									t.Fatal(e)
 								}
 								s.Service = 2
@@ -432,11 +433,23 @@ func TestInterop(t *testing.T) {
 								b := make([]byte, 128)
 								other := interopPacket()
 								other[11], other[15] = 0x33, 3
-								n := wire.BatchBuild(b, [][]byte{interopPacket(), other})
-								if n == 0 {
-									t.Fatal("не собралась пачка")
+								// Пачку формирует та же очередь, что и при работе xtun.
+								q := qos.NewQueue()
+								if !q.Push(interopPacket(), qos.Decision{}) || !q.Push(other, qos.Decision{}) {
+									t.Fatal("переполнена очередь")
 								}
-								if err := s.Write(1, 0, b[:n]); err != nil {
+								once := errors.New("пачка отправлена")
+								err := q.Run(ctx, new(qos.Counters), func(first *qos.Packet) error {
+									row, n, count, _ := q.StreamRecord(first, make([]byte, wire.HdrRoom+wire.MaxRecord), true)
+									if count != 2 {
+										return errors.New("не собралась пачка")
+									}
+									if err := s.Tx.WriteTun(s.S, row, n); err != nil {
+										return err
+									}
+									return once
+								}, func() { t.Fatal("потерян кадр") })
+								if err != once {
 									t.Fatal(err)
 								}
 								wire.ProbeBuild(b, len(b))

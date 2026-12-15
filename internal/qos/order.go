@@ -2,6 +2,7 @@ package qos
 
 import (
 	"encoding/binary"
+	"slices"
 	"sync"
 	"time"
 )
@@ -19,7 +20,8 @@ type Reorder struct {
 	mu       sync.Mutex
 	flows    map[uint32]*orderedFlow
 	buffered int
-	sweep    time.Time
+	next     time.Time
+	wake     chan struct{}
 }
 
 func (r *Reorder) Push(b []byte, now time.Time, emit func([]byte)) bool {
@@ -42,6 +44,7 @@ func (r *Reorder) Push(b []byte, now time.Time, emit func([]byte)) bool {
 		}
 		f = &orderedFlow{next: 1, buffer: make(map[uint32]pending)}
 		r.flows[id] = f
+		r.schedule(now.Add(30 * time.Second))
 	}
 	f.last = now
 	if seq < f.next || f.buffer[seq].data != nil {
@@ -49,7 +52,7 @@ func (r *Reorder) Push(b []byte, now time.Time, emit func([]byte)) bool {
 	}
 	if seq == f.next {
 		emit(b[9:])
-		f.next++
+		f.advance()
 		r.drain(f, emit)
 		return true
 	}
@@ -58,8 +61,17 @@ func (r *Reorder) Push(b []byte, now time.Time, emit func([]byte)) bool {
 	}
 	f.buffer[seq] = pending{append([]byte(nil), b[9:]...), now}
 	r.buffered++
+	r.schedule(now.Add(40 * time.Millisecond))
 	return true
 }
+func (f *orderedFlow) advance() {
+	// Старый отправитель после максимума пропускает номер 0.
+	f.next++
+	if f.next == 0 {
+		f.next = 1
+	}
+}
+
 func (r *Reorder) drain(f *orderedFlow, emit func([]byte)) {
 	for {
 		p, ok := f.buffer[f.next]
@@ -68,35 +80,81 @@ func (r *Reorder) drain(f *orderedFlow, emit func([]byte)) {
 		}
 		delete(f.buffer, f.next)
 		r.buffered--
-		f.next++
+		f.advance()
 		emit(p.data)
 	}
 }
+
+// Единственный таймер обслуживает все пути. Канал сообщает, что срок
+// стал ближе. Проверка next и подписка выполняются под одним замком.
+func (r *Reorder) Deadline() (time.Time, <-chan struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.wake == nil {
+		r.wake = make(chan struct{}, 1)
+	}
+	return r.next, r.wake
+}
+
+func (r *Reorder) schedule(at time.Time) {
+	if r.next.IsZero() || at.Before(r.next) {
+		r.next = at
+		select {
+		case r.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (r *Reorder) Tick(now time.Time, emit func([]byte)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.buffered == 0 && now.Before(r.sweep) {
+	if r.next.IsZero() || now.Before(r.next) {
 		return
 	}
-	for id, f := range r.flows {
-		if len(f.buffer) == 0 && now.Sub(f.last) > 30*time.Second {
-			delete(r.flows, id)
-			continue
-		}
-		var low uint32
-		expired := false
-		for i, p := range f.buffer {
-			if low == 0 || i < low {
-				low = i
-			}
-			if now.Sub(p.at) >= 40*time.Millisecond {
-				expired = true
-			}
-		}
-		if expired {
-			f.next = low
-			r.drain(f, emit)
+	var next time.Time
+	earlier := func(at time.Time) {
+		if next.IsZero() || at.Before(next) {
+			next = at
 		}
 	}
-	r.sweep = now.Add(time.Second)
+	for id, f := range r.flows {
+		// При нескольких пропусках выпускаем все участки вплоть до
+		// последнего просроченного номера, сохраняя порядок.
+		var last uint32
+		for i, p := range f.buffer {
+			if now.Sub(p.at) >= 40*time.Millisecond {
+				last = max(last, i)
+			}
+		}
+		if last != 0 {
+			var seq [256]uint32
+			keys := seq[:0]
+			for i := range f.buffer {
+				if i <= last {
+					keys = append(keys, i)
+				}
+			}
+			slices.Sort(keys)
+			for _, i := range keys {
+				if i >= f.next {
+					f.next = i
+					r.drain(f, emit)
+				}
+			}
+		}
+		if len(f.buffer) == 0 {
+			expiry := f.last.Add(30 * time.Second)
+			if now.Before(expiry) {
+				earlier(expiry)
+			} else {
+				delete(r.flows, id)
+			}
+			continue
+		}
+		for _, p := range f.buffer {
+			earlier(p.at.Add(40 * time.Millisecond))
+		}
+	}
+	r.next = next
 }

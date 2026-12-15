@@ -5,18 +5,20 @@ import (
 	"encoding/binary"
 	"sync"
 	"time"
+
+	"github.com/splify2/xsteer/wire"
 )
 
 const Ordered = 0x07
 
 type Packet struct {
-	buf   [2048]byte
+	buf   [wire.HdrRoom + 2048 + wire.Tag]byte
 	n     int
 	Class Class
 	at    time.Time
 }
 
-func (p *Packet) Data() []byte { return p.buf[:p.n] }
+func (p *Packet) Data() []byte { return p.buf[wire.HdrRoom : wire.HdrRoom+p.n] }
 func (p *Packet) Release()     { pool.Put(p) }
 
 var pool = sync.Pool{New: func() any { return new(Packet) }}
@@ -30,20 +32,21 @@ func NewQueue() *Queue {
 	return &Queue{lanes: [3]chan *Packet{make(chan *Packet, 128), make(chan *Packet, 32), make(chan *Packet, 512)}}
 }
 func (q *Queue) Push(b []byte, d Decision) bool {
-	if len(b) > 2039 {
+	if len(b) == 0 || len(b) > 2039 {
 		return false
 	}
 	p := pool.Get().(*Packet)
 	p.Class = d.Class
 	p.at = time.Now()
+	buf := p.buf[wire.HdrRoom:]
 	pos := 0
 	if d.Seq != 0 {
-		p.buf[0] = Ordered
-		binary.BigEndian.PutUint32(p.buf[1:], d.Flow)
-		binary.BigEndian.PutUint32(p.buf[5:], d.Seq)
+		buf[0] = Ordered
+		binary.BigEndian.PutUint32(buf[1:], d.Flow)
+		binary.BigEndian.PutUint32(buf[5:], d.Seq)
 		pos = 9
 	}
-	p.n = pos + copy(p.buf[pos:], b)
+	p.n = pos + copy(buf[pos:], b)
 	select {
 	case q.lanes[d.Class] <- p:
 		return true
@@ -129,4 +132,43 @@ func (q *Queue) Run(ctx context.Context, c *Counters, send func(*Packet) error, 
 		}
 	}
 	return ctx.Err()
+}
+
+// StreamRecord вызывается единственным писателем внутри Run. Одиночный
+// пакет можно запечатать прямо в его буфере. В пачку идут лишь готовые
+// пакеты того же класса, без ожидания и без нарушения чередования очередей.
+// У старого клиента C нумерованные кадры распознаются только вне пачки.
+func (q *Queue) StreamRecord(first *Packet, scratch []byte, batch bool) (row []byte, n, packets, payload int) {
+	row, n, packets, payload = first.buf[:], first.n, 1, first.n
+	k := first.Class
+	if !batch || k == Fast || first.n == 0 || first.Data()[0] == Ordered || len(scratch) < wire.HdrRoom+wire.MaxRecord {
+		return
+	}
+	lane := q.lanes[k]
+	dst := scratch[wire.HdrRoom:]
+	used := wire.BatchHdr + 2 + first.n
+	for packets < wire.BatchFramesMax && used+2+2048 <= wire.MaxPlain-wire.ChannelHeader &&
+		len(lane) > 0 && len(q.lanes[Fast]) == 0 {
+		if k == Bulk && len(q.lanes[Normal]) > 0 || k == Normal && q.ordinary >= 4 && len(q.lanes[Bulk]) > 0 {
+			break
+		}
+		// В очередь только добавляют. Единственный читатель видит
+		// минимум один элемент после проверки len(lane).
+		p := <-lane
+		if packets == 1 {
+			dst[0] = wire.CtlBatch
+			binary.BigEndian.PutUint16(dst[1:], uint16(first.n))
+			copy(dst[3:], first.Data())
+		}
+		binary.BigEndian.PutUint16(dst[used:], uint16(p.n))
+		used += 2 + copy(dst[used+2:], p.Data())
+		payload += p.n
+		packets++
+		if k == Normal {
+			q.ordinary++
+		}
+		p.Release()
+		row, n = scratch, used
+	}
+	return
 }

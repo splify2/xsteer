@@ -95,16 +95,7 @@ func Connect(nc net.Conn, priv, hub [32]byte, sni string, t provider.Trust, ch C
 	if e != nil {
 		return nil, e
 	}
-	defer tx.Close()
-	defer rx.Close()
-	proof, e := hs.ClientConfirm(tx)
-	if e != nil {
-		return nil, e
-	}
-	if e = st.WriteRaw(proof); e != nil {
-		return nil, e
-	}
-	tx, rx, e = hs.Upgrade(st, tx, rx, t, false, &ch)
+	tx, rx, e = hs.UpgradeClient(st, tx, rx, t, &ch)
 	if e != nil {
 		return nil, e
 	}

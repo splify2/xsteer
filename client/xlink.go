@@ -59,7 +59,7 @@ type monitor struct {
 	at       atomic.Int64
 	sent     atomic.Uint64
 	report   atomic.Pointer[xlink.Report]
-	lastID   uint32
+	lastID   atomic.Uint32
 	sample   uint32
 	requests chan search
 }
@@ -107,7 +107,7 @@ func (m *monitor) send() error {
 }
 func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	f, b, e := wire.ParseFrame(pt, 2)
-	if e != nil || f.Op != xlink.ReplyOp || f.ID <= m.lastID || f.ID > m.seq.Load() || len(b) < xlink.ReportSize || m.current.st.Expired() {
+	if e != nil || f.Op != xlink.ReplyOp || f.ID <= m.lastID.Load() || f.ID > m.seq.Load() || len(b) < xlink.ReportSize || m.current.st.Expired() {
 		return noise.ErrChannel
 	}
 	sent, received := m.current.packets.Bytes()
@@ -115,7 +115,7 @@ func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	if !ok || peer.Received > m.sent.Load()+wire.MaxRecord+sent {
 		return noise.ErrChannel
 	}
-	m.lastID = f.ID
+	m.lastID.Store(f.ID)
 	now := time.Now()
 	extra := b[xlink.ReportSize:]
 	if m.current.channel.Receive {
@@ -188,10 +188,14 @@ func candidates(current, home xlink.Path, list xlink.Directory, now uint64, roun
 	other := home
 	other.Transport = 3 - home.Transport
 	out := []xlink.Path{}
-	if current != home {
+	modes := byte(3)
+	if n, ok := list.Find(home.Key); ok {
+		modes = n.Modes
+	}
+	if current != home && modes&home.Transport != 0 {
 		out = append(out, home)
 	}
-	if current != other {
+	if current != other && modes&other.Transport != 0 {
 		out = append(out, other)
 	}
 	if list.End <= now || list.Start > now {
@@ -199,8 +203,10 @@ func candidates(current, home xlink.Path, list xlink.Directory, now uint64, roun
 	}
 	nodes := append([]xlink.Node{}, list.Nodes...)
 	sort.SliceStable(nodes, func(i, j int) bool {
-		a, b := nodes[i], nodes[j]
-		return uint64(a.Rate)*uint64(100-a.Load)*(100000+uint64(b.RTT)) > uint64(b.Rate)*uint64(100-b.Load)*(100000+uint64(a.RTT))
+		rank := func(n xlink.Node) uint64 {
+			return uint64(n.Rate) * uint64(100-n.Load) * 10000 / (100000 + uint64(n.RTT))
+		}
+		return rank(nodes[i]) > rank(nodes[j])
 	})
 	var pool []xlink.Path
 	for pass := 0; pass < 2; pass++ {
@@ -264,7 +270,12 @@ func (c *Client) change(ctx context.Context, m *monitor, ready chan<- *prepared)
 			}
 			c.probeAfter[m.id] = now.Add(2 * time.Minute)
 			if c.opt.KillSwitch || c.opt.FixedEndpoint {
+				// Даже при фиксированном IP маска транспортов выхода обязательна.
+				n, ok := req.list.Find(m.home.Key)
 				req.list = xlink.Directory{}
+				if ok {
+					req.list.Nodes = []xlink.Node{n}
+				}
 			}
 			if names := req.list.Names(); names != nil {
 				dial.Trust.Names = names
@@ -274,6 +285,10 @@ func (c *Client) change(ctx context.Context, m *monitor, ready chan<- *prepared)
 				round++
 			}
 			if back {
+				if len(paths) == 0 || paths[0] != m.home {
+					c.probing.Store(false)
+					continue
+				}
 				paths = paths[:1]
 			}
 			best, q, ok := xlink.Choose(cur.path, paths, xlink.Quality{Rate: r.Rate, RTT: r.RTT}, r.Class == xlink.Plateau, back, cur.shelf, func(p xlink.Path) (xlink.Quality, error) {

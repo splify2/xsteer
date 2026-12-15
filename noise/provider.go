@@ -75,6 +75,14 @@ func sendInner(s *wire.Stream, k *Keys, n uint64, b []byte) error {
 	return sealRecord(s, k, n, r)
 }
 func sealRecord(s *wire.Stream, k *Keys, n uint64, r []byte) error {
+	return sealAfter(s, k, n, r, 0)
+}
+
+func sealAfter(s *wire.Stream, k *Keys, n uint64, buf []byte, prefix int) error {
+	if err := s.CheckWrite(len(buf)); err != nil {
+		return err
+	}
+	r := buf[prefix:]
 	size := len(r) - wire.RecHdr
 	if err := wire.RecBuild(r, size); err != nil {
 		return err
@@ -83,7 +91,7 @@ func sealRecord(s *wire.Stream, k *Keys, n uint64, r []byte) error {
 		clear(r)
 		return err
 	}
-	return s.WriteRaw(r)
+	return s.WriteRaw(buf)
 }
 func readInner(s *wire.Stream, k *Keys, n uint64) ([]byte, error) {
 	b, h, _, e := s.ReadRecord()
@@ -97,6 +105,16 @@ func readInner(s *wire.Stream, k *Keys, n uint64) ([]byte, error) {
 // сервере ограничивает выбор клиента только включёнными обработчиками.
 // Ненулевой Mode на сервере дополнительно требует именно этот режим.
 func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server bool, c *Channel) (*Keys, *Keys, error) {
+	return hs.upgrade(s, tx, rx, t, server, c, false)
+}
+
+// UpgradeClient вызывается до отправки Finished IK. Две независимые записи
+// идут одним Write, их счётчики и аутентифицируемые заголовки не меняются.
+func (hs *HS) UpgradeClient(s *wire.Stream, tx, rx *Keys, t provider.Trust, c *Channel) (*Keys, *Keys, error) {
+	return hs.upgrade(s, tx, rx, t, false, c, true)
+}
+
+func (hs *HS) upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server bool, c *Channel, confirm bool) (*Keys, *Keys, error) {
 	defer tx.Close()
 	defer rx.Close()
 	if !hs.Provider || hs.Peer.Flags&FlagProvider == 0 {
@@ -197,7 +215,18 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 		if cert {
 			offer = append(offer, t.Chain...)
 		}
-		if e = sendInner(s, tx, 1, offer); e != nil {
+		prefix := 0
+		if confirm {
+			prefix = finRec
+		}
+		buf := make([]byte, prefix+wire.RecHdr+len(offer)+wire.Tag)
+		if confirm {
+			if e = hs.clientConfirm(tx, buf[:prefix]); e != nil {
+				return nil, nil, e
+			}
+		}
+		copy(buf[prefix+wire.RecHdr:], offer)
+		if e = sealAfter(s, tx, 1, buf, prefix); e != nil {
 			return nil, nil, e
 		}
 		reply, e = readInner(s, rx, 1)
@@ -253,7 +282,14 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 		}
 	}
 	if e == nil && server {
-		e = sendInner(s, a, 0, digest)
+		if !c.Valid() {
+			e = provider.ErrCert
+		} else {
+			e = sendInner(s, a, 0, digest)
+		}
+	}
+	if e == nil && !c.Valid() {
+		e = provider.ErrCert
 	}
 	if e != nil {
 		a.Close()
@@ -275,6 +311,9 @@ func (k *Keys) WriteTun(s *wire.Stream, row []byte, n int) error {
 		n += wire.ChannelHeader
 	}
 	r := row[p-wire.RecHdr : p+n+wire.Tag]
+	if e := s.CheckWrite(len(r)); e != nil {
+		return e
+	}
 	if e := wire.RecBuild(r, n+wire.Tag); e != nil {
 		return e
 	}

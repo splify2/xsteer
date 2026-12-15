@@ -31,21 +31,25 @@ func (c *Client) enqueue(b []byte) {
 }
 
 func (c *Client) sendQueued(ctx context.Context, p *prepared, live *streamLive) error {
-	row := make([]byte, wire.HdrRoom+wire.MaxRecord+wire.Tag)
+	scratch := make([]byte, wire.HdrRoom+wire.MaxRecord)
 	return live.out.Run(ctx, &c.qstats, func(pkt *qos.Packet) error {
 		b := pkt.Data()
 		dg := pkt.Class == qos.Fast && p.packets.Priority(b) || pkt.Class == qos.Normal && p.packets.Send(b)
+		packets, payload := 1, len(b)
 		if !dg {
+			batch := !c.opt.NoBatch && (p.packets == nil || pkt.Class == qos.Bulk)
+			row, n, count, size := live.out.StreamRecord(pkt, scratch, batch)
+			packets, payload = count, size
 			live.write.Lock()
-			err := p.tx.WriteTun(p.st, row, copy(row[wire.HdrRoom:], b))
+			err := p.tx.WriteTun(p.st, row, n)
 			live.write.Unlock()
 			if err != nil {
 				return err
 			}
 		}
 		live.tx.Store(nowMS())
-		c.stats.txPkts.Add(1)
-		c.stats.txBytes.Add(uint64(len(b)))
+		c.stats.txPkts.Add(uint64(packets))
+		c.stats.txBytes.Add(uint64(payload))
 		return nil
 	}, func() { c.stats.dropped.Add(1) })
 }

@@ -58,7 +58,11 @@ func (c *Conf) WithCredentials(u Credentials, priv [32]byte) (*Conf, error) {
 		next.SNI, next.TLSName = names[0], names[0]
 	}
 	t.Chain, t.Names = u.Chain, d.Names()
-	me, e := t.Local(priv, false, provider.Tun, now)
+	// Previous предназначен для удалённых пиров на время перехода.
+	// Сохранённая цепочка должна проверяться и после перезапуска.
+	pinned := *t
+	pinned.PreviousUntil = 0
+	me, e := pinned.Local(priv, false, provider.Tun, now)
 	if e != nil {
 		return nil, e
 	}

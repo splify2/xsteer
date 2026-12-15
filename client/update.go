@@ -64,11 +64,15 @@ func (c *Client) fetchUpdate(ctx context.Context) ([]byte, error) {
 	cfg := live.cfg
 	d := xlink.Dialer{Carrier: live.carrier, Control: c.dialControl, Trust: t, Priv: c.opt.Sec.Priv, Exit: c.hub.pub, Brutal: cfg.BrutalBPS, SNI: cfg.SNI}
 	path := xlink.Path{Key: c.hub.pub, Addr: netip.AddrPortFrom(netip.AddrFrom4(c.hub.addr), uint16(c.streamPort())), Transport: 1}
-	if cfg.Transport == "quic" {
+	modes := live.modes(c.hub.pub)
+	if modes == 0 {
+		return nil, provider.ErrCert
+	}
+	if modes == 2 {
 		path.Transport = 2
 	}
 	nc, e := d.Dial(ctx, path)
-	if e != nil && cfg.Transport == "auto" {
+	if e != nil && modes == 3 && cfg.Transport == "auto" {
 		path.Transport = 2
 		nc, e = d.Dial(ctx, path)
 	}
@@ -119,6 +123,13 @@ func (c *Client) acceptUpdate(cfg *conf.Conf, data []byte, revision uint64) (*co
 		return nil, 0, provider.ErrCert
 	}
 	next.Trust = r.Apply(next.Trust, now)
+	if next.Trust.IsRevoked(next.Trust.Root) {
+		// XSR2 уже проверен. Не сохраняем профиль с запрещённым корнем,
+		// но закрываем действующие сеансы, включая окно перехода.
+		next.Trust.PreviousUntil = 0
+		c.trust.Publish(next.Trust)
+		return nil, 0, provider.ErrCert
+	}
 	d, err := xlink.Verify(next.SignedNodes, next.Trust, now)
 	if err != nil {
 		return nil, 0, err

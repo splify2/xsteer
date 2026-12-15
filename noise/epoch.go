@@ -81,8 +81,11 @@ func (k *Keys) advance() error {
 	// Тот же порядок, что у veil: новый корень = Extract(ikm = метка, salt = прежний корень).
 	next := hkdf.Extract(sha256.New, []byte("xsteer epoch advance"), k.root[:])
 
+	defer clear(next)
 	var out [44]byte
+	defer clear(out[:])
 	prk := hkdf.Extract(sha256.New, nil, next)
+	defer clear(prk)
 	if _, err := io.ReadFull(hkdf.Expand(sha256.New, prk, []byte("xsteer epoch keys")), out[:]); err != nil {
 		return ErrCrypto
 	}
@@ -103,13 +106,6 @@ func (k *Keys) advance() error {
 
 	k.aead, k.iv = nk.aead, nk.iv
 	copy(k.root[:], next)
-	// Стираем выведенный материал: корень уже скопирован, а ключ развёрнут в шифре.
-	for i := range out {
-		out[i] = 0
-	}
-	for i := range next {
-		next[i] = 0
-	}
 	k.epoch++
 	return nil
 }

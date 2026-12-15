@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/xlink"
 )
 
@@ -25,5 +26,52 @@ func TestEntryOrder(t *testing.T) {
 	}
 	if paths = candidates(home, home, list, 10, 1); len(paths) != 1 {
 		t.Fatal("устаревший вход", paths)
+	}
+}
+
+func TestCatalogTransport(t *testing.T) {
+	home := xlink.Path{Key: [32]byte{1}, Addr: netip.MustParseAddrPort("192.0.2.1:443"), Transport: 2}
+	cfg := &conf.Conf{Provider: true, Peers: []conf.Peer{{Name: "aa.test.xst", Pub: home.Key}}}
+	v := &catalog{cfg: cfg}
+	for _, tc := range []struct {
+		transport    string
+		signed, want byte
+	}{
+		{"auto", 3, 3}, {"auto", 1, 1}, {"auto", 2, 2}, {"quic", 1, 0}, {"tcp", 2, 0}, {"quic", 3, 2}, {"tcp", 3, 1},
+	} {
+		cfg.Transport = tc.transport
+		v.list = xlink.Directory{Start: 1, End: 10, Nodes: []xlink.Node{{Key: home.Key, Addr: home.Addr, Modes: tc.signed}}}
+		if got := v.modes(home.Key); got != tc.want {
+			t.Fatal(tc, got)
+		}
+		for _, p := range candidates(home, home, v.list, 5, 0) {
+			if p.Transport&tc.signed == 0 {
+				t.Fatal("не разрешён транспорт", p)
+			}
+		}
+	}
+	v.list.Nodes[0].Modes = 2
+	v.list.Nodes[0].Addr = netip.MustParseAddrPort("192.0.2.1:8443")
+	for _, p := range candidates(home, home, v.list, 5, 0) {
+		if p.Transport != 2 {
+			t.Fatal("маска при смене порта", p)
+		}
+	}
+	v.list = xlink.Directory{}
+	cfg.SignedNodes = []byte("XSN5")
+	if v.modes(home.Key) != 0 {
+		t.Fatal("выход отсутствует в каталоге")
+	}
+}
+
+func TestEntryRankBounds(t *testing.T) {
+	home := xlink.Path{Key: [32]byte{1}, Addr: netip.MustParseAddrPort("192.0.2.1:443"), Transport: 1}
+	list := xlink.Directory{End: 10}
+	for i, rate := range []uint32{1, ^uint32(0), ^uint32(0)} {
+		list.Nodes = append(list.Nodes, xlink.Node{Key: [32]byte{byte(i + 2)}, Addr: netip.AddrPortFrom(home.Addr.Addr(), uint16(444+i)), Modes: 1, Rate: rate, RTT: ^uint32(0)})
+	}
+	got := candidates(home, home, list, 5, 0)
+	if len(got) != 3 || got[1].Key[0] != 3 || got[2].Key[0] != 4 {
+		t.Fatal(got)
 	}
 }

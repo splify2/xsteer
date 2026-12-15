@@ -59,3 +59,24 @@ func (c *Client) initCatalog() {
 		c.catalog.Store(&catalog{cfg, c.carrier, d})
 	}
 }
+
+// Прямое соединение и запрос XSU2 используют одну подписанную маску.
+// Для профиля без каталога действуют только локальные настройки.
+func (v *catalog) modes(key [32]byte) byte {
+	modes := byte(3)
+	if n, ok := v.list.Find(key); ok {
+		modes = n.Modes
+	} else if len(v.cfg.SignedNodes) != 0 && (len(v.cfg.Peers) != 1 || v.cfg.Peers[0].Name != "") {
+		return 0
+	}
+	switch v.cfg.Transport {
+	case "tcp":
+		modes &= 1
+	case "quic":
+		modes &= 2
+	}
+	if !v.cfg.Provider {
+		modes &= 1
+	}
+	return modes
+}
