@@ -228,6 +228,11 @@ details>summary{cursor:pointer;color:var(--text2)}details[open]>summary{margin-b
 <div class="row" style="margin-bottom:12px"><small>Службы</small><input type="hidden" name="rights" value="1"><label class="check"><input type="checkbox" checked disabled>xtun</label><label class="check"><input name="rights" value="2" type="checkbox" checked>xlink</label><label class="check"><input name="rights" value="4" type="checkbox">xdown</label><label class="check"><input name="rights" value="8" type="checkbox">xdns</label><label class="check"><input name="rights" value="16" type="checkbox">xlossless</label><label class="check"><input name="full" type="checkbox" value="yes">Весь трафик</label></div>
 <div class="row" style="margin-bottom:16px"><small>Серверы</small>{{range .Members}}{{if not .Disabled}}<label class="check"><input name="nodes" type="checkbox" value="{{.ID}}">{{.Title}}</label>{{end}}{{end}}</div>
 <button name="op" value="issue">Создать</button></form>{{end}}
+<div class="card"><h2>Приём подключений</h2>
+<p>Занятые места в общем пуле TCP и QUIC и причины отказов с запуска сервера. Вытеснения включены в отказы пула. При неверном жетоне устройство может войти без приоритета.</p>
+<table><tr><th>Сервер</th><th>Занято / всего</th><th>Пул</th><th>Из них вытеснено</th><th>Лимит адреса</th><th>Истёк срок</th><th>Неверный жетон</th><th>С приоритетом</th><th>QUIC Retry</th></tr>
+{{range .Members}}{{$a:=(index $.Stats .ID).Admission}}
+<tr><td>{{.Name}}</td>{{if $a.Limit}}<td class="num">{{$a.Pending}} / {{$a.Limit}}</td><td class="num">{{$a.Pool}}</td><td class="num">{{$a.Evicted}}</td><td class="num">{{$a.Address}}</td><td class="num">{{$a.Timeout}}</td><td class="num">{{$a.InvalidToken}}</td><td class="num">{{$a.Promoted}}</td><td class="num">{{$a.Retry}}</td>{{else}}<td colspan="8">Нет данных</td>{{end}}</tr>{{end}}</table></div>
 <div class="card"><h2>Трафик и потери</h2>
 <p>Число активных потоков по режимам и потери в пакетах до и после восстановления. Время в очереди указано для последнего приоритетного пакета.</p>
 <table><tr><th>Сервер</th><th>Обычные</th><th>Загрузки</th><th>Игры и звонки</th><th>Потери сервера<br>до / после</th><th>Потери устройства<br>до / после</th><th>Ожидание, мкс</th></tr>
