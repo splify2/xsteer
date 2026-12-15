@@ -572,10 +572,6 @@ func (hs *HS) ClientFinish(in []byte) (tx, rx *Keys, consumed int, err error) {
 	hs.mixHash(cbody[sidPlain+wire.Tag : clen])
 	i += wire.RecHdr + clen
 
-	if tx, rx, err = hs.split(); err != nil {
-		return nil, nil, 0, err
-	}
-
 	// Подтверждение хаба проверяется не только тегом, но и РАВЕНСТВОМ транскрипта: тег без этого
 	// сказал бы «не сошлось», а равенство говорит «не сошлось ИМЕННО здесь».
 	if i+finRec > len(in) || in[i] != 0x17 {
@@ -585,13 +581,16 @@ func (hs *HS) ClientFinish(in []byte) (tx, rx *Keys, consumed int, err error) {
 	if flen != finBody || i+wire.RecHdr+flen > len(in) {
 		return nil, nil, 0, ErrFormat
 	}
+	if tx, rx, err = hs.split(); err != nil {
+		return nil, nil, 0, err
+	}
+
 	fin := make([]byte, flen)
 	copy(fin, in[i+wire.RecHdr:i+wire.RecHdr+flen])
 	got, err := rx.Open(fin, hs.h[:], 0)
-	if err != nil {
-		return nil, nil, 0, ErrAuth
-	}
-	if subtle.ConstantTimeCompare(got[:32], hs.h[:]) != 1 {
+	if err != nil || subtle.ConstantTimeCompare(got[:32], hs.h[:]) != 1 {
+		tx.Close()
+		rx.Close()
 		return nil, nil, 0, ErrAuth
 	}
 	i += wire.RecHdr + flen
@@ -820,6 +819,8 @@ func (hs *HS) ServerWrite(mtu int) (out []byte, tx, rx *Keys, err error) {
 	copy(fin, hs.h[:])
 	fin[32] = ProtoVer
 	if _, err := tx.Seal(fin, finPlain, hs.h[:], 0); err != nil {
+		tx.Close()
+		rx.Close()
 		return nil, nil, nil, err
 	}
 	out = append(out, 0x17, 0x03, 0x03, byte(finBody>>8), byte(finBody))
