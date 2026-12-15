@@ -442,8 +442,8 @@ func (t *Tunnel) Inject(p []byte) {
 	}
 }
 
-// NetChanged говорит клиенту, что сеть под ним сменилась: все соединения надо переподнять, не
-// дожидаясь таймаутов. Зовётся из NWPathMonitor и из sleep/wake.
+// NetChanged сообщает о смене сети из NWPathMonitor и при sleep/wake.
+// Клиент проверяет обратный путь QUIC и переподключает TCP.
 func (t *Tunnel) NetChanged() {
 	t.mu.Lock()
 	cli := t.cli

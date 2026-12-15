@@ -1,0 +1,7 @@
+UDP quic a up 0 1221
+UDP quic a down 0 1220
+HS quic a 1
+EVENT quic d 1.038 0.84
+HS quic d 1
+EVENT quic e 0.486 21.71
+HS quic e 2

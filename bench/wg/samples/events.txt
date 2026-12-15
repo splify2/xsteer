@@ -1,0 +1,16 @@
+EVENT quic d 1.511 1.64
+HS quic d 1
+EVENT tcp d 1.092 3.75
+HS tcp d 2
+EVENT auto d 1.311 2.19
+HS auto d 1
+EVENT wg d 0.61 2.72
+EVENT quic e 1.365 8.94
+HS quic e 2
+EVENT auto e 2.992 7.5
+HS auto e 2
+EVENT tcp e 1.649 26.61
+HS tcp e 2
+EVENT wg e 0.941 10.6
+EVENT kernel d 0.266 0.86
+EVENT kernel e 0.249 3.64

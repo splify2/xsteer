@@ -1,0 +1,14 @@
+RUN quic a 1 up 18.4 86.318 0 50 42.935 395 5
+RUN quic a 1 down 15.7 79.848 0 50 55.924 439 5
+RUN quic a 4 up 13.5 99.536 0 50 62.074 419 5
+RUN quic a 4 down 11.7 135.286 0 50 69.402 406 5
+UDP quic a up 0 1221
+UDP quic a down 0 1225
+HS quic a 1
+RUN auto a 1 up 17.6 82.966 0 50 47.159 415 5
+RUN auto a 1 down 16.8 99.426 0 50 51.190 430 5
+RUN auto a 4 up 13.0 99.888 0 50 60.462 393 5
+RUN auto a 4 down 11.1 158.852 0 50 74.595 414 5
+UDP auto a up 0 1221
+UDP auto a down 0 1226
+HS auto a 1

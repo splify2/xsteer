@@ -65,7 +65,7 @@ func (h *Hub) streamLimit() int64 {
 const streamSilentMS = 3 * wire.StreamProbeMS
 
 func (s *session) reachable(now int64) bool {
-	return s.st == nil || now-s.lastAuth.Load() <= streamSilentMS
+	return s.st == nil || !s.st.Expired() && now-s.lastAuth.Load() < streamSilentMS
 }
 
 // Даже при остановившемся Write освобождаем слот для переподключения.
@@ -384,17 +384,14 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, p *handshake, outerU
 		if hs.Peer.ConnID() >= wire.ConnsMax {
 			return
 		}
+		limit := int32(wire.ConnsMax + 1) // одна замена поверх действующих путей
 		if managed {
-			open := h.openStreams[found].Add(1)
-			defer h.openStreams[found].Add(-1)
-			if open > wire.ConnsMax+1 {
-				return
-			}
-		} else {
-			if !h.reserve(found) {
-				return
-			}
-			defer h.connections[found].Add(-1)
+			limit++ // и служебное обновление
+		}
+		open := h.openStreams[found].Add(1)
+		defer h.openStreams[found].Add(-1)
+		if open > limit {
+			return
 		}
 	}
 	services := hs.Provider && h.opt.Conf.ServiceDir != ""
@@ -504,8 +501,8 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, p *handshake, outerU
 		if !p.finish(found >= 0 && (ch.Peer.Role == provider.Device || ch.Peer.Role == provider.Admin)) {
 			return
 		}
-		if managed && found >= 0 && (initial || ch.Mode != 1 || ch.Mask != provider.Link) {
-			if !h.reserve(found) {
+		if found >= 0 && (!managed || initial || ch.Mode != 1 || ch.Mask != provider.Link) {
+			if !h.reserveChannel(found, hs.Peer.ConnID(), ch.Mask == provider.Tun) {
 				return
 			}
 			defer h.connections[found].Add(-1)
@@ -590,9 +587,6 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, p *handshake, outerU
 		if err != nil {
 			return
 		}
-		if packets != nil {
-			defer packets.Close()
-		}
 	} else if !p.release() {
 		return
 	}
@@ -638,10 +632,16 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, p *handshake, outerU
 			previous.nc.Close()
 		}
 	})
-	if meter == nil {
+	// Кандидат не вытесняет прежнюю сессию до первой проверенной
+	// записи данных. Это позволяет клиенту отменить неудачную замену.
+	if meter == nil && (st.Until == 0 || slot.Load() == nil) {
 		activate()
 	}
 	defer slot.CompareAndSwap(s, nil)
+	// Сначала дождаться последнего вызова activate из DATAGRAM.
+	if packets != nil {
+		defer packets.Close()
+	}
 
 	kind := "ChaCha20-Poly1305"
 	if tx.Kind() == noise.AEADAES128 {
@@ -715,6 +715,9 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, p *handshake, outerU
 			s.mu.Lock()
 			s.phase = phFree
 			s.mu.Unlock()
+			return
+		}
+		if st.Expired() {
 			return
 		}
 		s.lastAuth.Store(nowMS())
@@ -811,4 +814,21 @@ func (h *Hub) quicServe(ctx context.Context, l *transport.Listener) error {
 			h.serveStream(ctx, nc, p, 0)
 		})
 	}
+}
+
+// Пятый канал разрешён только для замены уже занятого слота xtun.
+// Рабочих слотов по-прежнему четыре. До Upgrade действует openStreams.
+func (h *Hub) reserveChannel(peer, id int, tunnel bool) bool {
+	if h.reserve(peer) {
+		return true
+	}
+	if !tunnel || h.slots(peer)[id].Load() == nil {
+		return false
+	}
+	count := &h.connections[peer]
+	if count.Add(1) > wire.ConnsMax+1 {
+		count.Add(-1)
+		return false
+	}
+	return true
 }

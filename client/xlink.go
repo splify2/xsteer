@@ -19,6 +19,8 @@ type PathStatus struct {
 	Entry, Summary string
 }
 type prepared struct {
+	rekey                 bool
+	detector              *xlink.Detector
 	since, series         time.Time
 	event                 *xlink.Switch
 	events                bool
@@ -81,6 +83,10 @@ func (c *Client) startMonitor(p *prepared, home xlink.Path, id int) *monitor {
 		return nil
 	}
 	m := &monitor{owner: c, current: p, home: home, id: id, requests: make(chan struct{}, 1)}
+	if p.detector != nil {
+		m.meter = xlink.NewEpoch(time.Now(), *p.detector)
+		p.detector = nil
+	}
 	m.list = c.currentCatalog().list
 	m.serial.Store(m.list.Serial)
 	r := &xlink.Report{Switch: p.event, Capacity: xlink.Capacity{CPU: noise.CipherKbps(p.tx.Kind()), Limit: c.opt.Conf.LinkKbps},

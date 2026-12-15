@@ -218,9 +218,15 @@ func benchRouting(t *testing.T, scenario string) {
 	}
 	update(0)
 	cfg := &conf.Conf{Provider: true, TLSMode: "legacy", Trust: d.trust, Transport: "auto", SNI: "localhost", Peers: []conf.Peer{{Pub: a.pub, Endpoint: "127.0.0.1", EndpointPort: int(list.Nodes[0].Addr.Port())}}}
-	var sessions atomic.Int32
+	var sessions, renewals atomic.Int32
 	ready := make(chan *client.Client, 1)
-	opt := client.Options{Managed: true, NoNetWatch: true, Conns: 1, Devs: []tun.Device{&devicePair{}}, Conf: cfg, Sec: &conf.Secrets{Priv: d.priv, HasPriv: true}, Ready: func(v *client.Client) { ready <- v }, Negotiated: func(client.StreamInfo) { sessions.Add(1) }}
+	opt := client.Options{Managed: true, NoNetWatch: true, Conns: 1, Devs: []tun.Device{&devicePair{}}, Conf: cfg, Sec: &conf.Secrets{Priv: d.priv, HasPriv: true}, Ready: func(v *client.Client) { ready <- v }, Negotiated: func(info client.StreamInfo) {
+		if info.Rekey {
+			renewals.Add(1)
+		} else {
+			sessions.Add(1)
+		}
+	}}
 	if scenario == "loss" {
 		cfg.Traffic = []qos.Rule{{Protocol: 17, Port: 1025, Class: qos.Fast}}
 		opt.Devs = []tun.Device{&pacedDevice{}}
@@ -371,8 +377,11 @@ func benchRouting(t *testing.T, scenario string) {
 			update(i)
 		}
 		if i%150 == 0 {
-			t.Logf("%d мин, RTT %d мкс, соединений %d, переключений %d", i/30, st.Route.RTT, sessions.Load(), len(st.Switches))
+			t.Logf("%d мин, RTT %d мкс, соединений %d, смен ключей %d, переключений %d", i/30, st.Route.RTT, sessions.Load(), renewals.Load(), len(st.Switches))
 		}
+	}
+	if renewals.Load() != 14 {
+		t.Fatal("ожидалось 14 плановых обновлений IK", renewals.Load())
 	}
 	if sessions.Load() != 1 || len(delays) < 890 {
 		t.Fatal(sessions.Load(), len(delays))

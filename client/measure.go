@@ -11,6 +11,7 @@ import (
 
 // StreamInfo содержит только открытые параметры законченного рукопожатия.
 type StreamInfo struct {
+	Rekey             bool // плановое обновление IK на том же маршруте
 	Connection        int
 	Transport, Cipher string
 	MTU               int

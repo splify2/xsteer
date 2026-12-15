@@ -186,6 +186,12 @@ type Meter struct {
 	Outgoing      uint32
 }
 
+// NewEpoch сохраняет историю качества пути при смене ключей.
+// Новые абсолютные счётчики нельзя вычитать из прежних.
+func NewEpoch(now time.Time, detector Detector) Meter {
+	return Meter{Detector: detector, at: now}
+}
+
 func (m *Meter) Measure(now time.Time, ack, received uint64, c Counters) Report {
 	r := Report{Received: received}
 	m.Outgoing = 0

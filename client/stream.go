@@ -58,6 +58,8 @@ const streamWatchMS = 200
 // соседнее соединение скрывало бы мёртвое.
 type streamLive struct {
 	priorityUntil atomic.Int64
+	rekey         bool
+	roam          chan struct{}
 	out           *qos.Queue
 	classes       bool
 	write         sync.Mutex
@@ -111,24 +113,57 @@ func (c *Client) streamEgress(ctx context.Context) ([4]byte, error) {
 	return [4]byte(nc.LocalAddr().(*net.UDPAddr).IP.To4()), nil
 }
 
-// Одна подписка покрывает набор, TLS, IK и передачу.
+// Переезд на том же UDP-сокете проверяет сам QUIC (PATH_CHALLENGE).
+// Смена интерфейса с закреплённым сокетом может потребовать нового набора.
+// TCP и незавершённое рукопожатие прерываем сразу.
+func (c *Client) watchStreamNet(ctx context.Context, cancel context.CancelFunc, id int, changed <-chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+		}
+		live := c.lanes[id].Load()
+		if live == nil || live.packets == nil {
+			cancel()
+			return
+		}
+		changed = c.netChanged()
+		at := nowMS()
+		select {
+		case live.roam <- struct{}{}:
+		default: // проба уже ожидает отправки
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+			continue
+		case <-time.After(time.Second):
+			if live.rx.Load() <= at && c.lanes[id].Load() == live {
+				cancel()
+				return
+			}
+		}
+	}
+}
+
 func (c *Client) streamAttempt(parent context.Context, id int, dev tun.Device, changed <-chan struct{}) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	go func() {
-		select {
-		case <-ctx.Done():
-		case <-changed:
-			cancel()
-		}
-	}()
+	go c.watchStreamNet(ctx, cancel, id, changed)
 	err := c.streamPath(ctx, id, dev)
-	select {
-	case <-changed:
+	if ctx.Err() != nil && parent.Err() == nil {
 		return errors.New("сеть изменилась — поднимаю соединение заново")
-	default:
-		return err
 	}
+	return err
+}
+
+// После потери установленного пути ограничиваем паузы и время набора.
+// При длительной недоступности возвращаем обычный экспоненциальный интервал.
+func (c *Client) recovering() bool {
+	last := c.stats.lastRx.Load()
+	return last != 0 && nowMS()-last < 60000
 }
 
 func (c *Client) streamPath(ctx context.Context, id int, dev tun.Device) error {
@@ -164,7 +199,7 @@ func (c *Client) streamPath(ctx context.Context, id int, dev tun.Device) error {
 func (c *Client) activate(ctx context.Context, p *prepared) error {
 	stop := context.AfterFunc(ctx, func() { p.nc.Close() })
 	defer stop()
-	_ = p.nc.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	_ = p.nc.SetWriteDeadline(time.Now().Add(time.Second))
 	defer p.nc.SetWriteDeadline(time.Time{})
 	row := make([]byte, wire.HdrRoom+8+wire.Tag)
 	n := wire.MTUBuild(row[wire.HdrRoom:wire.HdrRoom+8], p.mtu)
@@ -271,11 +306,11 @@ func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *pre
 	nc, st, tx, rx, mtu := p.nc, p.st, p.tx, p.rx, p.mtu
 	stopConn := context.AfterFunc(ctx, func() { nc.Close() })
 	defer stopConn()
-	live := &streamLive{packets: p.packets, monitor: c.startMonitor(p, home, id)}
+	live := &streamLive{rekey: p.rekey, roam: make(chan struct{}, 1), packets: p.packets, monitor: c.startMonitor(p, home, id)}
 	live.rx.Store(nowMS())
 	c.logf("соединение %d: рукопожатие прошло, шифр %s, MTU %d (поток), ключи меняются каждые %d МиБ",
 		id, tx.Kind(), mtu, noise.EpochBytes>>20)
-	info := StreamInfo{Connection: id, Transport: "tcp", Cipher: tx.Kind().String(), MTU: mtu, Channel: p.channel}
+	info := StreamInfo{Connection: id, Rekey: p.rekey, Transport: "tcp", Cipher: tx.Kind().String(), MTU: mtu, Channel: p.channel}
 	if _, ok := nc.(noise.DatagramConn); ok {
 		info.Transport = "quic"
 	}
@@ -317,11 +352,12 @@ func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *pre
 	go func() { done <- c.streamOut(sctx, id, st, tx, dev, mtu, live) }()
 	go func() { done <- c.streamWatch(sctx, live) }()
 	ready := make(chan *prepared)
-	joined := make(chan struct{})
+	var changing sync.WaitGroup
+	if c.opt.Conf.Provider {
+		changing.Go(func() { c.renew(sctx, id, p, ready) })
+	}
 	if live.monitor != nil {
-		go func() { defer close(joined); c.change(sctx, live.monitor, ready) }()
-	} else {
-		close(joined)
+		changing.Go(func() { c.change(sctx, live.monitor, ready) })
 	}
 	var next *prepared
 	var err error
@@ -331,7 +367,14 @@ func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *pre
 		case err = <-done:
 			count--
 		case proposed := <-ready:
-			if c.stillEligible(live.monitor, proposed) && c.activate(ctx, proposed) == nil {
+			// Для плановой смены ключей нужен тот же разрешённый путь.
+			// Смену маршрута проверяем повторно по свежей телеметрии.
+			eligible := proposed.rekey && proposed.path == p.path && proposed.home == p.home &&
+				!c.removed(location{entry: p.path, home: p.home}, c.currentCatalog().list)
+			if !proposed.rekey && live.monitor != nil {
+				eligible = c.stillEligible(live.monitor, proposed)
+			}
+			if eligible && c.activate(ctx, proposed) == nil {
 				next = proposed
 			} else {
 				proposed.close()
@@ -340,13 +383,17 @@ func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *pre
 		}
 		break
 	}
-	c.lanes[id].CompareAndSwap(live, nil)
 	stop()
+	c.lanes[id].CompareAndSwap(live, nil)
 	nc.Close() // разбудить чтение и запись до ожидания остальных горутин
 	for i := 0; i < count; i++ {
 		<-done
 	}
-	<-joined
+	changing.Wait()
+	if next != nil && next.rekey && live.monitor != nil {
+		// Счётчики QUIC начнутся с нуля, история качества относится к маршруту.
+		next.detector = &live.monitor.meter.Detector
+	}
 	return next, err
 }
 
@@ -397,10 +444,11 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 	last := nowMS()
 	lastProbe := int64(0)
 	lastReport := nowMS()
+	var roam bool
 	var tunBurst qos.Burst
 	// Старый читатель мог получить единственный сигнал Wintun и
 	// уступить устройство уже подготовленной сессии.
-	more := live.monitor != nil && live.monitor.current.event != nil
+	more := live.rekey || live.monitor != nil && live.monitor.current.event != nil
 	if more {
 		lastReport -= streamProbeMS
 	}
@@ -425,7 +473,13 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 				lastProbe = now
 			}
 		}
-		if now-lastProbe >= streamProbeMS {
+		select {
+		case <-live.roam:
+			roam = true
+		default:
+		}
+		if roam || now-lastProbe >= streamProbeMS {
+			roam = false
 			if n, ok := wire.ProbeBuild(row[wire.HdrRoom:wire.HdrRoom+wire.ProbeMin], wire.ProbeMin); ok {
 				if err := send(n); err != nil {
 					return err
@@ -450,6 +504,10 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
+			case <-live.roam:
+				// Интервал штатной пробы больше срока проверки нового адреса.
+				roam = true
+				continue
 			case <-time.After(time.Duration(due-nowMS()) * time.Millisecond):
 			}
 		} else if more {
@@ -496,6 +554,11 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 		for reads := 0; len(frames) < maxFrames && reads < wire.BatchFramesMax; reads++ {
 			if len(frames) > 0 && total+2+mtu > wire.MaxPlain-wire.ChannelHeader {
 				break
+			}
+			// WaitRead мог проснуться уже после смены ключей. Пакет
+			// должен забрать новый владелец, когда его путь опубликован.
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
 			n, err := dev.Read(slab[used : used+wire.MTUDefault])
 			if errors.Is(err, tun.ErrAgain) {

@@ -1,0 +1,10 @@
+UDP kernel a up 0 1221
+UDP kernel a down 0 1224
+UDP wg a up 0 1221
+UDP wg a down 0 1222
+UDP quic a up 0 1218
+UDP quic a down 220 1108
+UDP tcp a up 0 1221
+UDP tcp a down 0 1223
+UDP auto a up 5 1221
+UDP auto a down 0 1238

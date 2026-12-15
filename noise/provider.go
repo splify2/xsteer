@@ -16,6 +16,14 @@ import (
 
 const FlagProvider = 0x10
 const FlagPath = 0x40
+const FlagSwitch = 0x04 // XSW1, только в ответе IK вместе с FlagPath
+
+// В несведённых версиях xroute и xadmit ответ с Path и 0x02
+// неоднозначен. Обе принимают обычную маску Upgrade. Объединённый
+// сервер с Path всегда объявляет отдельный бит XSW1.
+func (p Payload) supportsReconnect() bool {
+	return p.Flags&FlagReconnect != 0 && (p.Flags&FlagPath == 0 || p.Flags&FlagSwitch != 0)
+}
 
 // В ответе хаба младшие биты свободны. В предложении клиента это
 // по-прежнему номер соединения. Старому хабу посылаем обычную маску.
@@ -164,7 +172,7 @@ func (hs *HS) upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 	}
 	cert := c.Mode == 0 || c.Mode >= PathMode
 	if !server {
-		reconnect = hs.Peer.Flags&FlagReconnect != 0 && cert && c.Mode != MeshMode
+		reconnect = hs.Peer.supportsReconnect() && cert && c.Mode != MeshMode
 	}
 	if reconnect && (!cert || c.Mode == MeshMode) {
 		return nil, nil, ErrChannel
@@ -273,19 +281,7 @@ func (hs *HS) upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 		defer clear(ss)
 	}
 	// Буфер чтения живёт до следующей записи. Сначала завершаем хеш.
-	h := sha256.New()
-	h.Write(hs.h[:])
-	h.Write(offer)
-	h.Write(reply)
-	digest := h.Sum(nil)
-	var input [72]byte
-	copy(input[:], "xsteer/2")
-	copy(input[8:], ss)
-	copy(input[40:], digest)
-	prk := hkdf.Extract(sha256.New, input[:], hs.ck[:])
-	clear(input[:])
-	copy(hs.ck[:], prk)
-	clear(prk)
+	digest := hs.mixHybrid(offer, reply, ss)
 	a, b, e := hs.split()
 	if e != nil {
 		return nil, nil, e
@@ -335,6 +331,24 @@ func (hs *HS) upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 		(tokenID{hs.rs, local}).store(received)
 	}
 	return a, b, nil
+}
+
+// mixHybrid связывает обе расшифрованные записи и секрет ML-KEM с IK.
+func (hs *HS) mixHybrid(offer, reply, ss []byte) []byte {
+	h := sha256.New()
+	h.Write(hs.h[:])
+	h.Write(offer)
+	h.Write(reply)
+	digest := h.Sum(nil)
+	var input [72]byte
+	copy(input[:], "xsteer/2")
+	copy(input[8:], ss)
+	copy(input[40:], digest)
+	prk := hkdf.Extract(sha256.New, input[:], hs.ck[:])
+	clear(input[:])
+	copy(hs.ck[:], prk)
+	clear(prk)
+	return digest
 }
 
 // WriteTun занимает место под заголовок перед пакетом в том же буфере.

@@ -143,6 +143,12 @@ func (c *Client) openPath(ctx context.Context, id int, home, p xlink.Path, list 
 	if p.Transport == 2 && p.Key == home.Key {
 		timeout = 1500 * time.Millisecond
 	}
+	if c.recovering() && p.Key == home.Key {
+		timeout = 1200 * time.Millisecond
+		if p.Transport == 2 {
+			timeout = 900 * time.Millisecond
+		}
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	nc, err := d.Dial(dialCtx, p)
 	cancel()

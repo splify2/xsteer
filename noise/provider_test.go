@@ -102,3 +102,21 @@ func TestProviderFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestIndependentServerFlags(t *testing.T) {
+	for _, tc := range []struct {
+		flags                  byte
+		askToken, switchReport bool
+	}{
+		{0, false, false},
+		{0x02, true, false},
+		{0x40 | 0x02, false, false}, // xroute или xadmit до слияния
+		{0x40 | 0x04, false, true},  // вложенное соединение
+		{0x40 | 0x04 | 0x02, true, true},
+	} {
+		flags := tc.flags | FlagReceive | FlagProvider | FlagClasses | flagTunDatagram | FlagSplit
+		if (Payload{Flags: flags}).supportsReconnect() != tc.askToken || (flags&FlagSwitch != 0) != tc.switchReport {
+			t.Errorf("флаги ответа IK %#02x", flags)
+		}
+	}
+}

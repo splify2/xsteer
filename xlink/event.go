@@ -4,12 +4,13 @@ import (
 	"fmt"
 	"net/netip"
 
+	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/wire"
 )
 
 // FlagSwitch объявляет только сервер, в ответе IK. В предложении
 // клиента этот бит занят номером соединения.
-const FlagSwitch byte = 0x02
+const FlagSwitch byte = noise.FlagSwitch
 const SwitchSize = 64
 
 type Route struct {
