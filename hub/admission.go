@@ -20,11 +20,15 @@ import (
 const (
 	helloTimeout     = 3 * time.Second
 	handshakeTimeout = 6 * time.Second
-	quicTimeout      = 4 * time.Second
-	sourceLimit      = 4
-	sourceHistory    = 4096
-	tokenCost        = time.Second / 10
-	burst            = 20 * tokenCost
+	// relaxedTimeout — срок рукопожатия TCP вне режима нагрузки, от первой записи клиента.
+	// Мобильная сеть с RTT 240–300 мс и повторами передачи не укладывает TCP+TLS+IK с ML-KEM
+	// в 6 с; строгий срок нужен только под нагрузкой, где своих пропускает жетон.
+	relaxedTimeout = 15 * time.Second
+	quicTimeout    = 4 * time.Second
+	sourceLimit    = 4
+	sourceHistory  = 4096
+	tokenCost      = time.Second / 10
+	burst          = 20 * tokenCost
 )
 
 // На малых машинах оставляем место под рабочие сессии. Верхняя граница
@@ -145,7 +149,7 @@ type handshake struct {
 	ip                   netip.Addr
 	start, deadline, end time.Time
 	lane                 lane
-	valid, charged       bool
+	valid, charged, quic bool
 	abort                func()
 	timer                *time.Timer
 }
@@ -307,7 +311,7 @@ func (h *Hub) reserveHandshake(ip netip.Addr, start time.Time, quic bool, abort 
 	if !a.loaded() {
 		limit = min(2*limit, max(limit, a.stats.Limit/4))
 	}
-	p := &handshake{pool: a, src: s, ip: ip, start: start, abort: abort, deadline: start.Add(helloTimeout), end: start.Add(handshakeTimeout)}
+	p := &handshake{pool: a, src: s, ip: ip, start: start, abort: abort, quic: quic, deadline: start.Add(helloTimeout), end: start.Add(handshakeTimeout)}
 	if quic {
 		p.end = start.Add(quicTimeout)
 	}
@@ -375,13 +379,18 @@ func (p *handshake) expire() {
 	}
 }
 
-// Срок отсчитывается от accept (QUIC — от Initial), без перезапуска
-// при открытии потока, поступлении заголовка или смене ключей.
+// Под нагрузкой срок отсчитывается от accept (QUIC — от Initial), без перезапуска
+// при открытии потока, поступлении заголовка или смене ключей. Вне нагрузки срок TCP
+// после первой записи — relaxedTimeout от неё.
 func (p *handshake) hello() bool {
 	p.pool.mu.Lock()
 	defer p.pool.mu.Unlock()
-	if p.lane == finished || !time.Now().Before(p.deadline) {
+	now := time.Now()
+	if p.lane == finished || !now.Before(p.deadline) {
 		return false
+	}
+	if !p.quic && !p.pool.loaded() {
+		p.end = now.Add(relaxedTimeout)
 	}
 	p.deadline = p.end
 	return true
