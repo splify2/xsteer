@@ -490,6 +490,7 @@ func window(q url.Values, key string, count int) (pager, int, int) {
 }
 
 type view struct {
+	Paths               map[string]devicePath
 	Edit                string
 	Pending             int
 	InitialIP           string
@@ -538,14 +539,15 @@ var page = template.Must(template.New("panel").Funcs(template.FuncMap{
 		}
 		return strings.Join(names, ", ")
 	},
-	"slow": func(k int) string {
+	"when": func(t int64) string { return time.UnixMilli(t).UTC().Format("02.01.2006 15:04:05") },
+	"slow": func(k uint32) string {
 		switch k {
 		case 1:
 			return "Ограничение скорости"
 		case 2:
 			return "Перегрузка пути"
 		case 3:
-			return "Предел устройства"
+			return "Предел конечной точки"
 		default:
 			return "Нет оценки"
 		}
@@ -593,7 +595,7 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 		v.ControllerName = v.member(v.Manager).Title()
 		v.Stats = map[string]Metrics{}
 		for k, m := range n.stats {
-			v.Stats[k] = m
+			v.Stats[k] = m.fresh(now())
 		}
 		local := v.Stats[n.id]
 		local.Seen = now()
@@ -614,8 +616,12 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 		v.Egress = n.cfg.Egress
 		v.ForwardBlocked = v.Egress == "nat" && forwardingBlocked(v.Pool)
 		v.Usage = map[string]usage{}
+		v.Paths = map[string]devicePath{}
 		n.mu.Lock()
 		for _, d := range v.DeviceRows {
+			if p := n.paths[d.ID]; p != nil {
+				v.Paths[d.ID] = p.display(now())
+			}
 			u := n.traffic[d.ID]
 			if now()-u.measured > 60 {
 				u.Delivery = xlink.Delivery{}

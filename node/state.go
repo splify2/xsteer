@@ -150,6 +150,7 @@ type local struct {
 	Network                         Network
 }
 type Node struct {
+	paths      map[string]*telemetry
 	receipts   map[string]uint64
 	crl        []byte
 	pruneAt    uint64

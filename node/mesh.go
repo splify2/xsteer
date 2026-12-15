@@ -262,6 +262,7 @@ const (
 )
 
 type heartbeat struct {
+	Paths    []pathUpdate              `json:",omitempty"`
 	Delivery map[string]xlink.Delivery `json:",omitempty"`
 	WantCRL  bool
 	Catalog  uint64
@@ -389,6 +390,9 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 		}
 	}
 	if s.Manager == n.id {
+		for _, v := range req.Paths {
+			n.receivePath(s, m.ID, v)
+		}
 		for id, v := range req.Delivery {
 			if i, ok := s.index.devices[id]; ok && s.activeDevice(i, m.ID) && v.Valid() {
 				n.recordDelivery(id, v)
@@ -397,7 +401,7 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 	}
 	req.Metrics.Seen = now()
 	req.Metrics.HubUntil = x.Channel.Peer.End
-	n.stats[m.ID] = req.Metrics
+	n.stats[m.ID] = req.Metrics.fresh(now())
 	if req.Revision == s.Revision {
 		if req.WantCRL && s.Manager == n.id {
 			raw := n.revocations(s)
@@ -439,9 +443,10 @@ func (n *Node) syncOnce(ctx context.Context) error {
 	if s.Serial == 0 {
 		m.ServerName = (xlink.Directory{SNI: s.SNI}).WorkingNames(s.Root)[0]
 	}
-	req := heartbeat{WantCRL: len(n.crl) < 22 || be.Uint64(n.crl[4:])+60 <= uint64(now()), Revision: s.Revision, Metrics: n.stats[n.id]}
+	req := heartbeat{WantCRL: len(n.crl) < 22 || be.Uint64(n.crl[4:])+60 <= uint64(now()), Revision: s.Revision, Metrics: n.stats[n.id].fresh(now())}
 	req.Metrics.PanelPin = n.tls.pin()
 	n.addReceipts(&req, s)
+	n.addPaths(&req)
 	// Измерения реплики нужны только в панели. Они не входят в снимок
 	// сети и не должны вытеснять подтверждения каталога.
 	for id, u := range n.traffic {
@@ -471,11 +476,19 @@ func (n *Node) syncOnce(ctx context.Context) error {
 	defer x.Close()
 	nc.SetDeadline(time.Now().Add(90 * time.Second))
 	b, _ := json.Marshal(req)
+	for len(b) > 8000 && len(req.Paths) > 1 {
+		req.Paths = req.Paths[:len(req.Paths)-1]
+		b, _ = json.Marshal(req)
+	}
 	for len(b) > 8000 && len(req.Delivery) > 0 {
 		for id := range req.Delivery {
 			delete(req.Delivery, id)
 			break
 		}
+		b, _ = json.Marshal(req)
+	}
+	if len(b) > 8000 && len(req.Paths) > 0 {
+		req.Paths = nil
 		b, _ = json.Marshal(req)
 	}
 	if e = x.Write(pull, 0, b); e != nil {
@@ -485,6 +498,7 @@ func (n *Node) syncOnce(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
+	n.sentPaths(req.Paths)
 	if len(data) >= 4 && string(data[:4]) == "XSR2" {
 		n.mu.Lock()
 		defer n.mu.Unlock()
@@ -800,6 +814,12 @@ func (n *Node) load(slot, delta int) {
 	n.routes.local[slot] += delta
 	if n.routes.local[slot] == 0 {
 		delete(n.routes.local, slot)
+		if slot >= 0 && slot < len(n.data.Network.Devices) {
+			if p := n.paths[n.data.Network.Devices[slot].ID]; p != nil && p.Exit == n.id {
+				p.At = 0
+				p.detector = xlink.Detector{}
+			}
+		}
 	}
 	select {
 	case n.routes.update <- struct{}{}:
@@ -808,11 +828,11 @@ func (n *Node) load(slot, delta int) {
 	m := n.stats[n.id]
 	m.Connections = n.active
 	m.Load = min(100, (100*n.active+n.data.Network.capacity()-1)/n.data.Network.capacity())
-	n.stats[n.id] = m
+	n.stats[n.id] = m.fresh(now())
 }
 
 // Отчёт xlink имеет ту же раскладку, что xp_encode в steer. Решение
-// о замедлении принимает отправитель. Хаб показывает последний замер.
+// о замедлении принимает отправитель. Хаб проверяет перегрузку и хранит историю отдельно для устройства.
 func (n *Node) Observe(key Key, r xlink.Report, serial uint64) []byte {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -822,22 +842,13 @@ func (n *Node) Observe(key Key, r xlink.Report, serial uint64) []byte {
 		return nil
 	}
 	n.receipt(d, serial)
-	n.recordReport(r)
+	n.recordReport(d.ID, r)
 	// Снимок неизменяем. Передаём очередную часть на каждом отчёте
 	// до получения номера принятой версии, без повторной подписи.
 	if serial < s.Serial {
 		return s.Signed
 	}
 	return nil
-}
-
-func (n *Node) recordReport(r xlink.Report) {
-	m := n.stats[n.id]
-	m.Measured = now()
-	m.ClientClasses = r.Classes
-	m.Rate, m.RTT, m.Loss = int(r.Rate), int(r.RTT), int(r.Loss)
-	m.Slow, m.Confidence = int(r.Class), int(r.Confidence)
-	n.stats[n.id] = m
 }
 
 func (n *Node) deviceLink(x *noise.Session, key Key, op byte, channel uint32, p []byte) {
@@ -872,7 +883,7 @@ func (n *Node) deviceLink(x *noise.Session, key Key, op byte, channel uint32, p 
 			return
 		}
 		n.receipt(d, serial)
-		n.recordReport(r)
+		n.recordReport(d.ID, r)
 		out = append(make([]byte, 72), xlink.Fragment(s.Signed, channel-1)...)
 	default:
 		n.mu.Unlock()
