@@ -21,14 +21,16 @@ func TestRenewalTime(t *testing.T) {
 func TestRoamRequiresFreshResponse(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := new(Client)
-		live := &streamLive{packets: &noise.TunPackets{}}
+		live := &streamLive{roam: make(chan struct{}, 1), packets: &noise.TunPackets{}}
 		c.lanes[0].Store(live)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		go c.watchStreamNet(ctx, cancel, 0, c.netChanged())
 		c.bumpNet(true)
 		synctest.Wait()
-		if !live.roam.Swap(false) {
+		select {
+		case <-live.roam:
+		default:
 			t.Fatal("нет пробы")
 		}
 		time.Sleep(time.Millisecond)

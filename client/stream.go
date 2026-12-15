@@ -58,7 +58,7 @@ const streamWatchMS = 200
 // соседнее соединение скрывало бы мёртвое.
 type streamLive struct {
 	priorityUntil atomic.Int64
-	roam          atomic.Bool
+	roam          chan struct{}
 	out           *qos.Queue
 	classes       bool
 	write         sync.Mutex
@@ -129,7 +129,10 @@ func (c *Client) watchStreamNet(ctx context.Context, cancel context.CancelFunc, 
 		}
 		changed = c.netChanged()
 		at := nowMS()
-		live.roam.Store(true)
+		select {
+		case live.roam <- struct{}{}:
+		default: // проба уже ожидает отправки
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -357,7 +360,7 @@ func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *pre
 	nc, st, tx, rx, mtu := p.nc, p.st, p.tx, p.rx, p.mtu
 	stopConn := context.AfterFunc(ctx, func() { nc.Close() })
 	defer stopConn()
-	live := &streamLive{packets: p.packets, monitor: c.startMonitor(p, home, id)}
+	live := &streamLive{roam: make(chan struct{}, 1), packets: p.packets, monitor: c.startMonitor(p, home, id)}
 	live.rx.Store(nowMS())
 	c.logf("соединение %d: рукопожатие прошло, шифр %s, MTU %d (поток), ключи меняются каждые %d МиБ",
 		id, tx.Kind(), mtu, noise.EpochBytes>>20)
@@ -485,7 +488,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 	last := nowMS()
 	lastProbe := int64(0)
 	lastReport := nowMS()
-	var more bool
+	var more, roam bool
 	send := func(n int) error { live.write.Lock(); defer live.write.Unlock(); return c.streamSend(st, tx, row, n) }
 	for ctx.Err() == nil {
 		// Проверяем обратное направление по времени даже при непрерывной
@@ -507,7 +510,13 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 				lastProbe = now
 			}
 		}
-		if live.roam.Swap(false) || now-lastProbe >= streamProbeMS {
+		select {
+		case <-live.roam:
+			roam = true
+		default:
+		}
+		if roam || now-lastProbe >= streamProbeMS {
+			roam = false
 			if n, ok := wire.ProbeBuild(row[wire.HdrRoom:wire.HdrRoom+wire.ProbeMin], wire.ProbeMin); ok {
 				if err := send(n); err != nil {
 					return err
@@ -532,6 +541,10 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
+			case <-live.roam:
+				// Интервал штатной пробы больше срока проверки нового адреса.
+				roam = true
+				continue
 			case <-time.After(time.Duration(due-nowMS()) * time.Millisecond):
 			}
 		} else if more {

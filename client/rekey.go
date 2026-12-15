@@ -48,10 +48,13 @@ func (c *Client) renew(ctx context.Context, id int, current *prepared, ready cha
 		}
 		select {
 		case ready <- next:
+			// При успешной активации владелец отменит ctx. Если первая
+			// запись не прошла, старый канал всё ещё требует замены.
+			delay = 5 * time.Second
 		case <-ctx.Done():
 			next.close()
+			return
 		}
-		return
 	}
 }
 
