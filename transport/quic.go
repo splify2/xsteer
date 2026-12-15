@@ -37,10 +37,10 @@ func config() *quic.Config {
 
 type conn struct {
 	*quic.Stream
-	q      *quic.Conn
-	socket net.PacketConn
-	acked  atomic.Uint64
-	once   sync.Once
+	q           *quic.Conn
+	socket      net.PacketConn
+	acked, lost atomic.Uint64
+	once        sync.Once
 }
 
 func (c *conn) ConnectionState() tls.ConnectionState { return c.q.ConnectionState().TLS }
@@ -55,12 +55,15 @@ func (c *conn) Close() error {
 	})
 	return nil
 }
-func congestion(q *quic.Conn, bps uint64) {
+func (c *conn) congestion(bps uint64) {
+	q := c.q
+	var sender cc.CongestionControlEx
 	if bps != 0 {
-		q.SetCongestionControl(brutal.NewBrutalSender(bps, q.InitialPacketSize(), false, nil))
+		sender = brutal.NewBrutalSender(bps, q.InitialPacketSize(), false, nil)
 	} else {
-		q.SetCongestionControl(bbr.NewBbrSenderWithProfile(q.InitialPacketSize(), bbr.ProfileStandard))
+		sender = bbr.NewBbrSenderWithProfile(q.InitialPacketSize(), bbr.ProfileStandard)
 	}
+	q.SetCongestionControl(&countedSender{CongestionControlEx: sender, lost: &c.lost})
 }
 func Dial(ctx context.Context, addr string, control func(string, string, syscall.RawConn) error, bps uint64) (net.Conn, error) {
 	return Client{}.DialQUIC(ctx, addr, control, bps)
@@ -87,14 +90,16 @@ func (c Client) DialQUIC(ctx context.Context, addr string, control func(string, 
 		socket.Close()
 		return nil, e
 	}
-	congestion(q, bps)
+	out := &conn{q: q, socket: socket}
+	out.congestion(bps)
 	s, e := q.OpenStreamSync(ctx)
 	if e != nil {
 		q.CloseWithError(1, "")
 		socket.Close()
 		return nil, e
 	}
-	return &conn{Stream: s, q: q, socket: socket}, nil
+	out.Stream = s
+	return out, nil
 }
 
 type Listener struct{ l *quic.Listener }
@@ -166,21 +171,33 @@ func (c *conn) SupportsDatagrams() bool {
 	return d.Local && d.Remote
 }
 
-// Метрики снимаются через атомарный снимок quic-go, без доступа к внутреннему состоянию BBR.
+// В quic-go v0.61.0-sing-box-mod.6 ConnectionStats.PacketsLost растёт
+// только у встроенного CUBIC. После установки BBR или Brutal для xlink
+// считаем события потери на весь срок соединения, включая смены режима.
 func (c *conn) PathStats() (uint32, uint64, uint64) {
 	s := c.q.ConnectionStats()
-	return uint32(s.SmoothedRTT.Microseconds()), s.PacketsSent, s.PacketsLost
+	return uint32(s.SmoothedRTT.Microseconds()), s.PacketsSent, c.lost.Load()
 }
 
 // Счётчик подтверждений живёт дольше одного контроллера. BytesSent включает
 // ретрансляции и пакеты в пути, его нельзя выдавать за доставленные байты.
 type countedSender struct {
 	cc.CongestionControlEx
-	acked *atomic.Uint64
+	acked, lost *atomic.Uint64
+}
+
+func (s *countedSender) OnCongestionEvent(n cc.PacketNumber, lost, prior cc.ByteCount) {
+	// ECN сообщает о перегрузке с нулём потерянных байтов.
+	if lost > 0 {
+		s.lost.Add(1)
+	}
+	s.CongestionControlEx.OnCongestionEvent(n, lost, prior)
 }
 
 func (s *countedSender) OnPacketAcked(n cc.PacketNumber, bytes, prior cc.ByteCount, at monotime.Time) {
-	s.acked.Add(uint64(bytes))
+	if s.acked != nil {
+		s.acked.Add(uint64(bytes))
+	}
 	s.CongestionControlEx.OnPacketAcked(n, bytes, prior, at)
 }
 func (c *conn) AckedBytes() uint64 { return c.acked.Load() }
@@ -208,7 +225,7 @@ func (c *conn) setDownlink(kbps uint32) string {
 	} else {
 		sender = bbr.NewBbrSenderWithProfile(c.q.InitialPacketSize(), bbr.ProfileStandard)
 	}
-	c.q.SetCongestionControl(&countedSender{sender, &c.acked})
+	c.q.SetCongestionControl(&countedSender{CongestionControlEx: sender, acked: &c.acked, lost: &c.lost})
 	return mode
 }
 
