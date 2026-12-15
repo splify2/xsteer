@@ -17,6 +17,7 @@ type Options struct {
 	Rules      Rules
 	Address    netip.Addr
 	Node       netip.AddrPort
+	AllowNode  func(netip.AddrPort) bool
 	SystemHost string
 	Query      func(context.Context, []byte) []byte
 	Guard      func(bool) error
@@ -48,7 +49,7 @@ func Open(parent context.Context, dev tun.Device, opt Options) (*Device, func(),
 		action := Drop
 		if !e.Closed && e.Remote.Port() != 0 {
 			if e.PID == self {
-				if e.Remote == opt.Node {
+				if e.Remote == opt.Node || opt.AllowNode != nil && opt.AllowNode(e.Remote) {
 					action = Direct
 				}
 			} else if e.Remote.Port() == 53 && opt.Rules.Mode == Except {

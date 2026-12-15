@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/splify2/xsteer/conf"
-	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/xlink"
 )
@@ -24,14 +23,17 @@ func (c *Client) currentCatalog() *catalog {
 	return &catalog{cfg: c.opt.Conf, carrier: c.carrier}
 }
 
-func (c *Client) acceptDirectory(raw []byte, trust provider.Trust) *catalog {
+func (c *Client) acceptDirectory(raw []byte) *catalog {
 	c.catalogMu.Lock()
 	defer c.catalogMu.Unlock()
 	old := c.currentCatalog()
 	if len(raw) == 0 || bytes.Equal(old.cfg.SignedNodes, raw) {
 		return old
 	}
-	cfg, d, err := old.cfg.WithDirectory(raw, trust)
+	// Блокировка могла ожидать публикации новых отзывов или корня XSU2.
+	trust, _ := c.trust.Snapshot()
+	base := old.cfg.RoutingBase(raw, trust)
+	cfg, d, err := base.WithDirectory(raw, trust)
 	if err != nil {
 		return old
 	}
@@ -39,7 +41,9 @@ func (c *Client) acceptDirectory(raw []byte, trust provider.Trust) *catalog {
 	if err != nil {
 		return old
 	}
-	if save := c.opt.SaveDirectory; save != nil {
+	if _, present := d.Find(c.hub.pub); !present && (c.opt.Pinned || c.opt.FixedEndpoint || c.opt.KillSwitch) {
+		c.logf("Выбранный узел отключён в каталоге. Закрепление сохранено, автоматической замены нет")
+	} else if save := c.opt.SaveDirectory; save != nil {
 		err = save(cfg.SignedNodes)
 	} else if c.opt.Credentials != nil {
 		err = c.opt.Credentials(conf.Credentials{Chain: cfg.Trust.Chain, Nodes: cfg.SignedNodes})
@@ -49,6 +53,8 @@ func (c *Client) acceptDirectory(raw []byte, trust provider.Trust) *catalog {
 	}
 	next := &catalog{cfg, carrier, d}
 	c.catalog.Store(next)
+	trust.Names = d.Names()
+	c.trust.Publish(trust)
 	return next
 }
 
@@ -79,4 +85,15 @@ func (v *catalog) modes(key [32]byte) byte {
 		modes &= 1
 	}
 	return modes
+}
+
+// XSN2 и XSQ2 не заменяют профиль. Сохраняем список входов в памяти,
+// чтобы при переподключении повторить последний разрешённый маршрут.
+func (c *Client) rememberEntries(list xlink.Directory) {
+	c.catalogMu.Lock()
+	defer c.catalogMu.Unlock()
+	live := c.currentCatalog()
+	if len(live.list.SNI) == 0 && list.Start >= live.list.Start {
+		c.catalog.Store(&catalog{live.cfg, live.carrier, list})
+	}
 }

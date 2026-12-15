@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,14 +34,24 @@ const (
 
 type Capacity struct{ CPU, Uplink, Limit, Busy uint32 }
 type Report struct {
-	Delivery Delivery  `json:"delivery,omitzero"`
-	Classes  qos.Stats `json:"classes"`
-	Received uint64
+	Connection int       `json:"-"` // из рукопожатия, не из тела отчёта
+	Switch     *Switch   `json:"switch,omitempty"`
+	Delivery   Delivery  `json:"delivery,omitzero"`
+	Classes    qos.Stats `json:"classes"`
+	Received   uint64
 	Capacity
 	Rate, RTT, Loss, Bottleneck, Class, Confidence, Shelf, Action, Result, EntryIP, Port, Transport uint32
 }
 
 var be = binary.BigEndian
+
+func (r Report) Snapshot() Report {
+	if r.Switch != nil {
+		event := *r.Switch
+		r.Switch = &event
+	}
+	return r
+}
 
 func (r Report) Encode() []byte {
 	b := be.AppendUint64(make([]byte, 0, ReportSize), r.Received)
@@ -72,6 +83,10 @@ func (c Capacity) Available() uint32 {
 
 type Sample struct{ Rate, RTT, Loss uint32 }
 type Detector struct {
+	history                                                     baseline
+	last                                                        time.Time
+	delay, loss                                                 streak
+	reason                                                      Reason
 	window                                                      [6]Sample
 	n                                                           int
 	base, streak, flatWindows, misses, class, confidence, shelf uint32
@@ -79,9 +94,10 @@ type Detector struct {
 }
 
 func (d *Detector) Push(s Sample, a, b Capacity) (uint32, uint32, uint32) {
-	if s.RTT > 0 && (d.base == 0 || d.base > s.RTT) {
-		d.base = s.RTT
-	}
+	return d.PushAt(time.Now(), s, a, b)
+}
+func (d *Detector) PushAt(now time.Time, s Sample, a, b Capacity) (uint32, uint32, uint32) {
+	d.observe(now, s, a, b)
 	d.window[d.n%len(d.window)] = s
 	d.n++
 	lo, hi, delay, lost := uint32(math.MaxUint32), uint32(0), uint32(0), 0
@@ -95,18 +111,29 @@ func (d *Detector) Push(s Sample, a, b Capacity) (uint32, uint32, uint32) {
 	}
 	d.Candidate = false
 	next, confidence := uint32(Unknown), uint32(0)
-	if lo >= 256 && d.base != 0 {
+	if lo >= 256 && s.RTT != 0 {
 		flat := uint64(hi)*100 <= uint64(lo)*112
-		calm := uint64(delay) <= uint64(d.base)+uint64(max(5000, d.base/5))
-		limited := func(c Capacity) bool {
-			return c.CPU > 0 && uint64(c.CPU)*9 <= uint64(hi)*10 ||
-				c.Limit != 0 && uint64(c.Available())*9 <= uint64(hi)*10
+		base := d.base
+		if base == 0 {
+			// xdown собирает шесть отсчётов за доли секунды. Короткую
+			// базу используем только для полки, не для переезда.
+			base = s.RTT
+			for _, p := range d.window {
+				if p.RTT != 0 {
+					base = min(base, p.RTT)
+				}
+			}
 		}
+		calm := uint64(delay) <= uint64(base)+uint64(max(5000, base/5))
 		switch {
-		case limited(a) || limited(b):
+		case saturated(a, s.Rate) || saturated(b, s.Rate):
 			next, confidence = Endpoint, 90
-		case !calm || !flat && lost >= 2:
-			next, confidence = Congestion, 80
+		case occupied(a) || occupied(b):
+		case d.reason != "":
+			next, confidence = Congestion, 90
+			if d.loss.confirmed(now) && d.delay.confirmed(now) {
+				confidence = 95
+			}
 		case flat && calm:
 			d.Candidate = true
 			if uint64(min(a.Available(), b.Available())) >= uint64(hi)*2 && lost >= 2 {
@@ -137,8 +164,10 @@ func (d *Detector) Push(s Sample, a, b Capacity) (uint32, uint32, uint32) {
 		if next == Plateau {
 			d.shelf = lo + (hi-lo)/2
 		}
-	} else if d.misses++; d.misses >= 3 {
+	} else if d.misses++; d.misses >= 3 || d.class == Congestion && (s.Rate < 256 || occupied(a) || occupied(b)) {
 		d.class, d.confidence, d.shelf = 0, 0, 0
+	} else {
+		d.confidence /= 2
 	}
 	return d.class, d.confidence, d.shelf
 }
@@ -161,6 +190,10 @@ func (m *Meter) Measure(now time.Time, ack, received uint64, c Counters) Report 
 	r := Report{Received: received}
 	m.Outgoing = 0
 	ms := now.Sub(m.at).Milliseconds()
+	if ms > 6000 || ms <= 0 || ack < m.ack || received < m.received {
+		m.Detector = Detector{}
+		m.peak, m.age = 0, 0
+	}
 	if !m.at.IsZero() && ms > 0 && ms <= 6000 && ack >= m.ack && received >= m.received {
 		m.Outgoing = uint32(min(uint64(math.MaxUint32), (ack-m.ack)*8/uint64(ms)))
 		r.Rate = uint32(min(uint64(math.MaxUint32), max(ack-m.ack, received-m.received)*8/uint64(ms)))
@@ -183,27 +216,34 @@ func (m *Meter) Measure(now time.Time, ack, received uint64, c Counters) Report 
 
 // Book учитывает только локальные наблюдения и хранит последнюю сводку по ключу.
 type Book struct {
-	mu      sync.Mutex
-	entries map[ID]*list.Element
-	order   list.List
-	active  *list.Element
-	sum     uint64
-	latest  time.Time
-	peak    uint32
-	at      time.Time
+	mu           sync.Mutex
+	entries      map[ID]*list.Element
+	order        list.List
+	active       *list.Element
+	sum, traffic uint64
+	latest       time.Time
+	peak         uint32
+	at           time.Time
 }
 type ID struct {
 	Key  [32]byte
 	Conn int
 }
 type entry struct {
-	id     ID
-	rate   uint32
-	at     time.Time
-	report Report
+	id            ID
+	rate, traffic uint32
+	events        []Switch
+	at            time.Time
+	report        Report
 }
 
 func (b *Book) Update(now time.Time, id ID, rate uint32, peer Report) (peak, busy uint32) {
+	return b.UpdateTraffic(now, id, rate, rate, peer)
+}
+
+// В пик аплинка входит только фактическая отправка. Для исключения
+// чужой нагрузки учитываем также загрузку в обратном направлении.
+func (b *Book) UpdateTraffic(now time.Time, id ID, rate, traffic uint32, peer Report) (peak, busy uint32) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.entries == nil {
@@ -221,7 +261,8 @@ func (b *Book) Update(now time.Time, id ID, rate uint32, peer Report) (peak, bus
 			break
 		}
 		b.sum -= uint64(e.rate)
-		e.rate = 0
+		b.traffic -= uint64(e.traffic)
+		e.rate, e.traffic = 0, 0
 		b.active = b.active.Next()
 	}
 	for front := b.order.Front(); front != nil; front = b.order.Front() {
@@ -247,22 +288,48 @@ func (b *Book) Update(now time.Time, id ID, rate uint32, peer Report) (peak, bus
 	}
 	e := item.Value.(*entry)
 	b.sum = b.sum - uint64(e.rate) + uint64(rate)
-	e.rate, e.at, e.report = rate, now, peer
+	b.traffic -= uint64(e.traffic)
+	busy = uint32(min(b.traffic, uint64(math.MaxUint32)))
+	b.traffic += uint64(traffic)
+	e.rate, e.traffic, e.at, e.report = rate, traffic, now, peer
+	if v := peer.Switch; v != nil && (len(e.events) == 0 || *v != e.events[len(e.events)-1]) {
+		e.events = append(e.events, *v)
+		if len(e.events) > 12 {
+			e.events = e.events[1:]
+		}
+	}
 	total := uint32(min(b.sum, uint64(math.MaxUint32)))
 	if total > b.peak || now.Sub(b.at) > 5*time.Minute {
 		b.peak, b.at = total, now
 	}
-	return b.peak, total - rate
+	return b.peak, busy
+}
+
+func (b *Book) History() map[ID][]Switch {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make(map[ID][]Switch)
+	now := time.Now()
+	for id, item := range b.entries {
+		e := item.Value.(*entry)
+		if len(e.events) > 0 && now.Sub(e.at) < 5*time.Minute {
+			out[id] = slices.Clone(e.events)
+		}
+	}
+	return out
 }
 func (b *Book) Snapshot() map[ID]Report {
+	return b.Recent(5 * time.Minute)
+}
+func (b *Book) Recent(age time.Duration) map[ID]Report {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	out := make(map[ID]Report, len(b.entries))
 	now := time.Now()
 	for k, item := range b.entries {
 		e := item.Value.(*entry)
-		if now.Sub(e.at) < 5*time.Minute {
-			out[k] = e.report
+		if now.Sub(e.at) < age {
+			out[k] = e.report.Snapshot()
 		}
 	}
 	return out

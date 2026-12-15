@@ -11,6 +11,7 @@ import (
 
 // StreamInfo содержит только открытые параметры законченного рукопожатия.
 type StreamInfo struct {
+	Connection        int
 	Transport, Cipher string
 	MTU               int
 	Channel           noise.Channel

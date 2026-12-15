@@ -426,7 +426,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 	}
 	var meter *xlink.Meter
 	if hs.Provider && found >= 0 && rights&provider.Link != 0 && noise.SupportsPath(trust) {
-		hs.PathFlag = noise.FlagPath
+		hs.PathFlag = noise.FlagPath | xlink.FlagSwitch
 	}
 	if hs.Provider && found >= 0 {
 		hs.ClassFlag = noise.FlagClasses

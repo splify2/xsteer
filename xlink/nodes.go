@@ -260,44 +260,7 @@ type Path struct {
 	Addr      netip.AddrPort
 	Transport byte
 }
-type Quality struct{ Rate, RTT uint32 }
-
-func (q Quality) score() uint64 { return uint64(q.Rate) * 100000 / (100000 + uint64(q.RTT)) }
-func Better(q, base Quality, home bool, shelf uint32) bool {
-	if q.Rate < 256 || q.RTT == 0 {
-		return false
-	}
-	if home {
-		return uint64(q.Rate)*2 >= uint64(shelf)*3 && q.score()*10 >= base.score()*9
-	}
-	return uint64(q.Rate)*4 >= uint64(base.Rate)*5 && q.score()*5 >= base.score()*6
-}
-
-// Не более трёх новых путей и одной контрольной пробы за раунд.
-// Без потерь требуем независимого подтверждения полки активной пробой.
-func Choose(cur Path, paths []Path, base Quality, confirmed, home bool, shelf uint32, measure func(Path) (Quality, error)) (Path, Quality, bool) {
-	var best Path
-	var q Quality
-	if !confirmed && !home {
-		check, e := measure(cur)
-		if e != nil || check.Rate == 0 || uint64(check.Rate)*2 > uint64(base.Rate)*3 {
-			return best, q, false
-		}
-	}
-	for _, p := range paths[:min(len(paths), 3)] {
-		v, e := measure(p)
-		if e != nil || !Better(v, base, home, shelf) {
-			continue
-		}
-		if !confirmed && !home && uint64(v.Rate) < uint64(base.Rate)*2 {
-			continue
-		}
-		if v.score() > q.score() {
-			best, q = p, v
-		}
-	}
-	return best, q, q.Rate != 0
-}
+type Quality = Sample
 
 // UpdateDirectory добавляет замеры хаба по ключу, сохраняя исходный
 // порядок записей, включая локально отозванные. raw уже проверен Load.
@@ -313,7 +276,7 @@ func UpdateDirectory(raw []byte, links map[ID]Report) []byte {
 	for p := raw[20 : len(raw)-64]; len(p) > 0; p = p[48:] {
 		id := ID{Key: [32]byte(p)}
 		q := links[id]
-		if q.Rate == 0 {
+		if q.Rate == 0 || q.RTT == 0 {
 			id.Conn = 1
 			q = links[id]
 		}

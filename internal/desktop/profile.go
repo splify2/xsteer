@@ -463,6 +463,9 @@ func (p Profile) UpdateCredentials(u conf.Credentials) (Profile, error) {
 		return p, e
 	}
 	defer s.Wipe()
+	if p.AutoNode {
+		c = c.RoutingBase(u.Nodes, c.Trust)
+	}
 	c, e = c.WithCredentials(u, s.Priv)
 	if e != nil {
 		return p, e

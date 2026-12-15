@@ -103,3 +103,33 @@ func UpdateDirectoryFile(path string, original *Conf, priv [32]byte, raw []byte)
 	}
 	return os.Rename(f.Name(), path)
 }
+
+// RoutingBase нужен, когда из нового каталога исчез сам выход. Обычные
+// WithDirectory/WithCredentials по-прежнему не меняют выбранный ключ.
+// Результат служит только входом в одну из этих полных проверок.
+func (c *Conf) RoutingBase(raw []byte, trust provider.Trust) *Conf {
+	if len(c.Peers) != 1 || c.Peers[0].Name == "" || len(raw) < 4 || string(raw[:4]) != "XSN5" {
+		return c
+	}
+	list, err := xlink.Verify(raw, trust, uint64(time.Now().Unix()))
+	if err != nil || len(list.Nodes) == 0 {
+		return c
+	}
+	p := c.Peers[0]
+	if _, present := list.Find(p.Pub); present {
+		return c
+	}
+	_, domain, ok := provider.SplitName(p.Name)
+	if !ok {
+		return c
+	}
+	n := list.Nodes[0]
+	if _, zone, valid := provider.SplitName(n.Name); !valid || zone != domain {
+		return c
+	}
+	next := *c
+	next.Peers = slices.Clone(c.Peers)
+	p.Pub, p.Name, p.Endpoint, p.EndpointPort = n.Key, n.Name, n.Addr.Addr().String(), int(n.Addr.Port())
+	next.Peers[0] = p
+	return &next
+}

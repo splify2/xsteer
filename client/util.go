@@ -12,6 +12,7 @@ import (
 
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/internal/qos"
+	"github.com/splify2/xsteer/xlink"
 )
 
 func numCPU() int { return runtime.NumCPU() }
@@ -45,24 +46,26 @@ type DropStats struct {
 // Секретов здесь нет ни одного, и это не обещание, а следствие: собирается снимок из счётчиков и
 // из conf.Conf, до приватного ключа отсюда не дотянуться.
 type State struct {
-	Queue        qos.Delays   `json:"queue_us"`
-	Drops        DropStats    `json:"drops"`
-	Classes      qos.Stats    `json:"classes"`
-	Paths        []PathStatus `json:"xlink,omitempty"`
-	Schema       int          `json:"schema"`
-	Device       string       `json:"device"`
-	Up           bool         `json:"up"`
-	Conns        int          `json:"conns"`
-	MTU          int          `json:"mtu"`
-	MTUConfirmed int          `json:"mtu_confirmed"`
-	Hub          string       `json:"hub"`
-	HubKey       string       `json:"hub_key"`
-	HandshakeAge int64        `json:"handshake_age"`
-	TXPackets    uint64       `json:"tx_packets"`
-	TXBytes      uint64       `json:"tx_bytes"`
-	RXPackets    uint64       `json:"rx_packets"`
-	RXBytes      uint64       `json:"rx_bytes"`
-	Dropped      uint64       `json:"dropped"`
+	Queue        qos.Delays     `json:"queue_us"`
+	Route        xlink.Route    `json:"route,omitzero"`
+	Switches     []xlink.Switch `json:"switches,omitempty"`
+	Drops        DropStats      `json:"drops"`
+	Classes      qos.Stats      `json:"classes"`
+	Paths        []PathStatus   `json:"xlink,omitempty"`
+	Schema       int            `json:"schema"`
+	Device       string         `json:"device"`
+	Up           bool           `json:"up"`
+	Conns        int            `json:"conns"`
+	MTU          int            `json:"mtu"`
+	MTUConfirmed int            `json:"mtu_confirmed"`
+	Hub          string         `json:"hub"`
+	HubKey       string         `json:"hub_key"`
+	HandshakeAge int64          `json:"handshake_age"`
+	TXPackets    uint64         `json:"tx_packets"`
+	TXBytes      uint64         `json:"tx_bytes"`
+	RXPackets    uint64         `json:"rx_packets"`
+	RXBytes      uint64         `json:"rx_bytes"`
+	Dropped      uint64         `json:"dropped"`
 }
 
 // Snapshot собирает состояние. Счётчики читаются без общего замка: они только растут, и
@@ -79,18 +82,30 @@ func (c *Client) Snapshot(devName string) State {
 	var paths []PathStatus
 	for i := range c.pathStatus {
 		if p := c.pathStatus[i].Load(); p != nil {
-			paths = append(paths, *p)
+			v := *p
+			v.Local = v.Local.Snapshot()
+			paths = append(paths, v)
 		}
 	}
+	current, events := c.routing.snapshot()
+	route := current.route()
+	hub := c.hub.str
+	key := c.hub.pub
+	if route.Exit.IsValid() {
+		hub = route.Exit.String()
+		key = current.home.Key
+	}
 	return State{
-		Queue: c.qstats.Delays(time.Now()), Paths: paths, Schema: 1, Classes: c.flows.Snapshot(time.Now(), &c.qstats),
+		Queue: c.qstats.Delays(time.Now()),
+		Route: route, Switches: events,
+		Paths: paths, Schema: 1, Classes: c.flows.Snapshot(time.Now(), &c.qstats),
 		Device:       devName,
 		Up:           up > 0,
 		Conns:        int(up),
 		MTU:          int(c.mtuNow.Load()),
 		MTUConfirmed: int(c.mtuPub.Load()),
-		Hub:          c.hub.str,
-		HubKey:       conf.KeyFP(c.hub.pub),
+		Hub:          hub,
+		HubKey:       conf.KeyFP(key),
 		HandshakeAge: age,
 		TXPackets:    c.stats.txPkts.Load(),
 		TXBytes:      c.stats.txBytes.Load(),

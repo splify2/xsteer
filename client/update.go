@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"net"
-	"net/netip"
 	"time"
 
 	"github.com/splify2/xsteer/conf"
@@ -51,12 +50,18 @@ func (c *Client) updates(ctx context.Context) {
 func (c *Client) fetchUpdate(ctx context.Context) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	t, _ := c.trust.Snapshot()
 	live := c.currentCatalog()
 	cfg := live.cfg
-	d := xlink.Dialer{Carrier: live.carrier, Control: c.dialControl, Trust: t, Priv: c.opt.Sec.Priv, Exit: c.hub.pub, Brutal: cfg.BrutalBPS, SNI: cfg.SNI}
-	path := xlink.Path{Key: c.hub.pub, Addr: netip.AddrPortFrom(netip.AddrFrom4(c.hub.addr), uint16(c.streamPort())), Transport: 1}
-	modes := live.modes(c.hub.pub)
+	path := xlink.Path{Key: c.hub.pub, Addr: c.origin(), Transport: 1}
+	if main := c.routing.last(0); main.home.Addr.IsValid() {
+		path = main.home
+		path.Transport = 1
+	}
+	if !c.allowed(path.Addr) {
+		return nil, provider.ErrCert
+	}
+	d := c.dialer(path, path, live.list)
+	modes := live.modes(path.Key)
 	if modes == 0 {
 		return nil, provider.ErrCert
 	}
@@ -74,7 +79,7 @@ func (c *Client) fetchUpdate(ctx context.Context) ([]byte, error) {
 	defer nc.Close()
 	stop := context.AfterFunc(ctx, func() { nc.Close() })
 	defer stop()
-	session, e := noise.Connect(nc, d.Priv, d.Exit, d.SNI, t, noise.Channel{Mode: 1, Mask: provider.Link})
+	session, e := noise.Connect(nc, d.Priv, d.Exit, d.SNI, d.Trust, noise.Channel{Mode: 1, Mask: provider.Link})
 	if e != nil {
 		return nil, e
 	}
@@ -104,7 +109,7 @@ func (c *Client) acceptUpdate(cfg *conf.Conf, data []byte, revision uint64) (*co
 	current, _ := c.trust.Snapshot()
 	base := *cfg
 	base.Trust = current
-	next, e := base.WithCredentials(u, c.opt.Sec.Priv)
+	next, e := base.RoutingBase(nodes, current).WithCredentials(u, c.opt.Sec.Priv)
 	if e != nil {
 		return nil, 0, e
 	}
@@ -137,7 +142,7 @@ func (c *Client) acceptUpdate(cfg *conf.Conf, data []byte, revision uint64) (*co
 	}
 	c.catalog.Store(&catalog{next, carrier, d})
 	c.trust.Publish(next.Trust)
-	if !c.opt.FixedEndpoint && !c.opt.KillSwitch && next.Peers[0].Endpoint == cfg.Peers[0].Endpoint {
+	if !c.opt.FixedEndpoint && !c.opt.KillSwitch && c.opt.AllowEndpoint == nil && next.Peers[0].Pub == c.hub.pub && next.Peers[0].Endpoint == cfg.Peers[0].Endpoint {
 		c.updatedPort.Store(uint32(next.Peers[0].EndpointPort))
 	}
 	return next, r.Revision, nil

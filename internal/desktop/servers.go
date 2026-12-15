@@ -120,6 +120,9 @@ func (p Profile) ApplyDirectory(raw []byte) (Profile, error) {
 		return p, err
 	}
 	defer s.Wipe()
+	if p.AutoNode {
+		c = c.RoutingBase(raw, c.Trust)
+	}
 	next, d, err := c.WithDirectory(raw, c.Trust)
 	if err != nil {
 		return p, err
@@ -135,12 +138,27 @@ func (p Profile) ApplyDirectory(raw []byte) (Profile, error) {
 	return updated.save(next, s)
 }
 
-func (s *Status) server(c *conf.Conf) {
+func (s *Status) server(c *conf.Conf) xlink.Directory {
 	d, err := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
 	if err != nil {
-		return
+		return xlink.Directory{}
 	}
 	if n, ok := d.Find(c.Peers[0].Pub); ok {
 		s.DisplayName, s.Country = n.DisplayName, n.Country
 	}
+	return d
+}
+
+func (p Profile) endpoints(c *conf.Conf) endpoints {
+	out := make(endpoints)
+	if !p.AutoNode || !c.Provider {
+		return out
+	}
+	d, err := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+	if err == nil && d.Serial != 0 {
+		for _, n := range d.Nodes {
+			out[n.Addr] = true
+		}
+	}
+	return out
 }
