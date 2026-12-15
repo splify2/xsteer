@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -85,8 +86,7 @@ func (d *benchTun) Write(b []byte) (int, error) {
 func (d *benchTun) schedule(ctx context.Context) {
 	defer close(d.q)
 	var next time.Time
-	var high uint32
-	var seen bool
+	high := make(map[uint32]uint32)
 	for {
 		p := d.l.ReadContext(ctx)
 		if p == nil {
@@ -96,18 +96,19 @@ func (d *benchTun) schedule(ctx context.Context) {
 		b := bytes.Clone(v.AsSlice())
 		v.Release()
 		p.DecRef()
-		// Единственный внутренний поток. Считаем повторы до потерь
+		// Считаем повторы каждого потока до потерь
 		// в TUN, включая повторы с изменившимися границами сегментов.
 		if d.sender && len(b) >= 40 && b[9] == 6 {
 			if payload := len(b) - 20 - int(b[32]>>4)*4; payload > 0 {
 				seq := binary.BigEndian.Uint32(b[24:])
-				if seen && int32(seq-high) < 0 {
+				ports := binary.BigEndian.Uint32(b[20:])
+				last, seen := high[ports]
+				if seen && int32(seq-last) < 0 {
 					d.repeat.Add(1)
 				}
-				if end := seq + uint32(payload); !seen || int32(end-high) > 0 {
-					high = end
+				if end := seq + uint32(payload); !seen || int32(end-last) > 0 {
+					high[ports] = end
 				}
-				seen = true
 			}
 		}
 		if d.link != nil {
@@ -168,6 +169,10 @@ func TestNative(t *testing.T) {
 		link = newBenchLink(t, !sender)
 	}
 	size := benchInt(t, "XS_BYTES", 200000000)
+	flows := benchInt(t, "XS_FLOWS", 1)
+	if flows < 1 || flows > 16 || size%flows != 0 {
+		t.Fatal("XS_FLOWS должен быть 1…16 и делить XS_BYTES")
+	}
 	if size == 0 {
 		t.Fatal("XS_BYTES должен быть положительным")
 	}
@@ -243,24 +248,32 @@ func TestNative(t *testing.T) {
 		if err := os.WriteFile(portFile, []byte(strconv.Itoa(port)), 0600); err != nil {
 			t.Fatal(err)
 		}
-		conn, err := ln.Accept()
-		if err != nil {
-			t.Fatal(err)
+		conns := make([]net.Conn, flows)
+		for i := range conns {
+			conn, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conns[i] = conn
 		}
-		defer conn.Close()
+		conn := conns[0]
 		if upload {
-			elapsed := benchReceive(t, conn, size)
+			elapsed := benchTransfer(t, conns, size, false)
 			if err := binary.Write(conn, binary.BigEndian, elapsed); err != nil {
 				t.Fatal(err)
 			}
 		} else {
-			benchSend(t, conn, size)
+			benchTransfer(t, conns, size, true)
 		}
 		// Запись в стек может завершиться задолго до получения хвоста
 		// на другом конце. Под -race и с потерями ждём подтверждения
 		// клиента, пока UDP-релей продолжает обслуживать оба направления.
 		conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 		if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "complete"), nil, 0600); err != nil {
 			t.Fatal(err)
 		}
 		stats := h.flows.Snapshot(time.Now(), &h.qstats)
@@ -310,21 +323,26 @@ func TestNative(t *testing.T) {
 		}
 	}
 	start := time.Now()
-	c, err := gonet.DialContextTCP(ctx, s, addr, ipv4.ProtocolNumber)
-	if err != nil {
-		t.Fatal(err)
+	conns := make([]net.Conn, flows)
+	for i := range conns {
+		conn, err := gonet.DialContextTCP(ctx, s, addr, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conns[i] = conn
 	}
-	defer c.Close()
+	c := conns[0]
 	var elapsed time.Duration
 	if upload {
-		benchSend(t, c, size)
+		benchTransfer(t, conns, size, true)
 		// Замер всегда делает получатель. Хаб возвращает длительность
 		// по внутреннему TCP, пока обе стороны туннеля ещё работают.
 		if err := binary.Read(c, binary.BigEndian, &elapsed); err != nil {
 			t.Fatal(err)
 		}
 	} else {
-		elapsed = benchReceive(t, c, size)
+		elapsed = benchTransfer(t, conns, size, false)
 	}
 	if d.echo != nil {
 		close(stop)
@@ -338,30 +356,41 @@ func TestNative(t *testing.T) {
 	if _, err := c.Write([]byte{1}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(250 * time.Millisecond)
-}
-
-func benchSend(t *testing.T, c net.Conn, size int) {
-	buf := make([]byte, 128<<10)
-	for total := 0; total < size; {
-		n, err := c.Write(buf[:min(len(buf), size-total)])
-		if err != nil {
+	// Дождаться приёма последнего байта и возможного повтора TCP.
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		_, err := os.Stat(filepath.Join(dir, "complete"))
+		if err == nil {
+			break
+		}
+		if !os.IsNotExist(err) || time.Now().After(deadline) {
 			t.Fatal(err)
 		}
-		total += n
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
-func benchReceive(t *testing.T, c net.Conn, size int) time.Duration {
+// Один интервал на все потоки, до последнего байта у получателя.
+func benchTransfer(t *testing.T, conns []net.Conn, size int, send bool) time.Duration {
 	begin := time.Now()
-	b := make([]byte, 128<<10)
-	for total := 0; total < size; {
-		n, err := c.Read(b)
-		if err != nil {
-			t.Fatal(err)
-		}
-		total += n
+	var wg sync.WaitGroup
+	for _, conn := range conns {
+		wg.Go(func() {
+			buf := make([]byte, 128<<10)
+			transfer := conn.Read
+			if send {
+				transfer = conn.Write
+			}
+			for remain := size / len(conns); remain > 0; {
+				n, err := transfer(buf[:min(remain, len(buf))])
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				remain -= n
+			}
+		})
 	}
+	wg.Wait()
 	return time.Since(begin)
 }
 

@@ -106,6 +106,12 @@ func TestUDPDelay(t *testing.T) {
 		})
 		return l
 	}
+	// Встречный и прямой трафик теряют пакеты независимо.
+	// Доля перестановки обгоняет фиксированную задержку линии.
+	reorder := benchInt(t, "XS_REORDER", 0)
+	if reorder > 100 {
+		t.Fatal("XS_REORDER должен быть в пределах 0…100")
+	}
 	upload := os.Getenv("XS_UPLOAD") == "1"
 	up, down := newLane(!upload), newLane(upload)
 	defer func() {
@@ -125,6 +131,13 @@ func TestUDPDelay(t *testing.T) {
 			data := b[off:min(len(b), off+sz)]
 			at, ok := l.link.schedule(now, len(data)+28)
 			if !ok {
+				continue
+			}
+			if reorder > 0 && l.link.rng.IntN(100) < reorder {
+				if _, err := c.WriteToUDPAddrPort(data, dest); err != nil {
+					fail(err)
+					return
+				}
 				continue
 			}
 			p := pool.Get().(*delayedPacket)

@@ -123,7 +123,7 @@ for mode in ${XS_MODES:-wg kernel quic tcp auto}; do
  case "$profile" in
  a|b|c)
   for n in ${XS_STREAMS:-1 4 udp}; do
-   for direction in up down; do
+   for direction in ${XS_DIRECTIONS:-up down}; do
     rev=""
     if [ "$direction" = down ]; then rev=-R; fi
     if [ "$n" = udp ]; then
