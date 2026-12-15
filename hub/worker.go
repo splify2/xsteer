@@ -648,7 +648,7 @@ func (w *worker) route(from *session, pt []byte) {
 		return
 	}
 	if from.out != nil {
-		class := w.h.classify(from.peer, pt, false)
+		class := w.h.flows.Observe(from.peer, pt, time.Now(), w.h.trafficRules(), false)
 		if to < 0 && class.Class == qos.Fast && w.h.opt.Conf.DSCP != 0 {
 			route.MarkDSCP(pt, w.h.opt.Conf.DSCP)
 		}

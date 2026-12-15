@@ -119,6 +119,18 @@ func (t *Table) nextID() uint32 {
 }
 
 func (t *Table) Observe(peer int, p []byte, now time.Time, rules []Rule, sequence bool) Decision {
+	return t.observe(peer, p, now, rules, sequence, false)
+}
+
+// ObserveSharedTCP применим только к параллельным соединениям XLD1
+// одного пира. Явное правило Bulk распределяет поток с самого начала.
+// Только эвристика, способная сработать в середине окна, оставляет поток
+// на пути Normal.
+func (t *Table) ObserveSharedTCP(peer int, p []byte, now time.Time, rules []Rule) Decision {
+	return t.observe(peer, p, now, rules, false, true)
+}
+
+func (t *Table) observe(peer int, p []byte, now time.Time, rules []Rule, sequence, explicit bool) Decision {
 	if len(p) < 28 || p[0]>>4 != 4 || p[6]&63 != 0 || p[7] != 0 || p[9] != 1 && p[9] != 6 && p[9] != 17 {
 		return Decision{}
 	}
@@ -193,6 +205,7 @@ func (t *Table) Observe(peer int, p []byte, now time.Time, rules []Rule, sequenc
 	for _, r := range rules {
 		if r.Protocol == k.proto && (r.Port == k.x || r.Port == k.y) {
 			class, f.class = r.Class, r.Class
+			sequence = sequence || explicit
 			break
 		}
 	}

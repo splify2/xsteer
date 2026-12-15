@@ -11,12 +11,12 @@ import (
 	"github.com/splify2/xsteer/wire"
 )
 
-func (h *Hub) classify(peer int, p []byte, sequence bool) qos.Decision {
+func (h *Hub) trafficRules() []qos.Rule {
 	rules := h.opt.Conf.Traffic
 	if policy, ok := h.opt.Policy.(interface{ TrafficRules() []qos.Rule }); ok {
 		rules = policy.TrafficRules()
 	}
-	return h.flows.Observe(peer, p, time.Now(), rules, sequence)
+	return rules
 }
 
 func (h *Hub) dispatch(d *session, p []byte) {
@@ -39,8 +39,13 @@ func (h *Hub) dispatch(d *session, p []byte) {
 	// между ними по потокам. Переход из Normal на чередование по пакетам
 	// посреди окна TCP обгоняет накопленный хвост и вызывает повторы.
 	// Явную настройку BulkPaths и разнородные пути сохраняем.
-	sequence := d.classes && paths.Len() > 1 && stripeBulk(p, limit, shared)
-	decision := h.classify(d.peer, p, sequence)
+	var decision qos.Decision
+	sequence := d.classes && paths.Len() > 1 && limit != 1
+	if sequence && hashTCP(p, limit, shared) {
+		decision = h.flows.ObserveSharedTCP(d.peer, p, time.Now(), h.trafficRules())
+	} else {
+		decision = h.flows.Observe(d.peer, p, time.Now(), h.trafficRules(), sequence)
+	}
 	d = paths.Select(decision, route.FlowHash(p), limit, now)
 	if d != nil && decision.Class == qos.Fast && d.packets != nil {
 		d.sender.priority()
@@ -56,8 +61,8 @@ func (h *Hub) dispatch(d *session, p []byte) {
 	}
 }
 
-func stripeBulk(ip []byte, limit int, shared bool) bool {
-	return limit != 1 && !(limit == 0 && shared && len(ip) >= 20 && ip[9] == 6)
+func hashTCP(ip []byte, limit int, shared bool) bool {
+	return limit == 0 && shared && len(ip) >= 20 && ip[9] == 6
 }
 
 func (h *Hub) transmit(ctx context.Context, s *session, nc net.Conn) {
