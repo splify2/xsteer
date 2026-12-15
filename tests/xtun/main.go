@@ -55,7 +55,8 @@ func main() {
 	c, cp := identity(provider.Device)
 	m, mp := identity(provider.Hub)
 	nodes, e := (xlink.Directory{Start: now, End: now + 3600, Nodes: []xlink.Node{
-		{Key: hp, Addr: netip.MustParseAddrPort("10.212.1.1:4455"), Modes: 1},
+		// Хаб слушает и TCP, и QUIC. После первого отчёта xlink использует эту маску.
+		{Key: hp, Addr: netip.MustParseAddrPort("10.212.1.1:4455"), Modes: 3},
 		{Key: mp, Addr: netip.MustParseAddrPort("10.212.1.2:4455"), Modes: 1},
 	}}).Sign(key)
 	check(e)
