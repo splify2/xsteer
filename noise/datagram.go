@@ -21,10 +21,11 @@ type DatagramConn interface {
 // У каждого направления один владелец. Потоковые ключи не применяются
 // к датаграммам даже на первом пакете.
 type Datagrams struct {
-	ch             Channel
-	service        byte
-	tx, rx         *Keys
-	seq, top, seen uint64
+	ch      Channel
+	service byte
+	tx, rx  *Keys
+	seq     uint64
+	replay  replayWindow
 }
 
 func (d *Datagrams) Close() { d.tx.Close(); d.rx.Close() }
@@ -74,7 +75,7 @@ func (d *Datagrams) Open(b []byte) ([]byte, error) {
 		return nil, ErrChannel
 	}
 	n := binary.BigEndian.Uint64(b)
-	if n == 0 || n <= d.top && (d.top-n >= 64 || d.seen&(1<<(d.top-n)) != 0) {
+	if !d.replay.check(n) {
 		return nil, ErrAuth
 	}
 	plain, e := d.rx.Open(b[8:], b[:8], n)
@@ -85,10 +86,6 @@ func (d *Datagrams) Open(b []byte) ([]byte, error) {
 	if e != nil || f.Op != 1 || f.ID != 0 {
 		return nil, ErrChannel
 	}
-	if n > d.top {
-		d.seen <<= n - d.top
-		d.top = n
-	}
-	d.seen |= 1 << (d.top - n)
+	d.replay.commit(n)
 	return p, nil
 }

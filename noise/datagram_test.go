@@ -2,8 +2,10 @@ package noise
 
 import (
 	"bytes"
-	"github.com/splify2/xsteer/provider"
 	"testing"
+
+	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/wire"
 )
 
 func TestDatagramWindow(t *testing.T) {
@@ -15,7 +17,7 @@ func TestDatagramWindow(t *testing.T) {
 	}
 	defer d.Close()
 	var p [][]byte
-	for i := 0; i < 70; i++ {
+	for i := 0; i < datagramWindow+6; i++ {
 		b, e := d.Seal([]byte{byte(i)})
 		if e != nil {
 			t.Fatal(e)
@@ -27,9 +29,9 @@ func TestDatagramWindow(t *testing.T) {
 	if _, e = d.Open(bad); e == nil {
 		t.Fatal("принята подмена")
 	}
-	for _, i := range []int{66, 65, 68, 67, 69, 6} {
+	for _, i := range []int{66, 65, 68, 67, datagramWindow + 5, 6} {
 		v, e := d.Open(bytes.Clone(p[i]))
-		if e != nil || len(v) != 1 || int(v[0]) != i {
+		if e != nil || len(v) != 1 || v[0] != byte(i) {
 			t.Fatalf("не принят %d", i)
 		}
 		if _, e = d.Open(p[i]); e == nil {
@@ -38,5 +40,44 @@ func TestDatagramWindow(t *testing.T) {
 	}
 	if _, e = d.Open(p[5]); e == nil {
 		t.Fatal("слишком старый номер")
+	}
+}
+
+func TestReplayWordBoundaries(t *testing.T) {
+	var w replayWindow
+	for n := uint64(1); n < 4*datagramWindow; n++ {
+		if !w.check(n) {
+			t.Fatal(n)
+		}
+		w.commit(n)
+		if w.check(n) || w.check(0) || n > datagramWindow && w.check(n-datagramWindow+1) {
+			t.Fatal(n)
+		}
+	}
+	top := ^uint64(0)
+	w.commit(top)
+	if w.check(top) || !w.check(top-datagramWindow+1) || w.check(top-datagramWindow) {
+		t.Fatal("перенос окна")
+	}
+	w.commit(top - datagramWindow + 1)
+	if w.check(top - datagramWindow + 1) {
+		t.Fatal("повтор на границе")
+	}
+}
+
+func TestStreamReplayAtNextOffset(t *testing.T) {
+	tx, rx := keysPair(t)
+	var buf bytes.Buffer
+	s := NewSession(wire.NewStream(&buf), tx, rx, Channel{Mask: provider.Tun, Until: ^uint64(0)})
+	defer s.Close()
+	if e := s.Write(1, 0, []byte{1, 2, 3}); e != nil {
+		t.Fatal(e)
+	}
+	buf.Write(bytes.Clone(buf.Bytes()))
+	if _, _, e := s.Read(); e != nil {
+		t.Fatal(e)
+	}
+	if _, _, e := s.Read(); e != ErrAuth {
+		t.Fatalf("повтор принят: %v", e)
 	}
 }
