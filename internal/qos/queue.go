@@ -19,6 +19,8 @@ type Packet struct {
 	Class      Class
 	ACK        bool
 	transition bool
+	budget     *byteQueue
+	Datagram   bool
 	at         time.Time
 }
 
@@ -26,14 +28,21 @@ type Packet struct {
 func (p *Packet) Record() ([]byte, int) { return p.buf[:], p.n }
 
 func (p *Packet) Data() []byte { return p.buf[wire.HdrRoom : wire.HdrRoom+p.n] }
-func (p *Packet) Release()     { pool.Put(p) }
+func (p *Packet) Release() {
+	if p.budget != nil {
+		p.budget.release(int64(p.n))
+		p.budget = nil
+	}
+	pool.Put(p)
+}
 
 var pool = sync.Pool{New: func() any { return new(Packet) }}
 
 type Queue struct {
 	lanes            [3]chan *Packet
 	acks             chan *Packet
-	aqm              sojourn
+	aqm              [3]sojourn
+	bytes            [3]*byteQueue
 	urgent, ordinary int
 	pending          *Packet
 	firstBulk        *Packet
@@ -68,6 +77,7 @@ func (q *Queue) push(single context.Context, b []byte, d Decision) bool {
 	}
 	p := pool.Get().(*Packet)
 	p.Class = d.Class
+	p.Datagram = false
 	p.transition = d.transition
 	p.ACK = d.Class == Fast && PureACK(b)
 	lane := q.lanes[d.Class]
@@ -84,6 +94,13 @@ func (q *Queue) push(single context.Context, b []byte, d Decision) bool {
 		pos = 9
 	}
 	p.n = pos + copy(buf[pos:], b)
+	if budget := q.bytes[d.Class]; budget != nil {
+		if !budget.admit(p, single, len(b) >= 20 && b[9] == 6) {
+			p.Release()
+			return false
+		}
+		p.budget = budget
+	}
 	select {
 	case lane <- p:
 		return true
@@ -227,7 +244,8 @@ func (q *Queue) Run(ctx context.Context, c *Counters, send func(*Packet) error, 
 			ttl = 40 * time.Millisecond
 		}
 		if p.Class == Fast && start.Sub(p.at) > ttl ||
-			p.Class == Bulk && q.aqm.reject(p, start, len(q.lanes[Bulk])) {
+			(p.Class == Bulk || p.budget != nil) && q.aqm[p.Class].reject(p, start, len(q.lanes[p.Class])) ||
+			p.budget != nil && !p.TCP() && p.Data()[0] != Ordered && start.Sub(p.at) > 100*time.Millisecond {
 			p.Release()
 			drop()
 			continue
@@ -235,7 +253,11 @@ func (q *Queue) Run(ctx context.Context, c *Counters, send func(*Packet) error, 
 		e := send(p)
 		end := time.Now()
 		c.Measure(Write, start, end)
-		c.Measure(Stream, p.at, end)
+		if p.Datagram {
+			c.Measure(Datagram, p.at, end)
+		} else {
+			c.Measure(Stream, p.at, end)
+		}
 		p.Release()
 		burst.Yield()
 		if e != nil {
@@ -245,7 +267,7 @@ func (q *Queue) Run(ctx context.Context, c *Counters, send func(*Packet) error, 
 	return ctx.Err()
 }
 
-// Обычный TCP передаём потоком. Fast обрабатывается отдельно до сборки пачки.
+// Нумерованные 07 проверяются отдельно до сборки пачки.
 func (p *Packet) TCP() bool {
 	b := p.Data()
 	return len(b) >= 20 && b[0]>>4 == 4 && b[9] == 6

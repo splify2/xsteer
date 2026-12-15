@@ -15,6 +15,7 @@ func TestXlosslessVectors(t *testing.T) {
 	var vectors []struct {
 		Name  string
 		Rules []string
+		Queue *queueVector
 		Steps []struct {
 			MS, Count, Interval int64
 			IPv4, Packet, Flow  string
@@ -30,6 +31,9 @@ func TestXlosslessVectors(t *testing.T) {
 	}
 	for _, v := range vectors {
 		t.Run(v.Name, func(t *testing.T) {
+			if v.Queue != nil {
+				v.Queue.check(t)
+			}
 			var table Table
 			var rules []Rule
 			for _, s := range v.Rules {
