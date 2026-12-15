@@ -784,10 +784,13 @@ func TestMTUИзПроводаЗажатПотолком(t *testing.T) {
 type feedDev struct {
 	pkt   []byte
 	reads atomic.Int64
+	ready chan struct{}
 }
 
 func (d *feedDev) Read(p []byte) (int, error) {
-	d.reads.Add(1)
+	if d.reads.Add(1) == 100 {
+		close(d.ready)
+	}
 	return copy(p, d.pkt), nil
 }
 func (d *feedDev) WaitRead(time.Duration) (bool, error) { return true, nil }
@@ -827,7 +830,7 @@ func TestПоляСессииЧитаютсяСоСвоимЗамком(t *testi
 	st := newStand(t)
 	// Устройство, отдающее пакеты второму пиру: их получателем будет st.dst, а его поля правит
 	// вторая горутина. Своё устройство и у хаба — по нему обслуживание MTU трогает настройку.
-	dev := &feedDev{pkt: udpPkt(ip4(10, 0, 0, 3), 100)}
+	dev := &feedDev{ready: make(chan struct{}), pkt: udpPkt(ip4(10, 0, 0, 3), 100)}
 	st.w.dev = dev
 	st.h.dev = []tun.Device{dev}
 
@@ -852,6 +855,13 @@ func TestПоляСессииЧитаютсяСоСвоимЗамком(t *testi
 			wire.MTUBuild(mtuFrame, wire.MTUFloor+i%200)
 			w2.onCtl(st.dst, mtuFrame)
 			w2.onCtl(st.dst, lossFrame[:ln])
+		}
+		// На одном ядре onCtl может закончить до запуска tunLoop.
+		// Дожидаемся проверяемых чтений перед отменой, сохраняя
+		// независимость читателя и писателя во время самой проверки.
+		select {
+		case <-dev.ready:
+		case <-time.After(time.Second):
 		}
 	}()
 	wg.Wait()
