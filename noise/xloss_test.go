@@ -115,8 +115,13 @@ func TestXLossPath(t *testing.T) {
 				return nil
 			}, func() { t.Fatal("сброс") })
 		}
+		send(0, false)
+		if !p.Available() || len(w.data) != 0 {
+			t.Fatal("поток не должен блокировать DATAGRAM или расходовать номер")
+		}
+		p.path.measured.Store(11)
 		send(0, true)
-		if len(w.data) != 1 || len(w.data[0]) != 1232 {
+		if len(w.data) != 1 || len(w.data[0]) != 1241 {
 			t.Fatal(len(w.data))
 		}
 		delivered := 0
@@ -131,13 +136,11 @@ func TestXLossPath(t *testing.T) {
 		}
 		w.data = nil
 		if class == qos.Bulk {
-			p.path.measured.Store(11)
 			send(1, true) // 1250 не влезает, 1241 проходит
 			if len(w.data) != 1 || len(w.data[0]) != 1241 {
 				t.Fatal(w.data)
 			}
 			w.data = nil
-			p.path.measured.Store(0)
 		}
 		w.limit = 1200
 		send(0, false)
@@ -218,7 +221,104 @@ func TestXLossSeedBulk(t *testing.T) {
 		t.Fatal("нет группы 15+3")
 	}
 	p.path.measured.Store(1)
-	if !p.sendData(pkt, b) || len(w.data[18]) != 1232 || !p.path.initialUntil.IsZero() {
+	if p.sendData(pkt, b) || len(w.data) != 18 || !p.path.initialUntil.IsZero() {
 		t.Fatal("не учтена собственная оценка")
+	}
+}
+
+type sampledWire struct {
+	*packetWire
+	loss uint32
+}
+
+func (w *sampledWire) BulkLoss() uint32 { return w.loss }
+
+func TestXLossSparseSeed(t *testing.T) {
+	p := testWide(t, &packetWire{})
+	other := testWide(t, &packetWire{})
+	other.nc = &sampledWire{packetWire: other.nc.(*packetWire)}
+	p.path.peerIP = netip.MustParseAddr("192.0.2.1")
+	other.path.peerIP = p.path.peerIP
+	other.path.measured.Store(11)
+	p.SeedBulk(other)
+	if p.bulkLoss() != 0 {
+		t.Fatal("одного старого эха недостаточно")
+	}
+	other.Loss.Store(5)
+	p.SeedBulk(other)
+	if p.bulkLoss() != 3 {
+		t.Fatal("нет защиты по двум измерениям соседа")
+	}
+}
+
+func TestXLossCleanUDP(t *testing.T) {
+	w := &packetWire{limit: 1232}
+	p := testWide(t, w)
+	b := make([]byte, 1200)
+	b[0], b[9] = 0x45, 17
+	binary.BigEndian.PutUint16(b[2:], 1200)
+	if !p.sendData(&qos.Packet{Class: qos.Normal}, b) || len(w.data) != 1 || len(w.data[0]) != 1232 {
+		t.Fatal("обычный UDP потерял DATAGRAM")
+	}
+}
+
+func TestXLossAdaptiveBatch(t *testing.T) {
+	for _, class := range []qos.Class{qos.Normal, qos.Bulk} {
+		w := &sampledWire{packetWire: &packetWire{limit: 1250}}
+		p := testWide(t, w.packetWire)
+		p.nc = w
+		p.Loss.Store(50) // xlink включает также обратное направление
+		p.path.measured.Store(31)
+		q := p.Queue()
+		scratch := make([]byte, wire.HdrRoom+wire.MaxRecord)
+		ip := make([]byte, 1200)
+		ip[0], ip[9] = 0x45, 6
+		binary.BigEndian.PutUint16(ip[2:], uint16(len(ip)))
+		send := func(n int, datagram bool) {
+			t.Helper()
+			for i := range n {
+				ip[4] = byte(i)
+				if !q.Push(ip, qos.Decision{Class: class, Flow: 1}) {
+					t.Fatal("нет места в очереди")
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			q.Run(ctx, p.counters, func(pkt *qos.Packet) error {
+				cancel()
+				row, size, count, payload := p.Record(q, pkt, scratch, true)
+				if pkt.Datagram != datagram || count != n || payload != n*len(ip) {
+					t.Fatal(class, pkt.Datagram, count, payload)
+				}
+				if !datagram {
+					i := 0
+					if !wire.BatchIter(row[wire.HdrRoom:wire.HdrRoom+size], func(b []byte) {
+						if b[4] != byte(i) {
+							t.Fatal("нарушен порядок")
+						}
+						i++
+					}) || i != n {
+						t.Fatal("нет пачки потока")
+					}
+				}
+				return nil
+			}, func() { t.Fatal("сброс") })
+		}
+		send(6, false)
+		w.loss = 3
+		send(1, true)
+		w.loss = 0
+		for range 7 {
+			send(1, true)
+		}
+		send(6, false)
+		if len(w.data) != 11 || !p.Available() || !p.path.bulk.Idle() {
+			t.Fatal("не завершена группа 8+3")
+		}
+		for i, data := range w.data {
+			if binary.BigEndian.Uint64(data) != uint64(i+1) {
+				t.Fatal("разрыв номеров")
+			}
+		}
 	}
 }

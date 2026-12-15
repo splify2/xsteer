@@ -58,6 +58,11 @@ func (p *TunPackets) Queue() *qos.Queue {
 		return qos.NewQueue()
 	}
 	if c, ok := p.nc.(interface{ DatagramBDP() int64 }); ok {
+		if p.Wide() {
+			return qos.NewAdaptiveQueue(c.DatagramBDP, func() bool {
+				return !p.Available() || p.localLoss() < 3
+			})
+		}
 		return qos.NewDatagramQueue(c.DatagramBDP, p.Wide())
 	}
 	return qos.NewDatagramQueue(func() int64 { return 0 }, p.Wide())
@@ -86,10 +91,39 @@ func (p *TunPackets) SeedBulk(other *TunPackets) {
 	if other == p || !p.SharedPath(other) || !other.Available() {
 		return
 	}
-	local, ok := other.nc.(interface{ BulkLoss() uint32 })
-	if other.path.measured.Load() >= 4 || other.Loss.Load() >= 3 || ok && local.BulkLoss() >= 3 {
+	// До старта загрузки у Fast может не набраться трёх раздельных
+	// событий за секунду. Для старта на соседнем соединении принимаем
+	// также совпадение пропусков в эхо и потерь по xlink.
+	if other.localLoss() >= 3 || other.path.measured.Load() >= 4 && other.Loss.Load() >= 3 {
 		p.path.initialUntil = time.Now().Add(3 * time.Second)
 	}
+}
+
+// В QUIC решение о переходе принимает отправитель по исходам именно
+// этого направления. В xlink попадают также потери обратного канала,
+// а эхо редких проб может долго хранить прежнюю оценку.
+func (p *TunPackets) localLoss() uint32 {
+	if c, ok := p.nc.(interface{ BulkLoss() uint32 }); ok {
+		return c.BulkLoss()
+	}
+	// У носителя без счётчика событий остаются отчёты получателя.
+	return max(1, p.path.measured.Load()) - 1
+}
+
+func (p *TunPackets) bulkLoss() uint32 {
+	loss := p.localLoss()
+	measured := p.path.measured.Load()
+	if measured != 0 {
+		p.path.initialUntil = time.Time{}
+	} else if !p.path.initialUntil.IsZero() && time.Now().Before(p.path.initialUntil) {
+		loss = max(loss, 3)
+	}
+	// При перестановке QUIC объявляет потерянными и поздние пакеты.
+	// Для размера группы точнее пропуски на стороне получателя.
+	if loss >= 3 && measured >= 4 {
+		return measured - 1
+	}
+	return loss
 }
 
 // Единственный писатель Normal/Bulk не удерживает sendMu при ожидании
@@ -106,7 +140,7 @@ func (p *TunPackets) Record(q *qos.Queue, pkt *qos.Packet, scratch []byte, batch
 	if p.sendData(pkt, pkt.Data()) {
 		return nil, 0, 1, len(pkt.Data())
 	}
-	return q.StreamRecord(pkt, scratch, batch && (p == nil || !p.Wide() && (pkt.Class == qos.Bulk || pkt.TCP()) || p.path.blocked.Load()))
+	return q.StreamRecord(pkt, scratch, batch && (p == nil || pkt.Class == qos.Bulk || pkt.TCP() || p.path.blocked.Load()))
 }
 
 func (p *TunPackets) sendData(pkt *qos.Packet, b []byte) bool {
@@ -120,10 +154,21 @@ func (p *TunPackets) sendData(pkt *qos.Packet, b []byte) bool {
 		!ordered && !ackBatch && (len(b) > p.MTU() || wire.FrameKind(b) != wire.KindIPv4) {
 		return false
 	}
-	conn := p.nc.(DatagramConn)
 	if path, ok := p.nc.(interface{ DatagramACK(bool) }); ok && p.Wide() {
 		path.DatagramACK(pkt.ACK)
 	}
+	bulk := p.Wide() && (pkt.Class == qos.Bulk || pkt.Class == qos.Normal && pkt.TCP())
+	var loss uint32
+	if bulk {
+		loss = p.bulkLoss()
+		// В чистом режиме обычный поток объединяет до восьми IP за
+		// одну запись. Не расходуем номер DATAGRAM, не блокируем Fast.
+		// При возврате на поток сначала заканчиваем начатую группу.
+		if loss < 3 && p.path.bulk.Idle() {
+			return false
+		}
+	}
+	conn := p.nc.(DatagramConn)
 	send := func(data []byte) bool {
 		sealed, err := p.seal(p.path.buf[:], data)
 		if err != nil || conn.SendDatagram(sealed) != nil {
@@ -138,31 +183,10 @@ func (p *TunPackets) sendData(pkt *qos.Packet, b []byte) bool {
 	var sent bool
 	// Защищаем также сегменты TCP до срабатывания
 	// классификатора (2,5 с). Сам класс и очередь остаются Normal.
-	if p.Wide() && (pkt.Class == qos.Bulk || pkt.Class == qos.Normal && pkt.TCP()) {
-		loss := p.path.measured.Load()
-		if loss != 0 {
-			loss--
-			p.path.initialUntil = time.Time{}
-		} else if !p.path.initialUntil.IsZero() && time.Now().Before(p.path.initialUntil) {
-			loss = 3
-		}
-		if c, ok := p.nc.(interface{ BulkLoss() uint32 }); ok {
-			// До первого длинного замера приёмника уже может быть
-			// доступна обратная связь по коротким пробам QUIC.
-			if raw := c.BulkLoss(); loss < 3 && raw >= 3 {
-				loss = min(raw, 30)
-			}
-		}
-		if loss < 3 && p.Loss.Load() >= 3 {
-			loss = min(30, p.Loss.Load())
-		}
-		if loss == 0 && p.path.bulk.Idle() {
+	if bulk {
+		sent = p.path.bulk.Send(b, loss, send)
+		if !sent && ordered {
 			sent = send(b)
-		} else {
-			sent = p.path.bulk.Send(b, loss, send)
-			if !sent && ordered {
-				sent = send(b)
-			}
 		}
 	} else {
 		sent = send(b)

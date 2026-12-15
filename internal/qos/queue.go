@@ -44,6 +44,7 @@ type Queue struct {
 	acks             chan *Packet
 	aqm              [3]sojourn
 	bytes            [3]*byteQueue
+	streamTCP        func() bool
 	urgent, ordinary int
 	pending          *Packet
 	firstBulk        *Packet
@@ -96,8 +97,9 @@ func (q *Queue) push(single context.Context, b []byte, d Decision) bool {
 		pos = 9
 	}
 	p.n = pos + copy(buf[pos:], b)
-	if budget := q.bytes[d.Class]; budget != nil {
-		if !budget.admit(p, single, len(b) >= 20 && b[9] == 6) {
+	tcp := len(b) >= 20 && b[9] == 6
+	if budget := q.bytes[d.Class]; budget != nil && !(tcp && q.streamTCP != nil && q.streamTCP()) {
+		if !budget.admit(p, single, tcp) {
 			p.Release()
 			return false
 		}

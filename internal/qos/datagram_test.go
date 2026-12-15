@@ -21,6 +21,34 @@ type queueVector struct {
 	}
 }
 
+func TestAdaptiveQueue(t *testing.T) {
+	clean := true
+	q := NewAdaptiveQueue(func() int64 { return 0 }, func() bool { return clean })
+	ip := packet(1200, 6, false)
+	for _, k := range []Class{Normal, Bulk} {
+		for i, stream := range []bool{true, false, true} {
+			clean = stream
+			ip[4] = byte(i)
+			if !q.Push(ip, Decision{Class: k}) {
+				t.Fatal("отказ очереди")
+			}
+		}
+		if got := q.bytes[k].used.Load(); got != int64(len(ip)) {
+			t.Fatal("бюджет", got)
+		}
+		for i := range 3 {
+			p := q.pop(t.Context())
+			if p.Data()[4] != byte(i) || (p.budget != nil) != (i == 1) {
+				t.Fatal("смена режима изменила очередь")
+			}
+			p.Release()
+		}
+		if q.bytes[k].used.Load() != 0 {
+			t.Fatal("утечка бюджета")
+		}
+	}
+}
+
 func (v *queueVector) check(t *testing.T) {
 	t.Helper()
 	d := Decision{Class: Normal}

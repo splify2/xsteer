@@ -89,3 +89,13 @@ func NewDatagramQueue(bdp func() int64, wide bool) *Queue {
 	}
 	return q
 }
+
+// Один FIFO сохраняет порядок при смене носителя. На чистом пути
+// для TCP действует обратное давление потока. Падение оценки BDP
+// при ProbeRTT не должно приводить к сбросу целой серии сегментов.
+// Уже учтённые пакеты возвращают свой бюджет независимо от режима.
+func NewAdaptiveQueue(bdp func() int64, streamTCP func() bool) *Queue {
+	q := NewDatagramQueue(bdp, true)
+	q.streamTCP = streamTCP
+	return q
+}

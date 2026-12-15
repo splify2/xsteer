@@ -18,11 +18,11 @@ func (c *conn) DatagramACK(ack bool) {
 	}
 }
 func (c *conn) BulkLoss() uint32 {
-	loss := c.loss.Load()
-	if loss < 3 && monotime.Now() < monotime.Time(c.bulkUntil.Load()) {
-		return 3
+	until := monotime.Time(c.bulkUntil.Load())
+	if until.IsZero() || monotime.Now() >= until {
+		return 0
 	}
-	return loss
+	return max(3, c.loss.Load())
 }
 
 func (c *conn) DatagramBDP() int64 { return c.bdp.Load() }
@@ -33,6 +33,7 @@ func (c *conn) SetDatagramLoss(loss uint32) { c.pathLoss.Store(loss) }
 
 type deliveryModel struct {
 	window, sent         cc.ByteCount
+	congested            bool
 	round, early, normal monotime.Time
 	low, previous        time.Duration
 	start, last          monotime.Time
@@ -72,8 +73,11 @@ func (m *deliveryModel) observeRTT(at monotime.Time, rtt time.Duration) {
 	// короткие наблюдения, пока обычная задержка всё ещё встречается.
 	if rtt >= m.base*3/4 {
 		m.normal = at
-	} else if at.Sub(m.normal) < 3*time.Second {
-		return
+	} else {
+		m.early = at
+		if at.Sub(m.normal) < 3*time.Second {
+			return
+		}
 	}
 	m.last = at
 	m.previous = rtt
@@ -88,6 +92,11 @@ func (m *deliveryModel) observeRTT(at monotime.Time, rtt time.Duration) {
 		m.count = 0
 	}
 }
+
+func (m *deliveryModel) reordered(at monotime.Time) bool {
+	return !m.early.IsZero() && at.Sub(m.early) < 3*time.Second
+}
+
 func (m *deliveryModel) baseRTT(minimum time.Duration) time.Duration {
 	if m.base > 0 {
 		return m.base
@@ -106,20 +115,18 @@ func (m *deliveryModel) tolerate(s lossSample, permille uint32, burst int) bool 
 // Если подтверждение обогнало обычный путь, порог в три номера
 // может записать в потери весь ещё летящий пакетный поезд. Сравниваем
 // этот сигнал с реальными пропусками, измеренными приёмником.
-func (m *deliveryModel) adjust(now monotime.Time, rtt time.Duration, prior cc.ByteCount, raw, measured uint32) {
+func (m *deliveryModel) adjust(now monotime.Time, rtt time.Duration, prior cc.ByteCount, high bool, measured uint32) {
 	base := m.base
 	if base < 5*time.Millisecond || base > time.Second {
 		return
 	}
-	if rtt < base*3/4 {
-		m.early = now
-	}
-	reordered := !m.early.IsZero() && now.Sub(m.early) < 3*time.Second
+	reordered := m.reordered(now)
 	if m.window == 0 {
-		if !reordered || raw < 40 || measured > 100 {
+		if !reordered || !high || measured > 100 {
 			return
 		}
 		m.window = max(96000, prior)
+		m.congested = false
 		m.round, m.low, m.sent = now, 0, 0
 		return
 	}
@@ -130,15 +137,22 @@ func (m *deliveryModel) adjust(now monotime.Time, rtt time.Duration, prior cc.By
 	if elapsed < base {
 		return
 	}
-	if !reordered && raw < 40 || elapsed > max(5*base, time.Second) || measured > 180 {
+	if !reordered && !high || elapsed > max(5*base, time.Second) || measured > 180 {
 		m.window = 0
 		return
 	}
 	switch {
 	case measured > 100 || m.low > base+5*time.Millisecond:
+		m.congested = true
 		m.window = max(24000, m.window*7/8)
 	case m.sent >= m.window*3/4 && m.low > 0 && m.low < base+2*time.Millisecond:
-		m.window = min(8<<20, m.window+max(4000, m.window/6))
+		// После первого перегруза прибавка 1/6 за RTT сразу отыгрывала
+		// снижение на 1/8. Оставим очереди несколько RTT на разгрузку.
+		step := m.window / 6
+		if m.congested {
+			step = m.window / 24
+		}
+		m.window = min(8<<20, m.window+max(4000, step))
 	}
 	m.round, m.low, m.sent = now, 0, 0
 }

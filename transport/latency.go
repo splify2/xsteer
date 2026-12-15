@@ -92,11 +92,13 @@ func (s *delaySender) OnPacketSent(at monotime.Time, prior cc.ByteCount, n cc.Pa
 	}
 	// Запас для очереди уже учтён в limit. Удлинение интервала
 	// сверх MinRTT второй раз ограничивало скорость на чистом пути.
-	gap := time.Duration(int64(b) * int64(s.model.baseRTT(s.rtt.MinRTT())) / int64(s.guard.limit))
+	base := s.rtt.MinRTT()
 	credit := 2500 * time.Microsecond
-	if s.path != nil && s.path.wide.Load() {
+	if s.guard.tight {
+		base = s.model.baseRTT(base)
 		credit = time.Millisecond
 	}
+	gap := time.Duration(int64(b) * int64(base) / int64(s.guard.limit))
 	s.paced = max(s.paced, at.Add(-credit)).Add(gap)
 }
 func (s *delaySender) HasPacingBudget(now monotime.Time) bool {
@@ -124,21 +126,32 @@ func (s *delaySender) OnPacketAcked(n cc.PacketNumber, b, prior cc.ByteCount, at
 			return
 		}
 		base, rtt := s.rtt.MinRTT(), s.rtt.LatestRTT()
+		protected := false
 		if s.path != nil {
 			if s.path.wide.Load() {
 				s.model.observeRTT(at, rtt)
-				if s.adaptive {
-					s.model.adjust(at, rtt, prior, s.loss.Load(), s.path.pathLoss.Load())
+				protected = at < monotime.Time(s.path.bulkUntil.Load())
+				if protected && s.adaptive {
+					high := s.loss.Load() >= 40 || s.sample.highLoss()
+					s.model.adjust(at, rtt, prior, high, s.path.pathLoss.Load())
+				} else {
+					s.model.window = 0
 				}
-				base = s.model.baseRTT(base)
+				if protected {
+					base = s.model.baseRTT(base)
+				}
 			}
 			s.model.ack(at, b, base, &s.path.bdp)
 		}
-		if s.path != nil && s.path.wide.Load() {
+		if protected != s.guard.tight {
+			// Старый предел рассчитан для другого темпа и базы RTT.
+			s.guard = flightGuard{tight: protected}
+		}
+		if protected {
 			// Если обратно идут почти одни ACK, их RTT измеряет
 			// в основном очередь прямого пути. Не зажимаем ACK.
 			if s.path.ackRun.Load() >= 16 || s.large.IsZero() || at.Sub(s.large) > max(4*base, 250*time.Millisecond) {
-				s.guard = flightGuard{}
+				s.guard = flightGuard{tight: true}
 				if s.adaptive && s.model.base >= 5*time.Millisecond && s.model.base <= time.Second && s.loss.Load() >= 3 && s.path.ackRun.Load() >= 16 {
 					// Кумулятивные ACK уже ограничены скоростью
 					// получения данных. На обратном пути держим
@@ -152,8 +165,7 @@ func (s *delaySender) OnPacketAcked(n cc.PacketNumber, b, prior cc.ByteCount, at
 				rtt = (smooth + rtt) / 2
 			}
 		}
-		if rtt >= base {
-			s.guard.tight = s.path != nil && s.path.wide.Load()
+		if !protected || rtt >= base {
 			s.guard.ack(at, base, rtt, b, prior)
 		}
 	}
@@ -177,7 +189,7 @@ func (g *flightGuard) ack(now monotime.Time, base, rtt time.Duration, b, prior c
 	// до появления непрерывной серии. Одной паузы для сброса мало.
 	if !g.last.IsZero() && now.Sub(g.last) >= max(10*time.Millisecond, base/2) {
 		if !g.pause.IsZero() && now.Sub(g.pause) <= 2*base {
-			*g = flightGuard{start: now, last: now, pause: now, lowest: rtt}
+			*g = flightGuard{tight: g.tight, start: now, last: now, pause: now, lowest: rtt}
 			return
 		}
 		g.pause = now
@@ -185,7 +197,7 @@ func (g *flightGuard) ack(now monotime.Time, base, rtt time.Duration, b, prior c
 	g.last = now
 	elapsed := now.Sub(g.start)
 	if g.start.IsZero() || elapsed > max(4*base, 500*time.Millisecond) {
-		*g = flightGuard{start: now, last: now, lowest: rtt}
+		*g = flightGuard{tight: g.tight, start: now, last: now, lowest: rtt}
 		return
 	}
 	// В установившемся режиме отсчёт на границе принадлежит
@@ -222,7 +234,14 @@ func (g *flightGuard) ack(now monotime.Time, base, rtt time.Duration, b, prior c
 			if g.limit == 0 {
 				g.limit = g.peak
 			}
-			g.limit = max(floor, g.limit*7/8, min(g.limit, target))
+			// На разгоне с FEC первая очередь может занимать половину
+			// RTT. При ограничении шага 1/8 она сохранялась ещё
+			// несколько оборотов. Цель по-прежнему задаёт минимум RTT.
+			lower := g.limit * 7 / 8
+			if g.tight {
+				lower = g.limit * 3 / 4
+			}
+			g.limit = max(floor, lower, min(g.limit, target))
 		case g.limit != 0 && extra < low && g.peak >= g.limit*9/10:
 			g.limit += step
 		}
@@ -232,24 +251,25 @@ func (g *flightGuard) ack(now monotime.Time, base, rtt time.Duration, b, prior c
 
 // В используемом quic-go статистику PacketsLost увеличивает встроенный
 // Cubic. При внешнем CC берём события 1-RTT прямо из его обратной связи.
-// Оценка служит только выбору FEC, на решение xlink не влияет.
+// Нужны и доля пропущенных номеров, и частота независимых событий.
+// У xlink отдельные счётчики за весь срок соединения.
 type lossSample struct {
-	at          monotime.Time
-	acked, lost int
+	at, lastEvent monotime.Time
+	events        int
+	acked, lost   int
 }
 
 func (s *delaySender) OnCongestionEventEx(prior cc.ByteCount, at monotime.Time, acks []cc.AckedPacketInfo, lost []cc.LostPacketInfo) {
 	if s.enabled.Load() {
-		s.sample.update(at, len(acks), len(lost), s.loss)
+		protect := s.sample.update(at, len(acks), len(lost), s.loss)
 		if len(lost) > 0 && s.path != nil && s.path.wide.Load() {
-			// До публикации секундной оценки потеря на разгоне
-			// уже способна обрушить окно внутреннего TCP.
-			total := s.sample.acked + s.sample.lost
-			if s.loss.Load() >= 3 || total >= 32 && 1000*s.sample.lost >= 3*total {
+			// Опережающий ACK может объявить потерянными сразу
+			// несколько десятков номеров. Не ждём секундного отчёта.
+			if protect || s.sample.highLoss() && s.model.reordered(at) {
 				s.path.bulkUntil.Store(int64(at.Add(3 * time.Second)))
 			}
 		}
-		if s.adaptive && s.path != nil && s.path.wide.Load() && len(lost) > 0 && s.model.tolerate(s.sample, s.loss.Load(), len(lost)) {
+		if len(lost) > 0 && s.adaptive && s.path != nil && at < monotime.Time(s.path.bulkUntil.Load()) && s.model.tolerate(s.sample, s.loss.Load(), len(lost)) {
 			// Отменяем только реакцию BBR на одиночные потери. Удаляем
 			// состояние из sampler, не выдавая пропуски за доставку.
 			// quic-go уже назначил повторы потока и обновил статистику.
@@ -263,7 +283,12 @@ func (s *delaySender) OnCongestionEventEx(prior cc.ByteCount, at monotime.Time, 
 	s.CongestionControlEx.OnCongestionEventEx(prior, at, acks, lost)
 }
 
-func (l *lossSample) update(at monotime.Time, acks, lost int, rate *atomic.Uint32) {
+func (l *lossSample) highLoss() bool {
+	total := l.acked + l.lost
+	return l.events >= 2 && total >= 64 && 1000*l.lost >= 40*total
+}
+
+func (l *lossSample) update(at monotime.Time, acks, lost int, rate *atomic.Uint32) bool {
 	if l.at.IsZero() || at.Sub(l.at) > 3*time.Second {
 		*l = lossSample{at: at}
 		rate.Store(0)
@@ -271,6 +296,14 @@ func (l *lossSample) update(at monotime.Time, acks, lost int, rate *atomic.Uint3
 	l.acked += acks
 	l.lost += lost
 	total := l.acked + l.lost
+	// Переполнение одного UDP-буфера может стоить десятков соседних
+	// номеров даже на чистой линии. Считаем такие серии одним событием.
+	// До завершения секундной выборки уже можно защитить разгон TCP.
+	if lost > 0 && (l.lastEvent.IsZero() || at.Sub(l.lastEvent) >= time.Millisecond) {
+		l.events++
+		l.lastEvent = at
+	}
+	protect := lost > 0 && total >= 32 && l.events >= 3 && 1000*l.events >= 3*total
 	if total >= 32 && at.Sub(l.at) >= time.Second {
 		loss := uint32(0)
 		if l.lost > 0 {
@@ -279,5 +312,6 @@ func (l *lossSample) update(at monotime.Time, acks, lost int, rate *atomic.Uint3
 		rate.Store(loss)
 		*l = lossSample{at: at}
 	}
+	return protect
 }
 func (c *conn) DatagramLoss() uint32 { return c.loss.Load() }
