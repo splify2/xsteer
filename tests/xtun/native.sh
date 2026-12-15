@@ -5,8 +5,8 @@ umask 077
 XS_WORK=$(mktemp -d)
 export XS_WORK
 export XS_MODE=${XS_MODE:-tcp} XS_CONNS=${XS_CONNS:-1}
-if [ "${XS_OUTER:-0}" = 1 ] && [ "$XS_MODE:$XS_CONNS" != quic:1 ]; then
- echo "Внешняя задержка поддерживает один путь QUIC" >&2
+if [ "${XS_OUTER:-0}" = 1 ] && [ "$XS_MODE" != quic ]; then
+ echo "Внешняя задержка поддерживает только QUIC" >&2
  rmdir "$XS_WORK"
  exit 1
 fi
@@ -33,6 +33,11 @@ if [ "${XS_OUTER:-0}" = 1 ]; then
 fi
 if [ -n "${XS_CLIENT_CPU:-}" ]; then set -- taskset -c "$XS_CLIENT_CPU"; else set --; fi
 XS_ROLE=client "$@" "$bin" -test.run '^TestNative$' -test.v -test.timeout 120s
-if [ -n "${relay:-}" ]; then grep '^Udp:' /proc/net/snmp; fi
+if [ -n "${relay:-}" ]; then
+ grep '^Udp:' /proc/net/snmp
+ kill "$relay"
+ wait "$relay"
+ relay=
+fi
 wait "$pid"
 pid=

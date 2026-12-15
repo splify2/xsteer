@@ -5,12 +5,14 @@ package hub
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,10 +35,13 @@ import (
 // Стенд без CAP_NET_ADMIN. Задержка стоит между внутренним TCP и
 // чтением TUN. Транспорт самого туннеля работает через loopback.
 type benchTun struct {
-	l     *channel.Endpoint
-	q     chan scheduled
-	ready chan []byte
-	first []byte
+	l      *channel.Endpoint
+	q      chan scheduled
+	ready  chan []byte
+	first  []byte
+	link   *benchLink
+	repeat atomic.Uint64
+	sender bool
 }
 type scheduled struct {
 	b  []byte
@@ -73,7 +78,8 @@ func (d *benchTun) Write(b []byte) (int, error) {
 func (d *benchTun) schedule(ctx context.Context) {
 	defer close(d.q)
 	var next time.Time
-	outer := os.Getenv("XS_OUTER") == "1"
+	var high uint32
+	var seen bool
 	for {
 		p := d.l.ReadContext(ctx)
 		if p == nil {
@@ -83,11 +89,26 @@ func (d *benchTun) schedule(ctx context.Context) {
 		b := bytes.Clone(v.AsSlice())
 		v.Release()
 		p.DecRef()
-		if !outer {
-			if at := time.Now().Add(13 * time.Millisecond); at.After(next) {
-				next = at
+		// Единственный внутренний поток. Считаем повторы до потерь
+		// в TUN, включая повторы с изменившимися границами сегментов.
+		if d.sender && len(b) >= 40 && b[9] == 6 {
+			if payload := len(b) - 20 - int(b[32]>>4)*4; payload > 0 {
+				seq := binary.BigEndian.Uint32(b[24:])
+				if seen && int32(seq-high) < 0 {
+					d.repeat.Add(1)
+				}
+				if end := seq + uint32(payload); !seen || int32(end-high) > 0 {
+					high = end
+				}
+				seen = true
 			}
-			next = next.Add(time.Duration(8*len(b)) * time.Nanosecond)
+		}
+		if d.link != nil {
+			var ok bool
+			next, ok = d.link.schedule(time.Now(), len(b))
+			if !ok {
+				continue
+			}
 		}
 		select {
 		case d.q <- scheduled{b, next}:
@@ -133,22 +154,15 @@ func TestNative(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}})
-	defer s.Close()
-	d := &benchTun{l: channel.New(16384, 1439, ""), q: make(chan scheduled, 16384), ready: make(chan []byte, 16384)}
-	go d.schedule(ctx)
-	go d.deliver(ctx)
-	chk := func(err tcpip.Error) {
-		if err != nil {
-			t.Fatal(err)
-		}
+	var link *benchLink
+	if os.Getenv("XS_OUTER") != "1" {
+		link = newBenchLink(t, !hub)
 	}
-	chk(s.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: 2 << 20, Max: 4 << 20}))
-	chk(s.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: 2 << 20, Max: 4 << 20}))
-	chk(s.CreateNIC(1, d.l))
-	a := tcpip.AddrFrom4([4]byte{10, 79, 0, slot})
-	chk(s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: a.WithPrefix()}, stack.AddressProperties{}))
-	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+	size := benchInt(t, "XS_BYTES", 200000000)
+	if size == 0 {
+		t.Fatal("XS_BYTES должен быть положительным")
+	}
+	s, d := newBenchStack(t, ctx, [4]byte{10, 79, 0, slot}, 1439, 4<<20, hub, link)
 	addr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 79, 0, 1}), Port: 5201}
 	portFile := filepath.Join(dir, "port")
 	if hub {
@@ -157,6 +171,11 @@ func TestNative(t *testing.T) {
 		}
 		h := &Hub{opt: Options{Sec: sec, Conf: cfg}, router: route.NewRouter(cfg.Peers), dev: shareDevs([]tun.Device{d})}
 		w := &worker{h: h, dev: d}
+		var gro *tun.BenchGRO
+		if every := benchInt(t, "XS_GRO_EVERY", 0); every > 0 {
+			gro = tun.NewBenchGRO(d, every)
+			w.dev = gro
+		}
 		go w.tunLoop(ctx)
 		var port int
 		if mode == "tcp" {
@@ -202,8 +221,8 @@ func TestNative(t *testing.T) {
 		}
 		defer conn.Close()
 		buf := make([]byte, 128<<10)
-		for total := 0; total < 200000000; {
-			n, err := conn.Write(buf[:min(len(buf), 200000000-total)])
+		for total := 0; total < size; {
+			n, err := conn.Write(buf[:min(len(buf), size-total)])
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -211,7 +230,15 @@ func TestNative(t *testing.T) {
 		}
 		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		conn.Read(buf)
-		fmt.Printf("Hub dropped %d\n", h.stats.dropped.Load())
+		var pairs, lost uint64
+		if gro != nil {
+			pairs, lost = gro.Stats()
+		}
+		var police uint64
+		if d.link != nil {
+			police = d.link.dropped.Load()
+		}
+		fmt.Printf("Hub dropped %d GRO pairs %d drops %d policer %d TCP repeats %d\n", h.stats.dropped.Load(), pairs, lost, police, d.repeat.Load())
 		return
 	}
 	port, e := os.ReadFile(portFile)
@@ -246,7 +273,7 @@ func TestNative(t *testing.T) {
 	begin := time.Now()
 	total := 0
 	b := make([]byte, 128<<10)
-	for total < 200000000 {
+	for total < size {
 		n, err := c.Read(b)
 		if err != nil {
 			t.Fatal(err)
@@ -258,4 +285,26 @@ func TestNative(t *testing.T) {
 	fmt.Printf("RESULT %.2f Mbps %d bytes %s\n", speed, total, js)
 	c.Write([]byte{1})
 	time.Sleep(250 * time.Millisecond)
+}
+
+func newBenchStack(t *testing.T, ctx context.Context, ip [4]byte, mtu uint32, maxRead int, sender bool, link *benchLink) (*stack.Stack, *benchTun) {
+	t.Helper()
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}})
+	t.Cleanup(s.Close)
+	d := &benchTun{sender: sender, l: channel.New(16384, mtu, ""), q: make(chan scheduled, 16384), ready: make(chan []byte, 16384)}
+	d.link = link
+	go d.schedule(ctx)
+	go d.deliver(ctx)
+	chk := func(err tcpip.Error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	chk(s.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: 2 << 20, Max: 4 << 20}))
+	chk(s.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: 2 << 20, Max: maxRead}))
+	chk(s.CreateNIC(1, d.l))
+	a := tcpip.AddrFrom4(ip)
+	chk(s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: a.WithPrefix()}, stack.AddressProperties{}))
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+	return s, d
 }

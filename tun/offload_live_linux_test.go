@@ -197,6 +197,7 @@ func checkForwardedTCP(t *testing.T, offloadBoth bool) {
 	defer setSysctl(t, "/proc/sys/net/ipv4/conf/"+devA+"/rp_filter", "0")()
 
 	const gso = 1400
+	var linearPayload bool
 	if offloadBoth {
 		src, dst := a.(*linuxDev).off, b.(*linuxDev).off
 		if dst == nil {
@@ -211,6 +212,7 @@ func checkForwardedTCP(t *testing.T, offloadBoth bool) {
 		dst.rf = func(frame []byte) (int, error) {
 			n, err := read(frame)
 			if n >= vnetHdrLen && frame[1] == vnetGSOTCPv4 {
+				linearPayload = linearPayload || vnetGet(frame[2:4]) > 40
 				t.Logf("TUN после пересылки: hdr_len=%d, gso_size=%d, длина IP-пакета=%d",
 					vnetGet(frame[2:4]), vnetGet(frame[4:6]), n-vnetHdrLen)
 			}
@@ -268,6 +270,9 @@ func checkForwardedTCP(t *testing.T, offloadBoth bool) {
 				"склеенном кадре неверна", n, s)
 		}
 		got = append(got, th[int(th[12]>>4)*4:]...)
+	}
+	if offloadBoth && !linearPayload && len(got) == len(want) {
+		t.Skip("ядро не передало GSO с данными в линейной части")
 	}
 	if len(got) != len(want) {
 		t.Fatalf("ядро отдало %d байт нагрузки из %d — кадр порезан не целиком", len(got), len(want))

@@ -3,22 +3,34 @@
 package hub
 
 import (
+	"context"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-// TestUDPDelay запускается в отдельном процессе для одного внешнего
-// соединения QUIC. Обе очереди работают только на loopback.
+type delayedPacket struct {
+	b      [2048]byte
+	n      int
+	socket *net.UDPConn
+	dest   netip.AddrPort
+	due    time.Time
+}
+
+// TestUDPDelay запускается в отдельном процессе. Все пути делят
+// полосу и полисер, но хаб видит отдельный UDP-порт каждого пути.
 func TestUDPDelay(t *testing.T) {
 	dir := os.Getenv("XS_WORK")
 	if dir == "" || os.Getenv("XS_OUTER") != "1" {
@@ -32,101 +44,145 @@ func TestUDPDelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
+	ctx, stop := signal.NotifyContext(t.Context(), syscall.SIGTERM)
+	defer stop()
+	var wg sync.WaitGroup
+	var sockets []*net.UDPConn
+	open := func() *net.UDPConn {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sockets = append(sockets, c)
+		c.SetReadBuffer(4 << 20)
+		c.SetWriteBuffer(4 << 20)
+		raw, err := c.SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = raw.Control(func(fd uintptr) { _ = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1) }); err != nil {
+			t.Fatal(err)
+		}
+		return c
 	}
-	defer c.Close()
-	c.SetReadBuffer(4 << 20)
-	c.SetWriteBuffer(4 << 20)
-	raw, err := c.SyscallConn()
-	if err != nil {
-		t.Fatal(err)
+	front := open()
+	context.AfterFunc(ctx, func() { front.Close() })
+	fail := func(err error) {
+		if ctx.Err() == nil {
+			t.Error(err)
+			stop()
+		}
 	}
-	// При поддержке UDP GRO разбираем склеенные сегменты отдельно.
-	if err = raw.Control(func(fd uintptr) { _ = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1) }); err != nil {
-		t.Fatal(err)
+	pool := sync.Pool{New: func() any { return new(delayedPacket) }}
+	type lane struct {
+		sync.Mutex
+		link *benchLink
+		q    chan *delayedPacket
 	}
-	type datagram struct {
-		b    [2048]byte
-		n    int
-		dest netip.AddrPort
-		due  time.Time
-	}
-	pool := sync.Pool{New: func() any { return new(datagram) }}
-	var client netip.AddrPort
-	var due [2]time.Time
-	var q [2]chan *datagram
-	for i := range q {
-		q[i] = make(chan *datagram, 8192)
-		go func() {
-			for v := range q[i] {
-				// Обычный Sleep на последние микросекунды собирает десятки
-				// датаграмм в один всплеск.
-				if wait := time.Until(v.due); wait > time.Millisecond {
-					time.Sleep(wait - time.Millisecond)
-				}
-				for time.Until(v.due) > 0 {
-					runtime.Gosched()
-				}
-				if _, e := c.WriteToUDPAddrPort(v.b[:v.n], v.dest); e != nil {
-					t.Error(e)
-					c.Close()
+	newLane := func(reverse bool) *lane {
+		l := &lane{link: newBenchLink(t, reverse), q: make(chan *delayedPacket, 8192)}
+		wg.Go(func() {
+			for {
+				select {
+				case <-ctx.Done():
 					return
+				case p := <-l.q:
+					// Sleep на последние микросекунды сам создаёт всплеск.
+					if wait := time.Until(p.due); wait > time.Millisecond {
+						time.Sleep(wait - time.Millisecond)
+					}
+					for time.Until(p.due) > 0 {
+						runtime.Gosched()
+					}
+					if _, err := p.socket.WriteToUDPAddrPort(p.b[:p.n], p.dest); err != nil {
+						fail(err)
+						return
+					}
+					pool.Put(p)
 				}
-				pool.Put(v)
 			}
-		}()
+		})
+		return l
 	}
-	if err = os.WriteFile(filepath.Join(dir, "port"), []byte(strconv.Itoa(c.LocalAddr().(*net.UDPAddr).Port)), 0600); err != nil {
+	up, down := newLane(true), newLane(false)
+	defer func() {
+		stop()
+		for _, c := range sockets {
+			c.Close()
+		}
+		wg.Wait()
+		fmt.Printf("UDP policer %d\n", down.link.dropped.Load())
+	}()
+	route := func(l *lane, c *net.UDPConn, dest netip.AddrPort, b []byte, sz int) {
+		l.Lock()
+		defer l.Unlock()
+		now := time.Now()
+		for off := 0; off < len(b); off += sz {
+			data := b[off:min(len(b), off+sz)]
+			at, ok := l.link.schedule(now, len(data)+28)
+			if !ok {
+				continue
+			}
+			p := pool.Get().(*delayedPacket)
+			p.socket, p.dest, p.due = c, dest, at
+			p.n = copy(p.b[:], data)
+			select {
+			case l.q <- p:
+			default:
+				pool.Put(p)
+				fail(fmt.Errorf("переполнение очереди задержки"))
+				return
+			}
+		}
+	}
+	clients := make(map[netip.AddrPort]*net.UDPConn)
+	paths := benchInt(t, "XS_CONNS", 1)
+	if err = os.WriteFile(filepath.Join(dir, "port"), []byte(strconv.Itoa(front.LocalAddr().(*net.UDPAddr).Port)), 0600); err != nil {
 		t.Fatal(err)
 	}
+	fail(readBenchUDP(front, func(client netip.AddrPort, b []byte, sz int) {
+		c := clients[client]
+		if c == nil {
+			if len(clients) >= paths {
+				t.Fatal("лишнее соединение QUIC")
+			}
+			c = open()
+			clients[client] = c
+			wg.Go(func() {
+				fail(readBenchUDP(c, func(from netip.AddrPort, data []byte, size int) {
+					if from == server {
+						route(down, front, client, data, size)
+					}
+				}))
+			})
+		}
+		route(up, c, server, b, sz)
+	}))
+}
+
+func readBenchUDP(c *net.UDPConn, handle func(netip.AddrPort, []byte, int)) error {
 	var b [65536]byte
 	var ctrl [128]byte
 	for {
-		n, x, _, addr, e := c.ReadMsgUDPAddrPort(b[:], ctrl[:])
-		if e != nil {
-			t.Fatal(e)
-		}
-		lane, dest := 0, server
-		if addr == server {
-			lane = 1
-			dest = client
-		} else if !client.IsValid() {
-			client = addr
-		} else if addr != client {
-			continue
+		n, x, _, addr, err := c.ReadMsgUDPAddrPort(b[:], ctrl[:])
+		if err != nil {
+			return err
 		}
 		sz := n
 		if x > 0 {
-			msgs, e := unix.ParseSocketControlMessage(ctrl[:x])
-			if e != nil {
-				t.Fatal(e)
+			msgs, err := unix.ParseSocketControlMessage(ctrl[:x])
+			if err != nil {
+				return err
 			}
 			for _, m := range msgs {
-				if m.Header.Level == unix.IPPROTO_UDP && m.Header.Type == unix.UDP_GRO {
+				if m.Header.Level == unix.IPPROTO_UDP && m.Header.Type == unix.UDP_GRO && len(m.Data) >= 2 {
 					sz = int(binary.NativeEndian.Uint16(m.Data))
 				}
 			}
 		}
 		if sz > 2048 || sz == 0 {
-			t.Fatal("размер датаграммы", sz)
+			return fmt.Errorf("размер датаграммы %d", sz)
 		}
-		at := time.Now().Add(13 * time.Millisecond)
-		for off := 0; off < n; off += sz {
-			p := pool.Get().(*datagram)
-			p.n = copy(p.b[:], b[off:min(n, off+sz)])
-			p.dest = dest
-			if at.After(due[lane]) {
-				due[lane] = at
-			}
-			due[lane] = due[lane].Add(time.Duration(p.n+28) * 8 * time.Nanosecond)
-			p.due = due[lane]
-			select {
-			case q[lane] <- p:
-			default:
-				t.Fatal("переполнение очереди задержки")
-			}
-		}
+		handle(addr, b[:n], sz)
 	}
 }
