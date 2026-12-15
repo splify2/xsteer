@@ -150,7 +150,11 @@ func (d Dialer) Probe(ctx context.Context, p Path, mesh bool, r Report) (Quality
 		nc.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 		_, _, _ = s.Read()
 	}
-	q = Quality{uint32(blocks * blockSize * 8000 / max(int64(1), up, down)), uint32(max(int64(1), rtt))}
+	q = Quality{Rate: uint32(blocks * blockSize * 8000 / max(int64(1), up, down)), RTT: uint32(max(int64(1), rtt))}
+	stats := Stats(nc)
+	if stats.Sent > 0 {
+		q.Loss = uint32(min(uint64(1000), stats.Lost*1000/stats.Sent))
+	}
 	return q, peer, nil
 }
 

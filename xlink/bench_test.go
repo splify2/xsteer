@@ -19,6 +19,7 @@ type scenario struct {
 	Name     string
 	Segments []interval
 	Want     []string
+	Probes   []int
 }
 
 var bandwidth = [...]uint32{40000, 120000, 240000}
@@ -58,6 +59,8 @@ func TestSteeringBench(t *testing.T) {
 		var rtts []uint32
 		current, switches, worse, since := 0, 0, 0, 0
 		var events []string
+		var probes []int
+		retry := 0
 		var slow, impaired int
 		for sec := 0; sec < 1800; sec += 2 {
 			v := tc.Segments[0]
@@ -80,7 +83,9 @@ func TestSteeringBench(t *testing.T) {
 			if v.Pin > 0 {
 				next = v.Pin
 				reason = Manual
-			} else if Eligible(reason, time.Duration(sec-since)*time.Second) {
+			} else if sec >= retry && Eligible(reason, time.Duration(sec-since)*time.Second) {
+				probes = append(probes, sec)
+				retry = sec + int(RetryDelay(0)/time.Second)
 				var paths []Path
 				for i := range s {
 					if i != current {
@@ -103,6 +108,7 @@ func TestSteeringBench(t *testing.T) {
 			}
 			if current != next {
 				since = sec
+				retry = 0
 				events = append(events, fmt.Sprintf("%d %d>%d %s", sec, current, next, reason))
 				switches++
 				current = next
@@ -121,6 +127,9 @@ func TestSteeringBench(t *testing.T) {
 		}
 		slices.Sort(rtts)
 		t.Log(tc.Name, switches, worse, slow, impaired, rtts[(len(rtts)*95-1)/100], events)
+		if !slices.Equal(tc.Probes, probes) {
+			t.Errorf("%s: раунды %v, ожидалось %v", tc.Name, probes, tc.Probes)
+		}
 		if !slices.Equal(tc.Want, events) {
 			t.Errorf("%s: %v, ожидалось %v", tc.Name, events, tc.Want)
 		}

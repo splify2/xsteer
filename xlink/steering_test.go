@@ -14,7 +14,7 @@ func TestEvidence(t *testing.T) {
 	}{
 		{"всплеск", 8000, 32000, 0, 0, "", Unknown},
 		{"чужой замер", 8000, 127000, 50, 85000, "", Endpoint},
-		{"свой замер", 92000, 250000, 0, 0, "", Endpoint},
+		{"свой замер", 92000, 250000, 50, 0, "", Endpoint},
 		{"простой", 0, 32000, 500, 0, "", Unknown},
 		{"задержка", 8000, 120000, 0, 0, Delay, Congestion},
 		{"потери", 8000, 32000, 50, 0, Loss, Congestion},
@@ -69,5 +69,34 @@ func TestCostAndConfirmation(t *testing.T) {
 	})
 	if ok || n != 2 {
 		t.Fatal("одиночная проба", n)
+	}
+}
+
+func TestDecayAndRetry(t *testing.T) {
+	if RetryDelay(0) != 120*time.Second || RetryDelay(time.Second) != 30*time.Second || RetryDelay(time.Minute) != time.Minute {
+		t.Fatal("интервал перепроверки")
+	}
+	var d Detector
+	push := func(sec int, rtt uint32) (uint32, uint32) {
+		k, c, _ := d.PushAt(time.Unix(int64(sec), 0), Sample{Rate: 8000, RTT: rtt}, Capacity{}, Capacity{})
+		return k, c
+	}
+	for sec := 0; sec < 14; sec += 2 {
+		push(sec, 32000)
+	}
+	for sec := 14; sec <= 44; sec += 2 {
+		push(sec, 120000)
+	}
+	for j, c := range []uint32{45, 22, 0} {
+		k, p := push(46+j*2, 32000)
+		if p != c || (k == Congestion) != (c > 0) || d.Degradation() != "" {
+			t.Fatal(k, p, d.Degradation())
+		}
+	}
+	for sec := 52; sec <= 370; sec += 2 {
+		push(sec, 112000)
+	}
+	if d.base != 112000 || d.Degradation() != "" {
+		t.Fatal("устаревшая база", d.base)
 	}
 }

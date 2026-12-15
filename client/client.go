@@ -134,6 +134,9 @@ type Options struct {
 	// выбранного хаба. При обрыве полный маршрут остаётся в туннеле.
 	KeepDefaultRoute bool
 	FixedEndpoint    bool
+	Pinned           bool // ручной выбор, не менять ключ или вход
+	AllowEndpoint    func(netip.AddrPort) bool
+	Previous         xlink.Route // последний путь этого же устройства при ручном выборе
 	Negotiated       func(StreamInfo)
 	// Служба меняет защиту приложений синхронно с сессией номер ноль.
 	// На входе передаётся согласованный MTU, на выходе — ноль.
@@ -149,6 +152,7 @@ type Options struct {
 
 // Client — поднятый туннель.
 type Client struct {
+	routing   routing
 	parallel  atomic.Bool
 	receiveMu sync.Mutex
 
@@ -165,13 +169,13 @@ type Client struct {
 	probing              atomic.Bool
 	pathStatus           [wire.ConnsMax]atomic.Pointer[PathStatus]
 	logAfter, probeAfter [wire.ConnsMax]time.Time
-	retryUDP             [wire.ConnsMax]time.Time
-	opt                  Options
-	hub                  hubInfo
-	devs                 []tun.Device
-	guard                *link.Guard
-	probe                *Measurement
-	defaultUp            atomic.Bool
+
+	opt       Options
+	hub       hubInfo
+	devs      []tun.Device
+	guard     *link.Guard
+	probe     *Measurement
+	defaultUp atomic.Bool
 
 	// dialControl — хук, привязывающий НАШ сокет к физическому интерфейсу, чтобы соединение к
 	// хабу не уходило в туннель. nil означает «привязки нет»: либо система её не требует
@@ -992,7 +996,6 @@ func (c *Client) worker(ctx context.Context, id int, dev tun.Device, devName str
 		case <-ctx.Done():
 			return
 		case <-changed:
-			c.retryUDP[id] = time.Time{}
 			wait = redialMin
 		case <-time.After(wait):
 			if wait *= 2; wait > redialMax {
@@ -1141,7 +1144,7 @@ func (c *Client) session(ctx context.Context, id int, dev tun.Device, devName st
 	t := &fakeHello{conn: conn, buf: buf, ctx: ctx,
 		deadline: time.Now().Add(5 * time.Second),
 		maxSeg:   maxSegCeil}
-	hres, err := c.doClientHandshake(hs, t, mtuSay, id, !c.opt.NoBatch)
+	hres, err := c.doClientHandshake(hs, t, c.hub.pub, mtuSay, id, !c.opt.NoBatch)
 	if err != nil {
 		return err
 	}

@@ -42,10 +42,10 @@ type helloTransport interface {
 // doClientHandshake проводит рукопожатие до транспортных ключей. ClientFinish зовётся РОВНО ОДИН
 // раз и только на целом ответе: он вбирает разбор в транскрипт, и на неполном ответе испортил бы
 // его (см. noise.ResponseComplete).
-func (c *Client) doClientHandshake(hs *noise.HS, t helloTransport, mtuSay, connID int,
+func (c *Client) doClientHandshake(hs *noise.HS, t helloTransport, exit [32]byte, mtuSay, connID int,
 	pq bool) (*handshaken, error) {
 
-	hello, err := hs.ClientHello(c.opt.Sec.Priv, c.hub.pub, c.currentCatalog().cfg.SNI, mtuSay, connID,
+	hello, err := hs.ClientHello(c.opt.Sec.Priv, exit, c.currentCatalog().cfg.SNI, mtuSay, connID,
 		c.opt.AESPreferred, pq, nil)
 	if err != nil {
 		return nil, fmt.Errorf("рукопожатие не собралось: %w", err)

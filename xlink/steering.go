@@ -1,6 +1,10 @@
 package xlink
 
-import "time"
+import (
+	"time"
+
+	"github.com/splify2/xsteer/wire"
+)
 
 // Причина даёт право проверить замену. Класс канала и оценки из
 // каталога в этот перечень не входят.
@@ -47,6 +51,9 @@ func (s *streak) observe(now time.Time, bad bool) bool {
 		s.since = now
 	}
 	s.count++
+	return s.confirmed(now)
+}
+func (s streak) confirmed(now time.Time) bool {
 	return s.count >= 12 && now.Sub(s.since) >= Confirm
 }
 
@@ -110,7 +117,7 @@ func (d *Detector) observe(now time.Time, s Sample, a, b Capacity) {
 	d.base = d.history.observe(now, v)
 	high := v >= 180000 || d.base > 0 && uint64(v) >= uint64(d.base)+uint64(max(40000, d.base/2))
 	// Не выдаём единичные повторы служебных пакетов за потерю потока.
-	losses := s.Loss >= 20 && s.Rate >= 32 && !busy
+	losses := s.Loss >= 20 && s.Rate >= 32 && !busy && !full
 	d.reason = ""
 	if d.delay.observe(now, high) {
 		d.reason = Delay
@@ -168,4 +175,13 @@ func Select(paths []Path, base Sample, demand uint32, probe func(Path) (Sample, 
 // обрабатываются отдельно. Закрепление исключает смену входного узла.
 func Eligible(reason Reason, stay time.Duration) bool {
 	return (reason == Loss || reason == Delay) && stay >= MinStay
+}
+
+// RetryDelay ограничивает только повтор поиска. Само истечение этого
+// времени не даёт оснований проверять другой вход.
+func RetryDelay(configured time.Duration) time.Duration {
+	if configured <= 0 {
+		configured = wire.ProbeEveryMS * time.Millisecond
+	}
+	return max(30*time.Second, configured)
 }

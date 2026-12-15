@@ -60,10 +60,12 @@ func (p *pathState) admit(k [32]byte) bool {
 }
 func (h *Hub) PathStatus() map[string]xlink.Report {
 	out := make(map[string]xlink.Report)
-	for id, r := range h.paths.book.Snapshot() {
+	local := h.paths.local.Recent(12 * time.Second)
+	for id, r := range h.paths.book.Recent(12 * time.Second) {
+		r = corroborate(r, local[id])
 		out[fmt.Sprintf("%s/%d", conf.KeyEncode(id.Key), id.Conn)] = r
 	}
-	for id, r := range h.paths.local.Snapshot() {
+	for id, r := range local {
 		out[fmt.Sprintf("локально/%s/%d", conf.KeyEncode(id.Key), id.Conn)] = r
 	}
 	for id, r := range h.paths.links.Snapshot() {
@@ -76,7 +78,8 @@ func (h *Hub) PathStatus() map[string]xlink.Report {
 func (h *Hub) statusJSON() ([]byte, error) {
 	type view struct {
 		xlink.Report
-		Summary string `json:"summary,omitempty"`
+		Summary  string         `json:"summary,omitempty"`
+		Switches []xlink.Switch `json:"switches,omitempty"`
 	}
 	reports := h.PathStatus()
 	rows := make(map[string]view, len(reports))
@@ -86,6 +89,15 @@ func (h *Hub) statusJSON() ([]byte, error) {
 			v.Summary = xlink.Describe(r, local.Capacity)
 		}
 		rows[k] = v
+	}
+	for id, events := range h.paths.book.History() {
+		key := fmt.Sprintf("%s/%d", conf.KeyEncode(id.Key), id.Conn)
+		v, ok := rows[key]
+		if !ok {
+			v.Summary = "Свежих измерений нет"
+		}
+		v.Switches = events
+		rows[key] = v
 	}
 	return json.Marshal(rows)
 }
@@ -296,17 +308,26 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 	<-done
 }
 
+// В том числе для клиентов с прежним детектором. На сервере проверяем
+// серию независимо, с учётом трафика других устройств.
+func corroborate(peer, local xlink.Report) xlink.Report {
+	if peer.Class == xlink.Congestion {
+		if local.Class != peer.Class {
+			peer.Class, peer.Confidence = 0, 0
+		} else {
+			peer.Confidence = min(local.Confidence, peer.Confidence)
+		}
+	}
+	return peer
+}
+
 func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Report, rel uint64, id uint32, serial uint64) error {
+	if req.Switch != nil && req.Switch.Connection != s.connID {
+		return noise.ErrChannel
+	}
 	now := time.Now()
 	if now.Sub(m.Last()) < time.Second {
 		return nil
-	}
-	var update []byte
-	if h.opt.Policy != nil {
-		update = h.opt.Policy.Observe(key, req, serial)
-		if metrics, ok := h.opt.Policy.(interface{ ObserveClasses(qos.Stats) }); ok {
-			metrics.ObserveClasses(h.flows.Snapshot(now, &h.qstats))
-		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -329,10 +350,22 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 		// Заявка клиента не измеряет предел аплинка. Передаём цель отдельно.
 		r.Delivery = s.sender.snapshot()
 	}
-	r.Uplink, r.Busy = h.paths.book.Update(now, xlink.ID{Key: key, Conn: s.connID}, m.Outgoing, req)
-	r.Class, r.Confidence, r.Shelf = m.Push(xlink.Sample{Rate: r.Rate, RTT: max(r.RTT, req.RTT), Loss: max(r.Loss, req.Loss)}, r.Capacity, req.Capacity)
+	r.Uplink, r.Busy = h.paths.book.UpdateTraffic(now, xlink.ID{Key: key, Conn: s.connID}, m.Outgoing, r.Rate, req)
+	rtt := req.RTT
+	if rtt == 0 {
+		rtt = r.RTT
+	}
+	r.Class, r.Confidence, r.Shelf = m.PushAt(now, xlink.Sample{Rate: r.Rate, RTT: rtt, Loss: max(r.Loss, req.Loss)}, r.Capacity, req.Capacity)
 	r.Classes = h.flows.Snapshot(now, &h.qstats)
 	h.paths.local.Update(now, xlink.ID{Key: key, Conn: s.connID}, 0, r)
+	var update []byte
+	if h.opt.Policy != nil {
+		req.Connection = s.connID
+		update = h.opt.Policy.Observe(key, corroborate(req, r), serial)
+		if metrics, ok := h.opt.Policy.(interface{ ObserveClasses(qos.Stats) }); ok {
+			metrics.ObserveClasses(h.flows.Snapshot(now, &h.qstats))
+		}
+	}
 	b := r.Encode()
 	if s.sender != nil && s.sender.negotiated {
 		b = r.Delivery.Append(b)
@@ -358,6 +391,18 @@ func readReport(b []byte, classes, receive bool) (xlink.Report, uint32, uint64, 
 		}
 		p = p[:len(p)-4]
 	}
+	var event *xlink.Switch
+	if len(p) > xlink.ReportSize+44+8 {
+		if len(p) < xlink.ReportSize+xlink.SwitchSize {
+			return xlink.Report{}, 0, 0, noise.ErrChannel
+		}
+		var valid bool
+		event, valid = xlink.ReadSwitch(p[len(p)-xlink.SwitchSize:])
+		if !valid {
+			return xlink.Report{}, 0, 0, noise.ErrChannel
+		}
+		p = p[:len(p)-xlink.SwitchSize]
+	}
 	r, serial, ok := xlink.DecodeReport(p)
 	if classes {
 		if len(p) == xlink.ReportSize+44+8 {
@@ -368,6 +413,12 @@ func readReport(b []byte, classes, receive bool) (xlink.Report, uint32, uint64, 
 	}
 	if e != nil || !ok || f.Op != xlink.ReportOp || f.ID == 0 {
 		return r, 0, 0, noise.ErrChannel
+	}
+	if event != nil {
+		if event.To.Transport != byte(r.Transport) || event.To.Entry.Port() != uint16(r.Port) || binary.BigEndian.Uint32(event.To.Entry.Addr().AsSlice()) != r.EntryIP {
+			return r, 0, 0, noise.ErrChannel
+		}
+		r.Switch = event
 	}
 	r.Delivery.Requested = request
 	return r, f.ID, serial, nil

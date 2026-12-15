@@ -210,14 +210,14 @@ type policer struct {
 
 func (p *policer) PathStats() (uint32, uint64, uint64) {
 	n := p.samples.Add(1)
-	return 20000, 200 * n, n
+	return 30000, 200 * n, 10 * n
 }
-func TestAutoPlateau(t *testing.T) {
+func TestSwitchOnSustainedLoss(t *testing.T) {
 	for _, name := range []string{"смена_транспорта", "через_вход", "другой_порт_из_двух_соединений"} {
 		t.Run(name, func(t *testing.T) {
 			via, port := name == "через_вход", name == "другой_порт_из_двух_соединений"
 			t.Parallel()
-			ctx, cancel := context.WithTimeout(context.Background(), 38*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 85*time.Second)
 			defer cancel()
 			a, b, d, sk := network(t)
 			dir := t.TempDir()
@@ -313,7 +313,10 @@ func TestAutoPlateau(t *testing.T) {
 							continue
 						}
 					}
-					if r.Action == want && r.Transport == 1 && r.Shelf >= 950 && r.Result > r.Shelf {
+					if r.Action == want && r.Transport == 1 && r.Result > 0 {
+						if r.Switch == nil || r.Switch.Reason != xlink.Loss || r.Switch.From.Loss != 50 || r.Switch.From.Rate < 900 || r.Switch.To.RTT == 0 {
+							t.Fatal("нет подтверждённой причины", r.Switch)
+						}
 						if before == 0 {
 							t.Fatal("нет доставки до смены входа")
 						}
@@ -327,7 +330,7 @@ func TestAutoPlateau(t *testing.T) {
 						if e != nil || !bytes.Contains(data, []byte("проба")) {
 							t.Fatal("нет результата в статусе хаба", string(data), e)
 						}
-						t.Logf("полка %d кбит/с, проба %d кбит/с, действие %d", r.Shelf, r.Result, r.Action)
+						t.Log(r.Switch)
 						return
 					}
 				case e := <-done:

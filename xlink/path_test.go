@@ -4,7 +4,6 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 
-	"errors"
 	"fmt"
 	"net/netip"
 	"testing"
@@ -70,38 +69,6 @@ func TestModel(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-func TestChoose(t *testing.T) {
-	tcp := Path{Transport: 1}
-	quic := Path{Transport: 2}
-	via := Path{Transport: 1, Key: [32]byte{7}}
-	base := Quality{8000, 20000}
-	n := 0
-	measure := func(p Path) (Quality, error) {
-		n++
-		switch p {
-		case quic:
-			return Quality{60000, 30000}, nil
-		case via:
-			return Quality{70000, 180000}, nil
-		case tcp:
-			return Quality{59000, 20000}, nil
-		}
-		return Quality{}, errors.New("нет ответа")
-	}
-	paths := []Path{via, quic, {}, {}}
-	if p, _, ok := Choose(tcp, paths, base, true, false, 0, measure); !ok || p != quic || n != 3 {
-		t.Fatal(p, n)
-	}
-	if _, _, ok := Choose(tcp, paths, base, false, false, 0, measure); ok {
-		t.Fatal("свободный канал принят за полку")
-	}
-	if p, _, ok := Choose(quic, []Path{tcp}, Quality{60000, 30000}, false, true, 8000, measure); !ok || p != tcp {
-		t.Fatal("нет возврата")
-	}
-	if Better(Quality{8400, 20000}, base, false, 0) || Better(base, base, true, 8000) {
-		t.Fatal("нет гистерезиса")
 	}
 }
 func TestDirectory(t *testing.T) {
@@ -299,5 +266,24 @@ func TestReportClasses(t *testing.T) {
 	b[99] ^= 1
 	if _, ok := DecodeClasses(b); ok {
 		t.Fatal("потери не сходятся")
+	}
+}
+
+func TestBusyBothDirections(t *testing.T) {
+	var b Book
+	now := time.Now()
+	a, c := ID{Conn: 0}, ID{Conn: 1}
+	b.UpdateTraffic(now, a, 100, 80000, Report{})
+	peak, busy := b.UpdateTraffic(now, c, 5000, 6000, Report{})
+	if busy != 80000 || peak != 5100 {
+		t.Fatal(peak, busy)
+	}
+	_, busy = b.UpdateTraffic(now.Add(2*time.Second), a, 0, 35000, Report{})
+	if busy != 6000 {
+		t.Fatal("собственная нагрузка учтена дважды", busy)
+	}
+	_, busy = b.UpdateTraffic(now.Add(6*time.Second), a, 0, 35000, Report{})
+	if busy != 0 {
+		t.Fatal("устаревшая нагрузка", busy)
 	}
 }

@@ -125,7 +125,6 @@ func (c *Client) streamAttempt(parent context.Context, id int, dev tun.Device, c
 	err := c.streamPath(ctx, id, dev)
 	select {
 	case <-changed:
-		c.retryUDP[id] = time.Time{}
 		return errors.New("сеть изменилась — поднимаю соединение заново")
 	default:
 		return err
@@ -133,73 +132,25 @@ func (c *Client) streamAttempt(parent context.Context, id int, dev tun.Device, c
 }
 
 func (c *Client) streamPath(ctx context.Context, id int, dev tun.Device) error {
-	addr := net.JoinHostPort(c.opt.Conf.Peers[0].Endpoint, fmt.Sprint(c.streamPort()))
-	// Control привязывает СВОЙ сокет к физическому интерфейсу, чтобы соединение к хабу не ушло в
-	// туннель (см. tun/pin_windows.go). Там же объяснено, почему это лучше маршрута-обхода: чужой
-	// трафик к адресу хаба — ssh на тот же сервер, например — остаётся в туннеле.
-	d := net.Dialer{Timeout: 10 * time.Second, Control: c.dialControl}
-	var nc net.Conn
-	var err error
-	live := c.currentCatalog()
-	modes := live.modes(c.hub.pub)
-	if modes == 0 {
-		return errors.New("транспорт профиля недоступен на выбранной ноде")
-	}
-	if modes&2 != 0 && (modes == 2 || time.Now().After(c.retryUDP[id])) {
-		probe, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-		nc, err = live.carrier.DialQUIC(probe, addr, c.dialControl, live.cfg.BrutalBPS)
-		cancel()
-		if modes&1 != 0 && err != nil && ctx.Err() == nil {
-			c.retryUDP[id] = time.Now().Add(15 * time.Second)
-			c.logf("QUIC недоступен, пробую TCP — %v", err)
-		}
-	}
-	quicPath := nc != nil
-	if !quicPath && modes&1 != 0 {
-		nc, err = live.carrier.DialTCP(ctx, &d, addr)
-		if err != nil {
-			c.retryUDP[id] = time.Time{}
-		}
-	}
+	p, err := c.reconnect(ctx, id)
 	if err != nil {
 		return err
-	}
-	if quicPath && modes&1 != 0 {
-		c.retryUDP[id] = time.Now().Add(30 * time.Second)
-	}
-	if tc, ok := nc.(*net.TCPConn); ok {
-		// Без задержки Нейгла: мелкий кадр (внутреннее подтверждение, проба, keepalive) не должен
-		// ждать, пока наберётся сегмент. Задержка здесь стоила бы кругов внутреннему TCP.
-		_ = tc.SetNoDelay(true)
-		// Размеры буферов НЕ задаём: явный setsockopt отключает автоподстройку и режется по
-		// net.core.{r,w}mem_max. Объяснение с числами — в шапке wire/stream.go.
-	}
-	c.logf("соединение %d: поток к %s открыт", id, addr)
-
-	home := c.homePath(nc)
-	p, err := c.prepare(ctx, id, nc, home)
-	if err != nil && quicPath && modes&1 != 0 && ctx.Err() == nil {
-		nc.Close()
-		// Сбой до публикации сессии. Новый IK, те же корни и политика TLS.
-		nc, err = live.carrier.DialTCP(ctx, &d, addr)
-		if err != nil {
-			c.retryUDP[id] = time.Time{}
-			return err
-		}
-		quicPath = false
-		home = c.homePath(nc)
-		p, err = c.prepare(ctx, id, nc, home)
-	}
-	if err != nil {
-		nc.Close()
-		return err
-	}
-	if quicPath {
-		c.retryUDP[id] = time.Time{}
 	}
 	defer c.pathStatus[id].Store(nil)
+	if c.probe == nil {
+		if err := c.activate(ctx, p); err != nil {
+			p.close()
+			return err
+		}
+		if id == 0 && c.opt.StreamState != nil {
+			defer c.opt.StreamState(0)
+		}
+	}
 	for {
-		next, err := c.runPrepared(ctx, id, dev, p, home)
+		if c.probe == nil {
+			c.publish(id, p)
+		}
+		next, err := c.runPrepared(ctx, id, dev, p, p.home)
 		p.close()
 		if next == nil {
 			return err
@@ -208,11 +159,26 @@ func (c *Client) streamPath(ctx context.Context, id int, dev tun.Device) error {
 	}
 }
 
-func (c *Client) prepare(ctx context.Context, id int, nc net.Conn, path xlink.Path) (*prepared, error) {
+// На хабе первый кадр после IK атомарно заменяет обратный путь.
+// Только после успешной записи останавливаем старые горутины и сокет.
+func (c *Client) activate(ctx context.Context, p *prepared) error {
+	stop := context.AfterFunc(ctx, func() { p.nc.Close() })
+	defer stop()
+	_ = p.nc.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	defer p.nc.SetWriteDeadline(time.Time{})
+	row := make([]byte, wire.HdrRoom+8+wire.Tag)
+	n := wire.MTUBuild(row[wire.HdrRoom:wire.HdrRoom+8], p.mtu)
+	if n == 0 {
+		return wire.ErrChannel
+	}
+	return c.streamSend(p.st, p.tx, row, n)
+}
+
+func (c *Client) prepare(ctx context.Context, id int, nc net.Conn, path, home xlink.Path) (*prepared, error) {
 	stop := context.AfterFunc(ctx, func() { nc.Close() })
 	defer stop()
 	st := wire.NewStream(nc)
-	hs := &noise.HS{Provider: c.opt.Conf.Provider, TunDatagrams: path.Key == c.hub.pub && noise.CanDatagram(nc)}
+	hs := &noise.HS{Provider: c.opt.Conf.Provider, TunDatagrams: path.Key == home.Key && noise.CanDatagram(nc)}
 	defer hs.Wipe()
 	if hs.Provider {
 		hs.ClassFlag = noise.FlagClasses
@@ -227,15 +193,20 @@ func (c *Client) prepare(ctx context.Context, id int, nc net.Conn, path xlink.Pa
 	// записью. Крышка по времени на всё рукопожатие: чтения потока блокирующие и про контекст не
 	// знают.
 	_ = nc.SetDeadline(time.Now().Add(15 * time.Second))
-	hres, err := c.doClientHandshake(hs, &streamHello{st: st}, mtuSay, id, true)
+	began := time.Now()
+	hres, err := c.doClientHandshake(hs, &streamHello{st: st}, home.Key, mtuSay, id, true)
 	if err != nil {
 		return nil, err
 	}
 	tx, rx := hres.tx, hres.rx
-	p := &prepared{nc: nc, st: st, path: path}
+	p := &prepared{nc: nc, st: st, path: path, home: home, events: hres.peer.Flags&xlink.FlagSwitch != 0}
+	p.quality.RTT = uint32(time.Since(began).Microseconds())
 	if hs.Provider {
 		ch := noise.Channel{Mask: 1, Receive: true, ReceiveKbps: c.opt.Conf.ReceiveRate()}
 		trust, generation := c.trust.Snapshot()
+		if v := c.currentCatalog(); v.cfg.Trust.Root == trust.Root && v.cfg.Trust.Names != nil {
+			trust.Names = v.cfg.Trust.Names
+		}
 
 		if hres.peer.Flags&noise.FlagPath != 0 && noise.SupportsPath(trust) {
 			ch.Mode = noise.PathMode
@@ -304,7 +275,7 @@ func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *pre
 	live.rx.Store(nowMS())
 	c.logf("соединение %d: рукопожатие прошло, шифр %s, MTU %d (поток), ключи меняются каждые %d МиБ",
 		id, tx.Kind(), mtu, noise.EpochBytes>>20)
-	info := StreamInfo{Transport: "tcp", Cipher: tx.Kind().String(), MTU: mtu, Channel: p.channel}
+	info := StreamInfo{Connection: id, Transport: "tcp", Cipher: tx.Kind().String(), MTU: mtu, Channel: p.channel}
 	if _, ok := nc.(noise.DatagramConn); ok {
 		info.Transport = "quic"
 	}
@@ -318,24 +289,12 @@ func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *pre
 		}
 		return nil, c.probe.measure(st, tx, rx)
 	}
-	// Сообщаем хабу рабочий размер тем же служебным кадром, что и в поддельном TCP: по нему он
-	// подрезает MSS обратного трафика для ЭТОЙ сессии.
-	{
-		row := make([]byte, wire.HdrRoom+8+wire.Tag)
-		if n := wire.MTUBuild(row[wire.HdrRoom:wire.HdrRoom+8], mtu); n > 0 {
-			if err := c.streamSend(st, tx, row, n); err != nil {
-				return nil, err
-			}
-			live.tx.Store(nowMS())
-		}
-	}
-
+	live.tx.Store(nowMS())
 	if id == 0 {
 		c.applyMTU(dev, dev.Name(), mtu, "согласовано в рукопожатии (поток)")
 	}
 	if id == 0 && c.opt.StreamState != nil {
 		c.opt.StreamState(mtu)
-		defer c.opt.StreamState(0)
 	}
 	c.mtuPub.Store(int64(mtu))
 	c.stats.up.Add(1)
@@ -359,7 +318,7 @@ func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *pre
 	go func() { done <- c.streamWatch(sctx, live) }()
 	ready := make(chan *prepared)
 	joined := make(chan struct{})
-	if live.monitor != nil && c.opt.Conf.Transport == "auto" {
+	if live.monitor != nil {
 		go func() { defer close(joined); c.change(sctx, live.monitor, ready) }()
 	} else {
 		close(joined)
@@ -367,10 +326,19 @@ func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *pre
 	var next *prepared
 	var err error
 	count := workers
-	select {
-	case err = <-done:
-		count--
-	case next = <-ready:
+	for {
+		select {
+		case err = <-done:
+			count--
+		case proposed := <-ready:
+			if c.stillEligible(live.monitor, proposed) && c.activate(ctx, proposed) == nil {
+				next = proposed
+			} else {
+				proposed.close()
+				continue
+			}
+		}
+		break
 	}
 	c.lanes[id].CompareAndSwap(live, nil)
 	stop()
@@ -429,7 +397,12 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 	last := nowMS()
 	lastProbe := int64(0)
 	lastReport := nowMS()
-	var more bool
+	// Старый читатель мог получить единственный сигнал Wintun и
+	// уступить устройство уже подготовленной сессии.
+	more := live.monitor != nil && live.monitor.current.event != nil
+	if more {
+		lastReport -= streamProbeMS
+	}
 	send := func(n int) error { live.write.Lock(); defer live.write.Unlock(); return c.streamSend(st, tx, row, n) }
 	for ctx.Err() == nil {
 		// Проверяем обратное направление по времени даже при непрерывной
@@ -484,6 +457,11 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 			ok = true
 		} else {
 			ok, err = dev.WaitRead(200 * time.Millisecond)
+			// Пока ждали, хаб мог переключить обратный путь. Оставляем
+			// пакет в TUN новому владельцу, не отправляем в закрытую сессию.
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 		}
 		if err != nil {
 			return err
