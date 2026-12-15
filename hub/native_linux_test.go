@@ -29,6 +29,7 @@ import (
 	"github.com/splify2/xsteer/conf"
 	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/route"
+	"github.com/splify2/xsteer/tests/xtun/latency"
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/tun"
 )
@@ -36,6 +37,7 @@ import (
 // Стенд без CAP_NET_ADMIN. Задержка стоит между внутренним TCP и
 // чтением TUN. Транспорт самого туннеля работает через loopback.
 type benchTun struct {
+	echo   *benchEcho
 	l      *channel.Endpoint
 	q      chan scheduled
 	ready  chan []byte
@@ -71,6 +73,10 @@ func (d *benchTun) Read(b []byte) (int, error) {
 	return copy(b, p), nil
 }
 func (d *benchTun) Write(b []byte) (int, error) {
+	if d.echo != nil && len(b) >= 120 && (b[9] == 17 || b[9] == 1) {
+		d.reflect(b)
+		return len(b), nil
+	}
 	p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(bytes.Clone(b))})
 	d.l.InjectInbound(ipv4.ProtocolNumber, p)
 	p.DecRef()
@@ -166,6 +172,12 @@ func TestNative(t *testing.T) {
 		t.Fatal("XS_BYTES должен быть положительным")
 	}
 	s, d := newBenchStack(t, ctx, [4]byte{10, 79, 0, slot}, 1439, 4<<20, sender, link)
+	if os.Getenv("XS_LATENCY") == "1" {
+		if link != nil {
+			t.Fatal("для XS_LATENCY нужен XS_OUTER=1")
+		}
+		d.echo = &benchEcho{hub: hub}
+	}
 	addr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 79, 0, 1}), Port: 5201}
 	portFile := filepath.Join(dir, "port")
 	var dev tun.Device = d
@@ -248,7 +260,11 @@ func TestNative(t *testing.T) {
 		if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
 			t.Fatal(err)
 		}
-		fmt.Printf("Hub dropped %d\n", h.stats.dropped.Load())
+		stats := h.flows.Snapshot(time.Now(), &h.qstats)
+		fmt.Printf("Hub dropped %d classes %+v\n", h.stats.dropped.Load(), stats)
+		if d.echo != nil && os.Getenv("XS_ASSERT_FAST") == "1" && stats.Fast < 2 {
+			t.Fatal("хаб не видит игру и ICMP")
+		}
 		return
 	}
 	port, e := os.ReadFile(portFile)
@@ -279,6 +295,18 @@ func TestNative(t *testing.T) {
 		t.Fatal(e)
 	}
 	time.Sleep(time.Second)
+	stop := make(chan struct{})
+	if d.echo != nil {
+		go latency.Run(stop, d.probe)
+		time.Sleep(3 * time.Second)
+		state := user.Snapshot("")
+		fmt.Printf("IDLE classes %+v\n", state.Classes)
+		if os.Getenv("XS_ASSERT_FAST") == "1" && (state.Classes.Fast != 2 || state.Conns != cc) {
+			close(stop)
+			t.Fatalf("до открытия TCP ожидаются ICMP и игра в Fast на %d путях", cc)
+		}
+	}
+	start := time.Now()
 	c, err := gonet.DialContextTCP(ctx, s, addr, ipv4.ProtocolNumber)
 	if err != nil {
 		t.Fatal(err)
@@ -294,6 +322,12 @@ func TestNative(t *testing.T) {
 		}
 	} else {
 		elapsed = benchReceive(t, c, size)
+	}
+	if d.echo != nil {
+		close(stop)
+		end := time.Now()
+		time.Sleep(500 * time.Millisecond)
+		d.report(start, end)
 	}
 	speed := float64(size) * 8 / elapsed.Seconds() / 1e6
 	js, _ := json.Marshal(user.Snapshot(""))

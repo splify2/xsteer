@@ -5,7 +5,7 @@ umask 077
 XS_WORK=$(mktemp -d)
 export XS_WORK
 export XS_MODE=${XS_MODE:-tcp} XS_CONNS=${XS_CONNS:-1}
-if [ "${XS_OUTER:-0}" = 1 ] && [ "$XS_MODE" != quic ]; then
+if [ "${XS_OUTER:-0}" = 1 ] && [ "$XS_MODE" != quic ] && [ "$XS_MODE" != auto ]; then
  echo "Внешняя задержка поддерживает только QUIC" >&2
  rmdir "$XS_WORK"
  exit 1
@@ -18,7 +18,7 @@ cleanup(){
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
-go run ./tests/xtun "$XS_WORK"
+if [ -n "${XS_FIXTURE:-}" ]; then "$XS_FIXTURE" "$XS_WORK"; else go run ./tests/xtun "$XS_WORK"; fi
 bin=${XS_BENCH_BIN:-$XS_WORK/bench}
 if [ -z "${XS_BENCH_BIN:-}" ]; then go test -c -tags xtunbench -o "$bin" ./hub; fi
 XS_ROLE=hub taskset -c "${XS_CPU:-0}" "$bin" -test.run '^TestNative$' -test.v -test.timeout 120s >"$XS_WORK/hub.log" 2>&1 &

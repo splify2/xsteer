@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"sync"
 	"syscall"
@@ -87,12 +86,15 @@ func TestUDPDelay(t *testing.T) {
 				case <-ctx.Done():
 					return
 				case p := <-l.q:
-					// Sleep на последние микросекунды сам создаёт всплеск.
-					if wait := time.Until(p.due); wait > time.Millisecond {
-						time.Sleep(wait - time.Millisecond)
-					}
-					for time.Until(p.due) > 0 {
-						runtime.Gosched()
+					// Короткий nanosleep не занимает CPU и не группирует
+					// пакеты в миллисекундные серии таймера Go.
+					for wait := time.Until(p.due); wait > 0; wait = time.Until(p.due) {
+						if wait > time.Millisecond {
+							time.Sleep(wait - time.Millisecond)
+							continue
+						}
+						ts := unix.NsecToTimespec(int64(wait))
+						_ = unix.Nanosleep(&ts, nil)
 					}
 					if _, err := p.socket.WriteToUDPAddrPort(p.b[:p.n], p.dest); err != nil {
 						fail(err)
@@ -112,6 +114,7 @@ func TestUDPDelay(t *testing.T) {
 			c.Close()
 		}
 		wg.Wait()
+		fmt.Printf("Peak us down %d up %d\n", down.link.peak.Microseconds(), up.link.peak.Microseconds())
 		fmt.Printf("UDP policer %d\n", down.link.dropped.Load()+up.link.dropped.Load())
 	}()
 	route := func(l *lane, c *net.UDPConn, dest netip.AddrPort, b []byte, sz int) {

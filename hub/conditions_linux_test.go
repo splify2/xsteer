@@ -28,19 +28,27 @@ func benchInt(t *testing.T, name string, fallback int) int {
 // Джиттер меняется раз в 5 мс, порядок сохраняется. Обратная очередь
 // группирует подтверждения. Полисер отбрасывает сверх лимита без ожидания.
 type benchLink struct {
-	next, change         time.Time
-	jitter, delay, group time.Duration
-	rng                  *rand.Rand
-	limit                *rate.Limiter
-	dropped              atomic.Uint64
-	mbps                 int
+	next, change              time.Time
+	propagation, buffer, peak time.Duration
+	loss                      int
+	jitter, delay, group      time.Duration
+	rng                       *rand.Rand
+	limit                     *rate.Limiter
+	dropped                   atomic.Uint64
+	mbps                      int
 }
 
 func newBenchLink(t *testing.T, reverse bool) *benchLink {
 	l := &benchLink{
-		mbps:   benchInt(t, "XS_LINE_MBPS", 1000),
-		rng:    rand.New(rand.NewPCG(1, 2)),
-		jitter: time.Duration(benchInt(t, "XS_JITTER_US", 0)) * time.Microsecond,
+		propagation: time.Duration(benchInt(t, "XS_DELAY", 13)) * time.Millisecond,
+		buffer:      time.Duration(benchInt(t, "XS_BUFFER", 0)) * time.Millisecond,
+		loss:        benchInt(t, "XS_LOSS", 0),
+		mbps:        benchInt(t, "XS_LINE_MBPS", 1000),
+		rng:         rand.New(rand.NewPCG(1, 2)),
+		jitter:      time.Duration(benchInt(t, "XS_JITTER_US", 0)) * time.Microsecond,
+	}
+	if l.loss > 100 {
+		t.Fatal("XS_LOSS должен быть в пределах 0…100")
 	}
 	if l.mbps == 0 {
 		t.Fatal("XS_LINE_MBPS должен быть положительным")
@@ -58,7 +66,12 @@ func (l *benchLink) schedule(at time.Time, size int) (time.Time, bool) {
 		l.change = at.Add(5 * time.Millisecond)
 		l.delay = time.Duration(l.rng.Int64N(int64(l.jitter) + 1))
 	}
-	due := at.Add(13*time.Millisecond + l.delay)
+	due := at.Add(l.propagation + l.delay)
+	if l.loss > 0 && l.rng.IntN(100) < l.loss || l.buffer > 0 && l.next.Sub(due) > l.buffer {
+		l.dropped.Add(1)
+		return time.Time{}, false
+	}
+	l.peak = max(l.peak, l.next.Sub(due))
 	if due.After(l.next) {
 		l.next = due
 	}
@@ -89,7 +102,37 @@ func TestBenchLink(t *testing.T) {
 	}
 }
 
+func TestBenchLinkBuffer(t *testing.T) {
+	t.Setenv("XS_DELAY", "20")
+	t.Setenv("XS_LINE_MBPS", "200")
+	t.Setenv("XS_BUFFER", "150")
+	t.Setenv("XS_ACK_US", "0")
+	t.Setenv("XS_JITTER_US", "0")
+	t.Setenv("XS_LOSS", "0")
+	link := newBenchLink(t, true)
+	start := time.Unix(1, 0)
+	for i := range 2501 {
+		at, ok := link.schedule(start, 1500)
+		if !ok || at.Sub(start) != 20*time.Millisecond+time.Duration(i+1)*60*time.Microsecond {
+			t.Fatal("время выхода", i, at)
+		}
+	}
+	if _, ok := link.schedule(start, 1500); ok || link.peak != 150*time.Millisecond {
+		t.Fatal("переполнение", link.peak)
+	}
+	if _, ok := link.schedule(start.Add(time.Second), 1500); !ok {
+		t.Fatal("очередь не освободилась")
+	}
+	link.loss = 100
+	if _, ok := link.schedule(start.Add(time.Second), 1500); ok || link.dropped.Load() != 2 {
+		t.Fatal("потери", link.dropped.Load())
+	}
+}
+
 func TestBenchJitterKeepsOrder(t *testing.T) {
+	t.Setenv("XS_DELAY", "13")
+	t.Setenv("XS_LOSS", "0")
+	t.Setenv("XS_BUFFER", "0")
 	t.Setenv("XS_JITTER_US", "2000")
 	t.Setenv("XS_LINE_MBPS", "500")
 	t.Setenv("XS_ACK_US", "0")
