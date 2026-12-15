@@ -149,3 +149,32 @@ func TestFlightGuardWaitsForFeedback(t *testing.T) {
 		t.Fatal("длительная очередь", g.limit)
 	}
 }
+
+func TestFlightGuardGroupedACK(t *testing.T) {
+	var g flightGuard
+	start := monotime.Now()
+	// Задержка линии 13 мс в каждую сторону. В обратном направлении
+	// подтверждения приходят раз в 20 мс даже при пустой прямой очереди.
+	ack := func(ms int) {
+		g.ack(start.Add(time.Duration(ms)*time.Millisecond), 26*time.Millisecond, 40*time.Millisecond, 14000, 28000)
+	}
+	ack(0)
+	ack(20)
+	if g.limit == 0 {
+		t.Fatal("однократная пауза отключила контроль очереди")
+	}
+	for i := 2; i <= 10; i++ {
+		for range 4 {
+			ack(i * 20)
+		}
+		if g.limit != 0 {
+			t.Fatalf("группа %d зажала окно до %d", i, g.limit)
+		}
+	}
+	for i := 201; i <= 220; i++ {
+		ack(i)
+	}
+	if g.limit == 0 {
+		t.Fatal("при непрерывных ACK контроль очереди не возобновился")
+	}
+}

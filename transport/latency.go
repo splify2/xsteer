@@ -96,7 +96,7 @@ func (s *delaySender) OnPacketAcked(n cc.PacketNumber, b, prior cc.ByteCount, at
 }
 
 type flightGuard struct {
-	start                  monotime.Time
+	start, last, pause     monotime.Time
 	lowest                 time.Duration
 	delivered, peak, limit cc.ByteCount
 }
@@ -106,9 +106,21 @@ func (g *flightGuard) ack(now monotime.Time, base, rtt time.Duration, b, prior c
 		g.limit = 0
 		return
 	}
+	// Две длинные паузы за два RTT означают, что ACK идут группами.
+	// Тогда даже минимум за пол-RTT может измерять ожидание следующей
+	// группы на обратном пути. Оставляем штатное окно BBR или Brutal
+	// до появления непрерывной серии. Одной паузы для сброса мало.
+	if !g.last.IsZero() && now.Sub(g.last) >= max(10*time.Millisecond, base/2) {
+		if !g.pause.IsZero() && now.Sub(g.pause) <= 2*base {
+			*g = flightGuard{start: now, last: now, pause: now, lowest: rtt}
+			return
+		}
+		g.pause = now
+	}
+	g.last = now
 	elapsed := now.Sub(g.start)
 	if g.start.IsZero() || elapsed > max(4*base, 500*time.Millisecond) {
-		*g = flightGuard{start: now, lowest: rtt}
+		*g = flightGuard{start: now, last: now, lowest: rtt}
 		return
 	}
 	// В установившемся режиме отсчёт на границе принадлежит
