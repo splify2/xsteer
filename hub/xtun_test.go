@@ -58,9 +58,22 @@ func TestXTunStriping(t *testing.T) {
 }
 
 func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
+	runXTun(t, rights, conns, mode, false)
+}
+
+func TestXTunRekey(t *testing.T) {
+	runXTun(t, provider.Tun, 1, "quic", true)
+}
+
+func runXTun(t *testing.T, rights uint16, conns int, mode string, rekey bool) {
 	timeout := 6 * time.Second
 	if conns > 1 {
 		timeout = 10 * time.Second
+	}
+	lifetime := uint64(600)
+	if rekey {
+		timeout = 12 * time.Second
+		lifetime = 20
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
@@ -74,7 +87,7 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 			t.Fatal(err)
 		}
 		pub := [32]byte(k.PublicKey().Bytes())
-		chain, err := (provider.Cert{Role: role, Key: pub, Rights: rights, End: uint64(time.Now().Unix()) + 600}).Sign(issuer)
+		chain, err := (provider.Cert{Role: role, Key: pub, Rights: rights, End: uint64(time.Now().Unix()) + lifetime}).Sign(issuer)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -130,6 +143,9 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 	}()
 	serve := func() chan struct{} {
 		nc, err := acceptConn()
+		if rekey && h.connections[0].Load() != 0 && h.slots(0)[0].Load() == nil {
+			t.Fatal("исчез действующий слот до начала нового рукопожатия")
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -213,7 +229,9 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 	}
 	for i, n := range []int{64, 1300, 96} {
 		if i == 2 {
-			c.NetChanged()
+			if !rekey {
+				c.NetChanged()
+			}
 			old := done
 			done = serve()
 			select {

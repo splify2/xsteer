@@ -42,11 +42,11 @@ func (c *Client) watchNet(ctx context.Context) {
 		case !ok:
 			c.logf("сеть: пути к %s больше нет — жду, когда вернётся", c.hub.str)
 		case !had:
-			c.logf("сеть: путь к %s появился — поднимаю соединения сразу", c.hub.str)
+			c.logf("сеть: путь к %s появился — проверяю соединения", c.hub.str)
 		default:
-			c.logf("сеть: адрес выхода к %s сменился — поднимаю соединения заново", c.hub.str)
+			c.logf("сеть: адрес выхода к %s сменился — проверяю соединения", c.hub.str)
 		}
 		have, had = now, ok
-		c.bumpNet()
+		c.bumpNet(true)
 	}
 }

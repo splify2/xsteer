@@ -220,17 +220,21 @@ type Client struct {
 	// netMu и netWait — оповещение ждущих. Канал ЗАКРЫВАЕТСЯ на изменении и заменяется новым:
 	// закрытие — единственный способ разбудить сразу всех, не заводя списка подписчиков.
 	netMu   sync.Mutex
-	netWait chan struct{}
+	netWait *netEvent
 
 	wg sync.WaitGroup
 }
 
-// netChanged — канал, который закроется при следующем изменении сети.
-func (c *Client) netChanged() <-chan struct{} {
+type netEvent struct {
+	done chan struct{}
+	roam bool // записывается под netMu до закрытия done
+}
+
+func (c *Client) netChanged() *netEvent {
 	c.netMu.Lock()
 	defer c.netMu.Unlock()
 	if c.netWait == nil {
-		c.netWait = make(chan struct{})
+		c.netWait = &netEvent{done: make(chan struct{})}
 	}
 	return c.netWait
 }
@@ -239,7 +243,7 @@ func (c *Client) netChanged() <-chan struct{} {
 // NetChanged говорит клиенту, что сеть под ним сменилась: все соединения надо переподнять, не
 // дожидаясь таймаутов. Для тех, кто отключил своё слежение ключом NoNetWatch и получает
 // извещения от платформы (NWPathMonitor на iOS, ConnectivityManager на Android).
-func (c *Client) NetChanged() { c.bumpNet() }
+func (c *Client) NetChanged() { c.bumpNet(false) }
 
 // StateNow — снимок состояния без файла на диске. Тот же, что пишет StatePath.
 func (c *Client) StateNow() State {
@@ -250,11 +254,12 @@ func (c *Client) StateNow() State {
 	return c.Snapshot(name)
 }
 
-func (c *Client) bumpNet() {
+func (c *Client) bumpNet(roam bool) {
 	c.netGen.Add(1)
 	c.netMu.Lock()
 	if c.netWait != nil {
-		close(c.netWait)
+		c.netWait.roam = roam
+		close(c.netWait.done)
 		c.netWait = nil
 	}
 	c.netMu.Unlock()
@@ -771,172 +776,32 @@ func (c *Client) closeDevs() {
 	}
 }
 
-// Сторож маршрута по умолчанию.
-const (
-	// guardTick — как часто сторож смотрит на живость. Секунда: реагировать быстрее незачем,
-	// медленнее — значит дольше держать человека без сети.
-	guardTick = time.Second
-	// guardFresh — насколько свежим должен быть последний кадр от хаба, чтобы у туннеля появилось
-	// ПРАВО взять маршрут по умолчанию. Пять секунд: проба уходит раз в две, так что три
-	// пропущенных подряд — уже не случайность.
-	guardFresh = 5 * time.Second
-	// guardTrial — испытательный срок: сколько ждать ПЕРВОГО настоящего пакета после того, как
-	// маршрут по умолчанию уведён в туннель.
-	//
-	// Отдельная ступень нужна потому, что эхо на пробу НЕ доказывает пересылки. Стенд показал
-	// ровно такой хаб: пробы он отражает (значит жив и ключи сошлись), а IP-пакеты не везёт
-	// никуда. По одному эху туннель выглядел работающим, и маршрут уходил в никуда.
-	//
-	// Восемь секунд — это ровно то время, на которое человек остаётся без сети, если хаб не
-	// пересылает трафик, поэтому оно взято по нижней границе разумного: рабочий туннель
-	// возвращает первый же пакет за миллисекунды, а не за секунды. Простой машины на приговор не
-	// влияет — если мы сами ничего не отправили, судить не о чем, и срок продлевается.
-	guardTrial = 8 * time.Second
-	// guardStall — сколько терпеть отсутствие ответов на УЖЕ подтверждённом туннеле.
-	//
-	// Пятнадцать секунд, а не пять: маршрут отдаётся дороже, чем берётся. Короткая пауза бывает
-	// от смены сети или сна машины, и дёргать маршрут на каждой было бы хуже самой болезни.
-	guardStall = 15 * time.Second
-	// guardBackoff — пауза после неудачного испытания. Без неё сторож брал бы маршрут и отдавал
-	// его по кругу, и человек получал бы сеть, мигающую раз в десять секунд, — это хуже, чем
-	// честное «туннель не поднялся».
-	guardBackoff = 60 * time.Second
-	// guardQuiet — как часто повторять жалобу, пока туннель не ожил. Раз в полминуты: чаще —
-	// журнал, в котором не видно ничего другого.
-	guardQuiet = 30 * time.Second
-)
-
-// routeGuard решает, держит ли туннель маршрут по умолчанию.
-//
-// ЗАЧЕМ ОН ЕСТЬ. Полный туннель забирает весь исходящий трафик машины. Если канал при этом
-// ничего не несёт, у человека не «не работает VPN», у него НЕ РАБОТАЕТ ИНТЕРНЕТ — и отличить
-// одно от другого снаружи нечем: браузер одинаково молчит. Именно так и выглядел отказ на живом
-// стенде, и лечился он только Ctrl-C.
-//
-// ЧТО СЧИТАЕТСЯ ДОКАЗАТЕЛЬСТВОМ. Рукопожатие — не доказательство: хаб может узнать нас, принять
-// и подтвердить каждый сегмент и не отправить обратно ничего. Доказательство — кадр ОТ хаба:
-// эхо на пробу или пользовательский пакет. Пока его нет, маршрут по умолчанию остаётся у
-// физического интерфейса, и человек просто видит «туннель не поднялся» при работающей сети.
-//
-// ЧТО БУДЕТ, ЕСЛИ ТУННЕЛЬ УМРЁТ ПОЗЖЕ. Сторож вернёт маршрут обратно. Это осознанный выбор в
-// пользу связи, а не в пользу тайны: трафик, который шёл в туннель, пойдёт открыто. Кому нужно
-// обратное — тому --kill-switch, и тогда сторож маршрут не отдаёт никогда.
+// После первого аутентифицированного ответа полный маршрут принадлежит
+// TUN до явной остановки. Возврат физического /0 по таймеру раскрывал
+// пакеты во время обрыва. Блокировку до подключения обеспечивает Kill Switch.
 func (c *Client) routeGuard(ctx context.Context, name string) {
-	t := time.NewTicker(guardTick)
+	t := time.NewTicker(time.Second)
 	defer t.Stop()
-
-	// Состояния сторожа. Испытание отделено от подтверждения намеренно: право взять маршрут даёт
-	// живость хаба, а удержать — только настоящие пакеты.
-	const (
-		stWait  = iota // маршрут у физического интерфейса, ждём живости хаба
-		stTrial        // маршрут в туннеле, ждём ПЕРВОГО настоящего пакета
-		stOK           // туннель подтверждён пакетами
-	)
-	state := stWait
-	var lastQuiet, trialStart, retryAfter int64
-	var txAt, rxAt uint64 // снимки счётчиков на начало окна ожидания
-	var okSince int64
-
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
-		now := nowMS()
-		lastFrame := c.stats.lastRx.Load()
-		alive := lastFrame != 0 && now-lastFrame < guardFresh.Milliseconds()
-		tx, rx := c.stats.txPkts.Load(), c.stats.rxPkts.Load()
-
-		switch state {
-		case stWait:
-			if !alive || now < retryAfter {
-				if now-lastQuiet >= guardQuiet.Milliseconds() {
-					why := "хаб не прислал ни одного кадра"
-					if now < retryAfter {
-						why = fmt.Sprintf("испытание не прошло, следующая попытка через %d с",
-							(retryAfter-now)/1000)
-					} else if lastFrame != 0 {
-						why = fmt.Sprintf("от хаба ничего нет %d с", (now-lastFrame)/1000)
-					}
-					c.logf("полный туннель НЕ включён: %s. Сеть работает как обычно", why)
-					lastQuiet = now
-				}
-				continue
-			}
-			if err := tun.DefaultRouteUp(name); err != nil {
-				c.logf("маршрут по умолчанию не удалось увести в туннель: %v", err)
-				retryAfter = now + guardBackoff.Milliseconds()
-				continue
-			}
-			c.defaultUp.Store(true)
-			state, trialStart, txAt, rxAt = stTrial, now, tx, rx
-			c.logf("%s: хаб отвечает — пробую увести маршрут по умолчанию в туннель "+
-				"(испытание %d с)", name, int(guardTrial.Seconds()))
-
-		case stTrial:
-			if rx > rxAt {
-				state, okSince = stOK, now
-				c.logf("%s: туннель понёс трафик — полный туннель включён", name)
-				continue
-			}
-			if now-trialStart < guardTrial.Milliseconds() {
-				continue
-			}
-			// Срок вышел. Если мы за это время ничего и не отправляли, судить не о чем: машина
-			// просто молчала. Продлеваем, а не караем — иначе туннель на простаивающей машине
-			// снимался бы сам собой.
-			if tx == txAt {
-				trialStart = now
-				continue
-			}
-			if c.opt.KillSwitch || c.opt.KeepDefaultRoute {
-				state, okSince = stOK, now
-				c.logf("%s: за %d с из туннеля не пришло ни одного пакета, но --kill-switch "+
-					"держит маршрут: трафик наружу НЕ идёт", name, int(guardTrial.Seconds()))
-				continue
-			}
-			c.defaultUp.Store(false)
-			tun.DefaultRouteDown(name)
-			state, retryAfter = stWait, now+guardBackoff.Milliseconds()
-			lastQuiet = now
-			c.logf("ВНИМАНИЕ: хаб отвечает на служебные кадры, но за %d с не вернул НИ ОДНОГО "+
-				"пакета — похоже, он не пересылает трафик. Маршрут по умолчанию возвращён "+
-				"физическому интерфейсу, сеть работает как обычно. Следующая попытка через %d с "+
-				"(--kill-switch запрещает такой возврат)",
-				int(guardTrial.Seconds()), int(guardBackoff.Seconds()))
-
-		case stOK:
-			if rx > rxAt {
-				rxAt, txAt, okSince = rx, tx, now
-				continue
-			}
-			// Тишина считается ТОЛЬКО при активной отправке: молчание на покое — это покой.
-			if tx == txAt || now-okSince < guardStall.Milliseconds() {
-				if tx == txAt {
-					okSince = now
-				}
-				continue
-			}
-			if c.opt.KillSwitch || c.opt.KeepDefaultRoute {
-				if now-lastQuiet >= guardQuiet.Milliseconds() {
-					c.logf("туннель молчит %d с, но --kill-switch держит маршрут: трафик наружу "+
-						"НЕ идёт", (now-okSince)/1000)
-					lastQuiet = now
-				}
-				continue
-			}
-			c.defaultUp.Store(false)
-			tun.DefaultRouteDown(name)
-			state, retryAfter = stWait, now+guardBackoff.Milliseconds()
-			lastQuiet = now
-			c.logf("ВНИМАНИЕ: туннель перестал возвращать пакеты (%d с) — маршрут по умолчанию "+
-				"возвращён физическому интерфейсу, трафик пошёл ОТКРЫТО", (now-okSince)/1000)
+		last := c.stats.lastRx.Load()
+		if last == 0 || nowMS()-last >= 5000 {
+			continue
 		}
+		if err := tun.DefaultRouteUp(name); err != nil {
+			c.logf("не удалось включить полный туннель: %v", err)
+			continue
+		}
+		c.defaultUp.Store(true)
+		c.logf("%s: полный маршрут остаётся в туннеле до остановки", name)
+		return
 	}
 }
 
-// defaultConns — по одному соединению на ядро, но не больше предела.
 func defaultConns() int {
 	n := numCPU()
 	if n > wire.ConnsMax {
@@ -991,12 +856,13 @@ func (c *Client) worker(ctx context.Context, id int, dev tun.Device, devName str
 		select {
 		case <-ctx.Done():
 			return
-		case <-changed:
+		case <-changed.done:
 			c.retryUDP[id] = time.Time{}
 			wait = redialMin
 		case <-time.After(wait):
-			if wait *= 2; wait > redialMax {
-				wait = redialMax
+			wait = min(2*wait, redialMax)
+			if c.recovering() {
+				wait = redialMin
 			}
 		}
 	}
