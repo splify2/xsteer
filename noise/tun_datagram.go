@@ -46,6 +46,8 @@ const (
 // Две очереди на направление передачи. Запись в QUIC может блокироваться:
 // она выполняется вне замков сессии и не удерживает отправителя другого пира.
 type TunPackets struct {
+	client         bool
+	path           datagramPath
 	sendMu         sync.Mutex
 	ackBatchUntil  time.Time
 	closed         bool
@@ -57,7 +59,7 @@ type TunPackets struct {
 	high           chan queuedPacket
 	nc             net.Conn
 	keys           *Datagrams
-	out            chan queuedPacket
+	legacyACK      chan queuedPacket
 	drop           func(DropReason)
 	wg             sync.WaitGroup
 	sent, received atomic.Uint64
@@ -78,36 +80,22 @@ func (hs *HS) NewTunPacketsWithStats(nc net.Conn, tx, rx *Keys, ch Channel, drop
 	if err != nil {
 		return nil, err
 	}
-	return &TunPackets{fec: hs.ClassFlag&hs.Peer.Flags&FlagClasses != 0, high: make(chan queuedPacket, 16), nc: nc, keys: keys, out: make(chan queuedPacket, 32), drop: drop}, nil
+	keys.wide = hs.XLoss
+	if hs.XLoss {
+		if nc, ok := nc.(interface{ EnableXLoss() }); ok {
+			nc.EnableXLoss()
+		}
+	}
+	return &TunPackets{client: hs.roleInit, fec: hs.ClassFlag&hs.Peer.Flags&FlagClasses != 0, high: make(chan queuedPacket, 16), nc: nc, keys: keys, legacyACK: make(chan queuedPacket, 4), drop: drop}, nil
 }
 
-// Send возвращает false для записей, которые нужно везти потоком. Срочные
-// отправители сериализуют только шифрование DATAGRAM, отдельно от потока.
-func (p *TunPackets) Send(b []byte) bool {
-	if p == nil || len(b) > DatagramMax || wire.FrameKind(b) != wire.KindIPv4 {
-		return false
-	}
-	p.sendMu.Lock()
-	defer p.sendMu.Unlock()
-	if p.closed {
-		return true
-	}
-	// Только sendMu позволяет публиковать DATAGRAM. Если места нет,
-	// оставляем кадр вызывающему для обычной записи потока. Номер
-	// DATAGRAM не расходуется и дубликат в другом канале невозможен.
-	if len(p.out) == cap(p.out) {
-		return false
-	}
-	p.enqueue(b, p.out)
-	return true
-}
 func (p *TunPackets) SetCounters(c *qos.Counters) {
 	if p != nil {
 		p.counters = c
 	}
 }
 func (p *TunPackets) Priority(b []byte) bool {
-	if p == nil || len(b) > DatagramMax || wire.FrameKind(b) != wire.KindIPv4 {
+	if p == nil || len(b) > p.MTU() || p.path.blocked.Load() || wire.FrameKind(b) != wire.KindIPv4 {
 		return false
 	}
 	p.sendMu.Lock()
@@ -119,15 +107,18 @@ func (p *TunPackets) Priority(b []byte) bool {
 	// срочной очереди и не включаем ACK в её группы FEC. При заполнении
 	// возвращаем пакет писателю Fast, не расходуя номер DATAGRAM.
 	if qos.PureACK(b) {
+		if p.Wide() {
+			return false
+		} // в отдельную полосу ACK писателя
 		now := time.Now()
 		if now.Before(p.ackBatchUntil) {
 			return false
 		}
-		if len(p.out) >= 4 {
+		if len(p.legacyACK) >= cap(p.legacyACK) {
 			p.ackBatchUntil = now.Add(50 * time.Millisecond)
 			return false
 		}
-		p.enqueue(b, p.out)
+		p.enqueue(b, p.legacyACK)
 		return true
 	}
 	send := func(data []byte) { p.enqueue(data, p.high) }
@@ -148,7 +139,9 @@ func (p *TunPackets) enqueue(b []byte, q chan queuedPacket) {
 	if e == nil {
 		select {
 		case q <- queuedPacket{sealed, at}:
-			p.sent.Add(uint64(len(b)))
+			if b[0] != dgEcho {
+				p.sent.Add(uint64(len(b)))
+			}
 			return
 		default:
 		}
@@ -165,7 +158,7 @@ func (p *TunPackets) next(ctx context.Context, burst *int) (queuedPacket, bool) 
 		}
 	}
 	select {
-	case v := <-p.out:
+	case v := <-p.legacyACK:
 		*burst = 0
 		return v, true
 	default:
@@ -176,7 +169,7 @@ func (p *TunPackets) next(ctx context.Context, burst *int) (queuedPacket, bool) 
 	case v := <-p.high:
 		*burst++
 		return v, true
-	case v := <-p.out:
+	case v := <-p.legacyACK:
 		*burst = 0
 		return v, true
 	}
@@ -185,7 +178,16 @@ func (p *TunPackets) next(ctx context.Context, burst *int) (queuedPacket, bool) 
 // Start запускается после проверки обоих Finished. Доставка использует тот
 // же обработчик IP и те же проверки адресов, что и поток.
 func (p *TunPackets) Start(ctx context.Context, deliver func([]byte)) {
+	p.StartBatched(ctx, deliver, func() {})
+}
+
+// После первой датаграммы забираем лишь уже готовые. Одна отправка
+// накопленных записей в TUN на серию, без ожидания следующего пакета.
+func (p *TunPackets) StartBatched(ctx context.Context, deliver func([]byte), flush func()) {
 	conn := p.nc.(DatagramConn)
+	if p.Wide() {
+		p.wg.Go(func() { p.probes(ctx) })
+	}
 	p.wg.Go(func() {
 		burst := 0
 		for ctx.Err() == nil {
@@ -205,29 +207,113 @@ func (p *TunPackets) Start(ctx context.Context, deliver func([]byte)) {
 		}
 	})
 	p.wg.Go(func() {
+		poll, pollOK := conn.(interface{ TryReceiveDatagram() []byte })
+		dirty := false
+		emit := func(b []byte) {
+			if len(b) == 0 || b[0] == qos.Ordered && !p.client {
+				p.drop(DropReceive)
+				return
+			}
+			dirty = true
+			deliver(b)
+		}
+		finish := func() {
+			if dirty {
+				flush()
+				dirty = false
+			}
+		}
 		for ctx.Err() == nil {
-			b, err := conn.ReceiveDatagram(ctx)
+			var b []byte
+			var err error
+			if dec := p.path.decoder; dec != nil && !dec.Deadline().IsZero() {
+				if !time.Now().Before(dec.Deadline()) {
+					dec.Expire(time.Now(), p.counters, emit)
+					finish()
+					continue
+				}
+				wait, cancel := context.WithDeadline(ctx, dec.Deadline())
+				b, err = conn.ReceiveDatagram(wait)
+				cancel()
+				if err == context.DeadlineExceeded {
+					dec.Expire(time.Now(), p.counters, emit)
+					finish()
+					continue
+				}
+			} else {
+				b, err = conn.ReceiveDatagram(ctx)
+			}
 			if err != nil {
 				p.nc.Close()
 				return
 			}
-			packet, err := p.keys.Open(b)
-			if err == nil && p.fec && p.counters != nil && len(packet) > 0 && packet[0] == qos.Repair {
-				if p.decoder.Receive(packet, time.Now(), p.counters, deliver) {
-					p.received.Add(uint64(len(packet)))
-				} else {
-					p.drop(DropFEC)
+			p.receive(b, emit)
+			for i := 1; i < 16 && pollOK; i++ {
+				next := poll.TryReceiveDatagram()
+				if next == nil {
+					break
 				}
-				continue
+				p.receive(next, emit)
 			}
-			if err != nil || wire.FrameKind(packet) != wire.KindIPv4 {
-				p.drop(DropReceive)
-				continue
-			}
-			p.received.Add(uint64(len(packet)))
-			deliver(packet)
+			finish()
 		}
 	})
+}
+
+func (p *TunPackets) receive(b []byte, deliver func([]byte)) {
+	packet, err := p.keys.Open(b)
+	if err == nil && p.Wide() && len(packet) > 0 {
+		if p.control(packet) {
+			return
+		}
+		if packet[0] == wire.CtlBatch {
+			var frames [wire.BatchFramesMax][]byte
+			count, valid := 0, true
+			if len(packet) > XLossMTU || !wire.BatchIter(packet, func(b []byte) {
+				valid = valid && qos.PureACK(b)
+				frames[count] = b
+				count++
+			}) || !valid {
+				p.drop(DropReceive)
+			} else {
+				for _, b := range frames[:count] {
+					deliver(b)
+				}
+				p.received.Add(uint64(len(packet)))
+			}
+			return
+		}
+		if packet[0] == qos.BulkRepair && p.counters != nil {
+			if p.path.decoder == nil {
+				p.path.decoder = new(qos.BulkDecoder)
+			}
+			if p.path.decoder.Receive(packet, time.Now(), p.counters, deliver) {
+				p.received.Add(uint64(len(packet)))
+			} else {
+				p.drop(DropFEC)
+			}
+			return
+		}
+		if packet[0] == qos.Ordered && len(packet) >= 29 && len(packet) <= XLossMTU+9 && packet[9]>>4 == 4 && p.client {
+			p.received.Add(uint64(len(packet)))
+			deliver(packet)
+			return
+		}
+	}
+	if err == nil && p.fec && p.counters != nil && len(packet) > 0 && packet[0] == qos.Repair {
+		if p.decoder.Receive(packet, time.Now(), p.counters, deliver) {
+			p.received.Add(uint64(len(packet)))
+		} else {
+			p.drop(DropFEC)
+		}
+		return
+	}
+	if err != nil || len(packet) > p.MTU() || wire.FrameKind(packet) != wire.KindIPv4 {
+		p.drop(DropReceive)
+		return
+	}
+	p.received.Add(uint64(len(packet)))
+	deliver(packet)
 }
 
 // Bytes дополняет позиции надёжного потока для отчётов xlink.
@@ -245,6 +331,9 @@ func (p *TunPackets) Close() {
 	p.wg.Wait()
 	if p.counters != nil {
 		p.decoder.Flush(p.counters)
+		if p.path.decoder != nil {
+			p.path.decoder.Flush(p.counters)
+		}
 	}
 	p.sendMu.Lock()
 	defer p.sendMu.Unlock()

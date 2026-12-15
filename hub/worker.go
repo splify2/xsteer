@@ -593,6 +593,9 @@ func (w *worker) onCtl(s *session, pt []byte) {
 		if own <= 0 || own > mtuCeil {
 			own = mtuCeil
 		}
+		if s.packets.Wide() {
+			own = min(own, noise.XLossMTU)
+		}
 		was := int(s.mtu.Load())
 		// НИЖНЯЯ ГРАНИЦА ОБЯЗАТЕЛЬНА, и она не про разумность значения. По этому числу запись
 		// режется на сегменты (sendTo → SendRecord), поэтому пир, назвавший MTU 1, заставляет хаб
@@ -835,11 +838,9 @@ func (w *worker) sendTo(d *session, row []byte, plen int) {
 		// wire.Stream), поэтому ни закрывать поток, ни менять ключи по объёму не нужно. Ветка
 		// поддельного TCP ниже ретайрится по-прежнему, и там это неизбежно: nonce берётся из
 		// относительного номера последовательности TCP, а он 32-битный по своей природе.
-		if !d.packets.Send(row[wire.HdrRoom : wire.HdrRoom+plen]) {
-			if err := d.tx.WriteTun(d.st, row, plen); err != nil {
-				w.h.stats.dropped.Add(1)
-				return
-			}
+		if err := d.tx.WriteTun(d.st, row, plen); err != nil {
+			w.h.stats.dropped.Add(1)
+			return
 		}
 		d.downPkts.Add(1)
 		w.h.stats.txPkts.Add(1)

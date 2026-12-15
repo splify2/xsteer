@@ -241,11 +241,29 @@ func (c *Client) reconnect(ctx context.Context, id int) (*prepared, error) {
 	} else if last.entry.Addr.IsValid() {
 		home = last.home
 	}
+	// В auto не закрепляем TCP на следующем подключении после
+	// временного отказа UDP. Учитываем маску транспорта из каталога.
+	preferred := func(exit, entry xlink.Path) *prepared {
+		if live.cfg.Transport == "auto" && entry.Transport == 1 && live.modes(entry.Key)&2 != 0 {
+			q := entry
+			q.Transport = 2
+			if exit.Key == q.Key {
+				exit.Transport = 2
+			}
+			if p := attempt(exit, q); p != nil {
+				return p
+			}
+			if exit.Key == entry.Key {
+				exit.Transport = entry.Transport
+			}
+		}
+		return attempt(exit, entry)
+	}
 	if last.entry.Addr.IsValid() {
 		if c.removed(last, list) {
 			reason = xlink.Removed
 		} else if last.home.Key == home.Key {
-			if p := attempt(home, last.entry); p != nil {
+			if p := preferred(home, last.entry); p != nil {
 				return p, nil
 			}
 		}
@@ -263,7 +281,7 @@ func (c *Client) reconnect(ctx context.Context, id int) (*prepared, error) {
 				continue
 			}
 			shared = true
-			if p := attempt(other.home, other.entry); p != nil {
+			if p := preferred(other.home, other.entry); p != nil {
 				return p, nil
 			}
 		}

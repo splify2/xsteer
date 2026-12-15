@@ -175,7 +175,7 @@ func (c *Client) observe(m *monitor, pt []byte, rel uint64) error {
 	r.Delivery.Requested = prev.Delivery.Requested
 	// Без истории не фиксируем скорость на разгоне BBR. Пробуем
 	// Brutal только при повторяющихся потерях на одиночном пути.
-	if m.current.channel.Receive && !c.parallel.Load() && peer.Delivery.Mode == "bbr" && peer.Delivery.Loss > 0 && r.Delivery.Requested == 0 && peer.Delivery.Delivered >= 256 && c.flows.Snapshot(now, &c.qstats).Bulk > 0 {
+	if !m.current.packets.Wide() && m.current.channel.Receive && !c.parallel.Load() && peer.Delivery.Mode == "bbr" && peer.Delivery.Loss > 0 && r.Delivery.Requested == 0 && peer.Delivery.Delivered >= 256 && c.flows.Snapshot(now, &c.qstats).Bulk > 0 {
 		if m.sample != 0 {
 			r.Delivery.Requested = min(noise.MaxReceiveKbps, max(m.sample, peer.Delivery.Delivered))
 		}
@@ -336,7 +336,7 @@ func (c *Client) change(ctx context.Context, m *monitor, ready chan<- *prepared)
 
 func (c *Client) searchPath(ctx context.Context, m *monitor, req *search, round int) *prepared {
 	cur, home := m.current.path, m.home
-	paths := c.alternatives(cur, home, req.list, round, req.demand)
+	paths := c.alternatives(cur, home, req.list, round, req.demand, m.current.packets.Available())
 	c.logf("xlink %d — %s, проверяю путей %d", m.id, req.reason.Text(), len(paths))
 	best, q, ok := xlink.Select(paths, sample(req.report), req.demand, func(p xlink.Path) (xlink.Sample, error) {
 		if current := m.latest.Load(); ctx.Err() != nil || current == nil || current.reason != req.reason || !current.series.Equal(req.series) || time.Since(current.at) > xlink.MaxGap {
@@ -374,8 +374,13 @@ func (c *Client) searchPath(ctx context.Context, m *monitor, req *search, round 
 	return next
 }
 
-func (c *Client) alternatives(cur, home xlink.Path, list xlink.Directory, round int, demand uint32) []xlink.Path {
+func (c *Client) alternatives(cur, home xlink.Path, list xlink.Directory, round int, demand uint32, datagrams bool) []xlink.Path {
 	mode := c.opt.Conf.Transport
+	// Пока работает DATAGRAM, не уходим с него на TCP по результату
+	// короткой пробы. У потока без DATAGRAM сохраняем запасной вход.
+	if mode == "auto" && cur.Transport == 2 && datagrams {
+		mode = "quic"
+	}
 	allowed := func(p xlink.Path) bool {
 		return c.allowed(p.Addr) && (!c.opt.Pinned || p.Key == c.hub.pub) &&
 			(mode != "tcp" || p.Transport == 1) && (mode != "quic" || p.Transport == 2)

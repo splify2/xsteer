@@ -350,7 +350,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, p *handshake, outerU
 		return
 	}
 
-	hs := &noise.HS{Provider: h.opt.Conf.Provider, TunDatagrams: outerUntil == 0 && noise.CanDatagram(nc)}
+	hs := &noise.HS{Provider: h.opt.Conf.Provider, XLoss: true, TunDatagrams: outerUntil == 0 && noise.CanDatagram(nc)}
 	defer hs.Wipe()
 	if err := hs.ServerRead(h.opt.Sec.Priv, rec, nil); err != nil {
 		if outerUntil == 0 && p.release() {
@@ -598,6 +598,9 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, p *handshake, outerU
 	peerKey := hs.PeerStatic
 	stamp := hs.Peer.Stamp
 	peerMTU := int(hs.Peer.MTU)
+	if hs.XLoss {
+		own = min(own, noise.XLossMTU)
+	}
 	hs.Wipe()
 	_ = nc.SetDeadline(time.Time{})
 
@@ -609,7 +612,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, p *handshake, outerU
 	s.batchMax.Store(wire.BatchFramesMax)
 	if st.Until != 0 {
 		s.classes = classes
-		s.out = qos.NewQueue()
+		s.out = packets.Queue()
 		packets.SetCounters(&h.qstats)
 		s.batchMax.Store(1)
 	}
@@ -691,12 +694,15 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, p *handshake, outerU
 		defer func() { stop(); nc.Close(); <-joined }()
 	}
 	if packets != nil {
-		packets.Start(cctx, func(pt []byte) {
+		packets.StartBatched(cctx, func(pt []byte) {
 			s.lastAuth.Store(nowMS())
 			activate()
 			receive.Lock()
 			defer receive.Unlock()
 			w.onFrame(s, pt)
+		}, func() {
+			receive.Lock()
+			defer receive.Unlock()
 			if w.dev != nil && w.flushDevice() != nil {
 				h.stats.dropped.Add(1)
 			}

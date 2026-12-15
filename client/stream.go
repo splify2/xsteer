@@ -213,7 +213,7 @@ func (c *Client) prepare(ctx context.Context, id int, nc net.Conn, path, home xl
 	stop := context.AfterFunc(ctx, func() { nc.Close() })
 	defer stop()
 	st := wire.NewStream(nc)
-	hs := &noise.HS{Provider: c.opt.Conf.Provider, TunDatagrams: path.Key == home.Key && noise.CanDatagram(nc)}
+	hs := &noise.HS{Provider: c.opt.Conf.Provider, XLoss: true, TunDatagrams: path.Key == home.Key && noise.CanDatagram(nc)}
 	defer hs.Wipe()
 	if hs.Provider {
 		hs.ClassFlag = noise.FlagClasses
@@ -282,7 +282,7 @@ func (c *Client) prepare(ctx context.Context, id int, nc net.Conn, path, home xl
 			return nil, err
 		}
 		if p.packets != nil {
-			c.logf("соединение %d: xtun QUIC DATAGRAM до %d байт", id, noise.DatagramMax)
+			c.logf("соединение %d: xtun QUIC DATAGRAM до %d байт", id, p.packets.MTU())
 		}
 	}
 	_ = nc.SetDeadline(time.Time{})
@@ -341,7 +341,7 @@ func (c *Client) runPrepared(ctx context.Context, id int, dev tun.Device, p *pre
 	workers := 3
 	done := make(chan error, 4)
 	if c.opt.Conf.Provider {
-		live.out = qos.NewQueue()
+		live.out = p.packets.Queue()
 		live.classes = p.classes
 		p.packets.SetCounters(&c.qstats)
 		c.lanes[id].Store(live)
@@ -604,10 +604,8 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 				continue
 			}
 		}
-		if !live.packets.Send(row[wire.HdrRoom : wire.HdrRoom+pn]) {
-			if err := send(pn); err != nil {
-				return err
-			}
+		if err := send(pn); err != nil {
+			return err
 		}
 		last = nowMS()
 		live.tx.Store(last)
@@ -675,11 +673,14 @@ func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *nois
 		}()
 	}
 	if live.packets != nil {
-		live.packets.Start(ctx, func(pt []byte) {
+		live.packets.StartBatched(ctx, func(pt []byte) {
 			mu.Lock()
 			defer mu.Unlock()
 			live.rx.Store(nowMS())
 			c.receive(s, id, pt, dev, live)
+		}, func() {
+			mu.Lock()
+			defer mu.Unlock()
 			c.flush(dev)
 		})
 	}

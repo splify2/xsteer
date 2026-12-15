@@ -3,6 +3,7 @@ package noise
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/wire"
@@ -90,17 +91,18 @@ func TestDatagramFallbackBeforeSeal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer keys.Close()
-	p := &TunPackets{keys: keys, out: make(chan queuedPacket, 1),
+	p := &TunPackets{keys: keys, legacyACK: make(chan queuedPacket, 1),
 		drop: func(reason DropReason) { t.Fatalf("потерян кадр %d", reason) }}
 	pkt := make([]byte, 64)
-	pkt[0] = 0x45
-	if !p.Send(pkt) || p.Send(pkt) || keys.seq != 1 {
+	pkt[0], pkt[3], pkt[9], pkt[32], pkt[33] = 0x45, 64, 6, 0xb0, 0x10
+	if !p.Priority(pkt) || p.Priority(pkt) || keys.seq != 1 {
 		t.Fatal("занятый DATAGRAM должен уступить потоку без выделения номера")
 	}
-	if b, err := keys.Open((<-p.out).sealed); err != nil || !bytes.Equal(b, pkt) {
+	if b, err := keys.Open((<-p.legacyACK).sealed); err != nil || !bytes.Equal(b, pkt) {
 		t.Fatal("первый пакет", err)
 	}
-	if !p.Send(pkt) || keys.seq != 2 {
+	p.ackBatchUntil = time.Time{}
+	if !p.Priority(pkt) || keys.seq != 2 {
 		t.Fatal("не возобновлена отправка DATAGRAM")
 	}
 }

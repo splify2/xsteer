@@ -67,23 +67,15 @@ func (h *Hub) transmit(ctx context.Context, s *session, nc net.Conn) {
 			transport.StartStriping(nc)
 			striped = true
 		}
-		dg := false
-		if pkt.Class == qos.Fast {
-			dg = !pkt.ACK && s.packets.Priority(data)
-		} else if pkt.Class != qos.Bulk && !pkt.TCP() {
-			dg = s.packets.Send(data)
-		}
-		packets, payload := 1, len(data)
-		if !h.opt.NoBatch && s.classes && pkt.Class == qos.Bulk && data[0] == qos.Ordered {
+		batch := !h.opt.NoBatch && s.classes
+		row, n, packets, payload := s.packets.Record(s.out, pkt, scratch, batch)
+		if !pkt.Datagram && batch && pkt.Class == qos.Bulk && data[0] == qos.Ordered {
 			var err error
 			packets, payload, err = s.tx.WriteOrdered(s.st, s.out, pkt, scratch)
 			if err != nil {
 				return err
 			}
-		} else if !dg {
-			batch := !h.opt.NoBatch && s.classes && (s.packets == nil || pkt.Class == qos.Bulk || pkt.TCP())
-			row, n, count, size := s.out.StreamRecord(pkt, scratch, batch)
-			packets, payload = count, size
+		} else if !pkt.Datagram {
 			if e := s.tx.WriteTun(s.st, row, n); e != nil {
 				return e
 			}

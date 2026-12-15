@@ -127,6 +127,7 @@ type HS struct {
 	ReceiveFlag  byte
 	Provider     bool
 	TunDatagrams bool
+	XLoss        bool     // предложение до IK, результат после ответа
 	h            [32]byte // транскрипт
 	ck           [32]byte // цепочка ключей
 	k            *Keys    // ключ текущего шага
@@ -278,7 +279,7 @@ func (hs *HS) authKey() (*Keys, error) {
 }
 
 func (hs *HS) begin(a AEAD, rs [32]byte, rnd io.Reader) {
-	*hs = HS{aead: a, rs: rs, rnd: rnd, Provider: hs.Provider, TunDatagrams: hs.TunDatagrams, ClassFlag: hs.ClassFlag}
+	*hs = HS{aead: a, rs: rs, rnd: rnd, Provider: hs.Provider, TunDatagrams: hs.TunDatagrams, XLoss: hs.XLoss, ClassFlag: hs.ClassFlag}
 	if hs.rnd == nil {
 		hs.rnd = rand.Reader
 	}
@@ -367,6 +368,9 @@ func (hs *HS) ClientHello(priv, hubPub [32]byte, sni string, mtu, connID int,
 		Stamp: uint64(time.Now().Unix()),
 	}
 
+	if hs.offerXLoss() {
+		pay.Flags |= flagXLoss
+	}
 	var inner error
 	car := &chello.Carrier{Pub: hs.ePub}
 	// Вся работа msg1 по Noise делается ЗДЕСЬ, потому что ровно здесь впервые есть общий секрет
@@ -580,6 +584,8 @@ func (hs *HS) ClientFinish(in []byte) (tx, rx *Keys, consumed int, err error) {
 		return nil, nil, 0, err
 	}
 	hs.Peer = unpackPayload(plain)
+	hs.XLoss = hs.offerXLoss() && hs.Peer.Flags&(flagTunDatagram|FlagClasses) == flagTunDatagram|FlagClasses &&
+		hs.Peer.MTU > 0 && hs.Peer.MTU <= XLossMTU && string(plain[12:]) == xlossReply
 	if hs.Peer.Ver != ProtoVer || hs.Peer.Flags&FlagProvider != hs.providerFlag() {
 		return nil, nil, 0, ErrVersion
 	}
@@ -813,8 +819,16 @@ func (hs *HS) ServerWrite(mtu int) (out []byte, tx, rx *Keys, err error) {
 	if hs.Provider && hs.ReconnectIP.IsValid() {
 		mine.Flags |= FlagReconnect
 	}
+	hs.XLoss = hs.offerXLoss() && hs.Peer.Flags&flagXLoss != 0 &&
+		mine.Flags&(flagTunDatagram|FlagClasses) == flagTunDatagram|FlagClasses && mtu > 0
+	if hs.XLoss {
+		mine.MTU = min(mine.MTU, XLossMTU)
+	}
 	if err := mine.pack(plain[:], hs.rnd); err != nil {
 		return nil, nil, nil, err
+	}
+	if hs.XLoss {
+		copy(plain[12:], xlossReply)
 	}
 	cell := make([]byte, sidPlain+wire.Tag)
 	if err := hs.encryptAndHash(cell, plain[:]); err != nil {

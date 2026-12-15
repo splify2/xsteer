@@ -45,13 +45,8 @@ func (c *Client) sendQueued(ctx context.Context, p *prepared, live *streamLive) 
 		if tune != nil && pkt.Class != qos.Fast {
 			tune()
 		}
-		b := pkt.Data()
-		dg := pkt.Class == qos.Fast && !pkt.ACK && p.packets.Priority(b) || pkt.Class == qos.Normal && !pkt.TCP() && p.packets.Send(b)
-		packets, payload := 1, len(b)
-		if !dg {
-			batch := !c.opt.NoBatch && live.classes && (p.packets == nil || pkt.Class == qos.Bulk || pkt.TCP())
-			row, n, count, size := live.out.StreamRecord(pkt, scratch, batch)
-			packets, payload = count, size
+		row, n, packets, payload := p.packets.Record(live.out, pkt, scratch, !c.opt.NoBatch && live.classes)
+		if !pkt.Datagram {
 			live.write.Lock()
 			err := p.tx.WriteTun(p.st, row, n)
 			live.write.Unlock()

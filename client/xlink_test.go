@@ -103,3 +103,26 @@ func TestPinAndReconnect(t *testing.T) {
 		t.Fatal("изменяемый снимок")
 	}
 }
+
+func TestAutoPrefersDatagrams(t *testing.T) {
+	c := Client{opt: Options{Conf: &conf.Conf{Transport: "auto", Provider: true, Peers: []conf.Peer{{}}}}}
+	home := xlink.Path{Key: [32]byte{1}, Addr: netip.MustParseAddrPort("192.0.2.1:443"), Transport: 2}
+	list := xlink.Directory{End: ^uint64(0), Nodes: []xlink.Node{{Key: home.Key, Addr: home.Addr, Modes: 3}, {Key: [32]byte{2}, Addr: netip.MustParseAddrPort("192.0.2.2:443"), Modes: 3}}}
+	for i := range 4 {
+		paths := c.alternatives(home, home, list, i, 1000, true)
+		if len(paths) == 0 {
+			t.Fatal("нет QUIC-входа")
+		}
+		for _, p := range paths {
+			if p.Transport != 2 {
+				t.Fatal(p)
+			}
+		}
+	}
+	if paths := c.alternatives(home, home, list, 0, 1000, false); len(paths) == 0 || paths[0].Transport != 1 {
+		t.Fatal("нет резерва", paths)
+	}
+	if list.Nodes[1].Modes != 3 {
+		t.Fatal("изменён каталог")
+	}
+}

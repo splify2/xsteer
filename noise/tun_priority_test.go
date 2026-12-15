@@ -26,7 +26,7 @@ func TestACKFallbackDuringFEC(t *testing.T) {
 		defer keys.Close()
 		p := &TunPackets{
 			nc: lossyQUIC{}, keys: keys, fec: true,
-			high: make(chan queuedPacket, 16), out: make(chan queuedPacket, 32),
+			high: make(chan queuedPacket, 16), legacyACK: make(chan queuedPacket, 4),
 			drop: func(reason DropReason) { t.Fatal(reason) },
 		}
 		ack := make([]byte, 40)
@@ -38,7 +38,7 @@ func TestACKFallbackDuringFEC(t *testing.T) {
 				t.Fatal("ранний переход на поток")
 			}
 		}
-		if p.Priority(ack) || len(p.high) != 5 || len(p.out) != 4 {
+		if p.Priority(ack) || len(p.high) != 5 || len(p.legacyACK) != 4 {
 			t.Fatal("серия ACK занимает срочную очередь или меняет группу FEC")
 		}
 		var burst int
@@ -61,7 +61,7 @@ func TestACKFallbackDuringFEC(t *testing.T) {
 			t.Fatal("срок ещё не истёк")
 		}
 		time.Sleep(time.Millisecond)
-		if !p.Priority(ack) || len(p.out) != 1 {
+		if !p.Priority(ack) || len(p.legacyACK) != 1 {
 			t.Fatal("ACK не вернулся в DATAGRAM")
 		}
 	})

@@ -14,6 +14,7 @@ import (
 const DatagramMax = 1100
 
 type DatagramConn interface {
+	// После возврата SendDatagram буфер можно использовать повторно.
 	SendDatagram([]byte) error
 	ReceiveDatagram(context.Context) ([]byte, error)
 }
@@ -22,6 +23,7 @@ type DatagramConn interface {
 // к датаграммам даже на первом пакете.
 type Datagrams struct {
 	ch      Channel
+	wide    bool
 	service byte
 	tx, rx  *Keys
 	seq     uint64
@@ -56,12 +58,25 @@ func deriveDatagrams(tx, rx *Keys, ch Channel, service byte, label string) (*Dat
 	}
 	return &Datagrams{ch: ch, service: service, tx: a, rx: b}, nil
 }
+func (d *Datagrams) limit() int {
+	if d.wide {
+		return XLossMTU + 18
+	} // 07 внутри 0b
+	return DatagramMax
+}
 func (d *Datagrams) Seal(p []byte) ([]byte, error) {
-	if len(p) == 0 || len(p) > DatagramMax || !d.ch.Valid() || d.seq == ^uint64(0) {
+	return d.sealTo(nil, p)
+}
+
+func (d *Datagrams) sealTo(r, p []byte) ([]byte, error) {
+	if len(p) == 0 || len(p) > d.limit() || !d.ch.Valid() || d.seq == ^uint64(0) {
 		return nil, ErrChannel
 	}
 	d.seq++
-	r := make([]byte, len(p)+32)
+	if cap(r) < len(p)+32 {
+		r = make([]byte, len(p)+32)
+	}
+	r = r[:len(p)+32]
 	binary.BigEndian.PutUint64(r, d.seq)
 	(wire.Frame{Service: d.service, Op: 1}).Put(r[8:])
 	copy(r[16:], p)
@@ -71,7 +86,7 @@ func (d *Datagrams) Seal(p []byte) ([]byte, error) {
 	return r, nil
 }
 func (d *Datagrams) Open(b []byte) ([]byte, error) {
-	if len(b) <= 32 || len(b) > DatagramMax+32 || !d.ch.Valid() {
+	if len(b) <= 32 || len(b) > d.limit()+32 || !d.ch.Valid() {
 		return nil, ErrChannel
 	}
 	n := binary.BigEndian.Uint64(b)
