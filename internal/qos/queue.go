@@ -184,7 +184,14 @@ func (q *Queue) Run(ctx context.Context, c *Counters, send func(*Packet) error, 
 		}
 		start := time.Now()
 		c.Measure(Wait, p.at, start)
-		if p.Class == Fast && start.Sub(p.at) > 40*time.Millisecond ||
+		// В потоке одна повторная передача TCP легко превышает 40 мс.
+		// Дадим данным пережить её. Для кумулятивных ACK после серии
+		// уже есть более свежие подтверждения.
+		ttl := 150 * time.Millisecond
+		if p.ACK {
+			ttl = 40 * time.Millisecond
+		}
+		if p.Class == Fast && start.Sub(p.at) > ttl ||
 			p.Class == Bulk && q.aqm.reject(p, start, len(q.lanes[Bulk])) {
 			p.Release()
 			drop()

@@ -121,3 +121,37 @@ func TestACKBatchYieldsToGameAndBulk(t *testing.T) {
 		t.Fatal("остановка загрузки")
 	}
 }
+
+func TestFastStreamExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c Counters
+		q := NewQueue()
+		d := Decision{Class: Fast}
+		ack := packet(40, 6, false)
+		ack[32], ack[33] = 0x50, 0x10
+		q.Push(packet(120, 17, false), d)
+		time.Sleep(100 * time.Millisecond)
+		q.Push(packet(128, 17, false), d)
+		q.Push(ack, d)
+		time.Sleep(60 * time.Millisecond)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sent, dropped := 0, 0
+		finish := func() {
+			if sent+dropped == 3 {
+				cancel()
+			}
+		}
+		q.Run(ctx, &c, func(p *Packet) error {
+			if len(p.Data()) != 128 {
+				t.Fatalf("просроченный пакет %d", len(p.Data()))
+			}
+			sent++
+			finish()
+			return nil
+		}, func() { dropped++; finish() })
+		if sent != 1 || dropped != 2 {
+			t.Fatal("потеря срочных данных после одного RTT", sent, dropped)
+		}
+	})
+}
