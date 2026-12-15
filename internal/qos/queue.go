@@ -11,13 +11,17 @@ import (
 )
 
 const Ordered = 0x07
+const MaxPacket = 2048
 
 type Packet struct {
-	buf   [wire.HdrRoom + 2048 + wire.Tag]byte
+	buf   [wire.HdrRoom + MaxPacket + wire.Tag]byte
 	n     int
 	Class Class
 	at    time.Time
 }
+
+// Record даёт писателю место под заголовки и тег до вызова Release.
+func (p *Packet) Record() ([]byte, int) { return p.buf[:], p.n }
 
 func (p *Packet) Data() []byte { return p.buf[wire.HdrRoom : wire.HdrRoom+p.n] }
 func (p *Packet) Release()     { pool.Put(p) }
@@ -46,7 +50,7 @@ func (q *Queue) PushSingle(ctx context.Context, b []byte, d Decision) bool {
 }
 
 func (q *Queue) push(single context.Context, b []byte, d Decision) bool {
-	if len(b) == 0 || len(b) > 2039 {
+	if len(b) == 0 || len(b) > MaxPacket-9 {
 		return false
 	}
 	p := pool.Get().(*Packet)
@@ -193,7 +197,7 @@ func (q *Queue) StreamRecord(first *Packet, scratch []byte, batch bool) (row []b
 	lane := q.lanes[k]
 	dst := scratch[wire.HdrRoom:]
 	used := wire.BatchHdr + 2 + first.n
-	for packets < wire.BatchFramesMax && used+2+2048 <= wire.MaxPlain-wire.ChannelHeader &&
+	for packets < wire.BatchFramesMax && used+2+MaxPacket <= wire.MaxPlain-wire.ChannelHeader &&
 		len(lane) > 0 && len(q.lanes[Fast]) == 0 {
 		if q.pending != nil || k == Bulk && len(q.lanes[Normal]) > 0 || k == Normal && q.ordinary >= 4 && len(q.lanes[Bulk]) > 0 {
 			break
@@ -223,4 +227,18 @@ func (q *Queue) StreamRecord(first *Packet, scratch []byte, batch bool) (row []b
 		row, n = scratch, used
 	}
 	return
+}
+
+// NextOrdered отдаёт только готовое продолжение серии кадров 07.
+// Вызывает тот же писатель, что и StreamRecord.
+func (q *Queue) NextOrdered() *Packet {
+	if q.pending != nil || len(q.lanes[Bulk]) == 0 || len(q.lanes[Fast]) > 0 || len(q.lanes[Normal]) > 0 {
+		return nil
+	}
+	p := <-q.lanes[Bulk]
+	if p.Data()[0] != Ordered {
+		q.pending = p
+		return nil
+	}
+	return p
 }

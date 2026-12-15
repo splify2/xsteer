@@ -64,7 +64,13 @@ func (h *Hub) transmit(ctx context.Context, s *session, nc net.Conn) {
 			dg = s.packets.Send(data)
 		}
 		packets, payload := 1, len(data)
-		if !dg {
+		if !h.opt.NoBatch && s.classes && pkt.Class == qos.Bulk && data[0] == qos.Ordered {
+			var err error
+			packets, payload, err = s.tx.WriteOrdered(s.st, s.out, pkt, scratch)
+			if err != nil {
+				return err
+			}
+		} else if !dg {
 			batch := !h.opt.NoBatch && s.classes && (s.packets == nil || pkt.Class == qos.Bulk || pkt.TCP())
 			row, n, count, size := s.out.StreamRecord(pkt, scratch, batch)
 			packets, payload = count, size

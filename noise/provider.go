@@ -8,6 +8,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/wire"
 	"golang.org/x/crypto/hkdf"
@@ -305,26 +306,69 @@ func (hs *HS) upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 
 // WriteTun занимает место под заголовок перед пакетом в том же буфере.
 func (k *Keys) WriteTun(s *wire.Stream, row []byte, n int) error {
+	rec, err := k.sealTun(s, row, n, 0)
+	if err != nil {
+		return err
+	}
+	return s.WriteRaw(rec)
+}
+
+// WriteOrdered сохраняет отдельный заголовок и тег каждого кадра 07.
+// Смещение следующей записи учитывает ещё не переданные байты серии.
+// Единственным отправителем остаётся писатель пути под замком сессии.
+func (k *Keys) WriteOrdered(s *wire.Stream, q *qos.Queue, first *qos.Packet, scratch []byte) (count, total int, err error) {
+	const maxRecord = wire.RecHdr + wire.ChannelHeader + qos.MaxPacket + wire.Tag
+	row, size := first.Record()
+	rec, err := k.sealTun(s, row, size, 0)
+	if err != nil {
+		return 0, 0, err
+	}
+	count, total = 1, size
+	used := 0
+	for count < wire.BatchFramesMax && len(scratch) >= len(rec)+maxRecord {
+		p := q.NextOrdered()
+		if p == nil {
+			break
+		}
+		if count == 1 {
+			used = copy(scratch, rec)
+		}
+		row, size = p.Record()
+		next, e := k.sealTun(s, row, size, used)
+		if e != nil {
+			p.Release()
+			return 0, 0, e
+		}
+		used += copy(scratch[used:], next)
+		p.Release()
+		rec = scratch[:used]
+		count++
+		total += size
+	}
+	return count, total, s.WriteRaw(rec)
+}
+
+func (k *Keys) sealTun(s *wire.Stream, row []byte, n, offset int) ([]byte, error) {
 	p := wire.HdrRoom
 	if s.Until != 0 {
 		if s.Expired() {
-			return wire.ErrChannel
+			return nil, wire.ErrChannel
 		}
 		p -= wire.ChannelHeader
 		(wire.Frame{Service: 1, Op: 1}).Put(row[p:])
 		n += wire.ChannelHeader
 	}
 	r := row[p-wire.RecHdr : p+n+wire.Tag]
-	if e := s.CheckWrite(len(r)); e != nil {
-		return e
+	if e := s.CheckWrite(offset + len(r)); e != nil {
+		return nil, e
 	}
 	if e := wire.RecBuild(r, n+wire.Tag); e != nil {
-		return e
+		return nil, e
 	}
-	if _, e := k.Seal(r[wire.RecHdr:], n, r[:wire.RecHdr], s.TxNext()); e != nil {
-		return e
+	if _, e := k.Seal(r[wire.RecHdr:], n, r[:wire.RecHdr], s.TxNext()+uint64(offset)); e != nil {
+		return nil, e
 	}
-	return s.WriteRaw(r)
+	return r, nil
 }
 
 // Вызывает владелец передающего направления xtun. Отдельного счётчика нет.
