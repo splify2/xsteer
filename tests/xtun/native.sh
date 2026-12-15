@@ -33,11 +33,11 @@ if [ "${XS_OUTER:-0}" = 1 ]; then
 fi
 if [ -n "${XS_CLIENT_CPU:-}" ]; then set -- taskset -c "$XS_CLIENT_CPU"; else set --; fi
 XS_ROLE=client "$@" "$bin" -test.run '^TestNative$' -test.v -test.timeout 120s
+wait "$pid"
+pid=
 if [ -n "${relay:-}" ]; then
  grep '^Udp:' /proc/net/snmp
  kill "$relay"
  wait "$relay"
  relay=
 fi
-wait "$pid"
-pid=

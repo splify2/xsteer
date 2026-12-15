@@ -256,7 +256,10 @@ func TestNative(t *testing.T) {
 		} else {
 			benchSend(t, conn, size)
 		}
-		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		// Запись в стек может завершиться задолго до получения хвоста
+		// на другом конце. Под -race и с потерями ждём подтверждения
+		// клиента, пока UDP-релей продолжает обслуживать оба направления.
+		conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 		if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
 			t.Fatal(err)
 		}
