@@ -1,4 +1,4 @@
-// Package qos классифицирует IPv4 без доступа к полезной нагрузке.
+// Package qos классифицирует IPv4 по заголовкам, размерам и ритму пакетов.
 package qos
 
 import (
@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -49,16 +48,23 @@ type key struct {
 	proto byte
 }
 type direction struct {
-	at                                   int64
-	bytes, packets, large, small, rhythm uint64
-	window                               uint16
-	growth                               bool
+	at                    int64
+	bytes, packets, large uint64
+	rhythm, media, small  uint8
+	ssrc                  uint32
+	rtpSeq                uint16
+	rtp                   bool
+	window                uint16
+	growth                bool
 }
 type flow struct {
-	side        [2]direction
-	first, last int64
-	class       Class
-	id, seq     uint32
+	side                         [2]direction
+	first, last                  int64
+	class                        Class
+	bulk                         bool
+	fastUntil, window, busyUntil int64
+	volume, count                int
+	id, seq                      uint32
 }
 type Decision struct {
 	Class     Class
@@ -74,7 +80,6 @@ type Stats struct {
 	Normal, Fast, Bulk                int
 	Before, After, Recovered, QueueUS uint64
 }
-type Counters struct{ Before, Recovered, Delay atomic.Uint64 }
 
 func (t *Table) Snapshot(now time.Time, c *Counters) Stats {
 	t.mu.Lock()
@@ -96,7 +101,9 @@ func (t *Table) Snapshot(now time.Time, c *Counters) Stats {
 	s.Recovered = c.Recovered.Load()
 	s.Before = c.Before.Load()
 	s.After = s.Before - min(s.Before, s.Recovered)
-	s.QueueUS = c.Delay.Load()
+	for stage := range stages {
+		s.QueueUS = max(s.QueueUS, c.Peak(stage, now))
+	}
 	return s
 }
 
@@ -110,7 +117,7 @@ func (t *Table) nextID() uint32 {
 }
 
 func (t *Table) Observe(peer int, p []byte, now time.Time, rules []Rule, sequence bool) Decision {
-	if len(p) < 28 || p[0]>>4 != 4 || p[6]&63 != 0 || p[7] != 0 || p[9] != 6 && p[9] != 17 {
+	if len(p) < 28 || p[0]>>4 != 4 || p[6]&63 != 0 || p[7] != 0 || p[9] != 1 && p[9] != 6 && p[9] != 17 {
 		return Decision{}
 	}
 	off := int(p[0]&15) * 4
@@ -119,6 +126,15 @@ func (t *Table) Observe(peer int, p []byte, now time.Time, rules []Rule, sequenc
 	}
 	be := binary.BigEndian
 	k := key{peer, be.Uint32(p[12:]), be.Uint32(p[16:]), be.Uint16(p[off:]), be.Uint16(p[off+2:]), p[9]}
+	if k.proto == 1 {
+		// Оба направления echo используют один идентификатор. Не принимаем
+		// тип и контрольную сумму ICMP за порты.
+		k.x, k.y = 0, 0
+		if p[off] == 0 || p[off] == 8 {
+			k.x = be.Uint16(p[off+4:])
+			k.y = k.x
+		}
+	}
 	side := 0
 	if k.a > k.b || k.a == k.b && k.x > k.y {
 		k.a, k.b = k.b, k.a
@@ -151,7 +167,7 @@ func (t *Table) Observe(peer int, p []byte, now time.Time, rules []Rule, sequenc
 	// хотя его метка времени новее. Это всё тот же поток.
 	ms = max(ms, f.last)
 	if f.id == 0 || ms-f.last > 5000 || k.proto == 6 && p[off+13]&0x12 == 2 {
-		*f = flow{id: t.nextID(), first: ms}
+		*f = flow{id: t.nextID(), first: ms, window: ms}
 	}
 	f.last = ms
 	a, b := &f.side[side], &f.side[1-side]
@@ -162,12 +178,6 @@ func (t *Table) Observe(peer int, p []byte, now time.Time, rules []Rule, sequenc
 	if len(p) >= 1100 {
 		a.large++
 	}
-	if len(p) <= 768 {
-		a.small++
-		if gap >= 5 && gap <= 50 {
-			a.rhythm++
-		}
-	}
 	if k.proto == 6 {
 		w := be.Uint16(p[off+14:])
 		if a.window > 0 && w > a.window {
@@ -175,35 +185,23 @@ func (t *Table) Observe(peer int, p []byte, now time.Time, rules []Rule, sequenc
 		}
 		a.window = w
 	}
-	dt := uint64(ms - f.first)
-	if f.class != Bulk {
-		f.class = Normal
-		heavy, other := a, b
-		if b.bytes > a.bytes {
-			heavy, other = b, a
-		}
-		switch {
-		case dt >= 2500 && heavy.bytes >= dt*128 && heavy.bytes > other.bytes*4 && heavy.large*3 >= heavy.packets*2 && (k.proto == 17 || other.growth || heavy.bytes >= dt*512):
-			f.class = Bulk
-		case dt >= 100 && ms-b.at < 250 && a.rhythm >= 6 && b.rhythm >= 6 &&
-			a.rhythm*2 >= a.packets && b.rhythm*2 >= b.packets && a.small*5 >= a.packets*4 && b.small*5 >= b.packets*4 && a.bytes+b.bytes <= dt*160:
-			f.class = Fast
-		}
-	}
+	// У класса пакета и класса потока разные сроки жизни. ACK загрузки
+	// обходит очередь, не отменяет Bulk и не расходует номер кадра 07.
+	class := f.classify(k, a, b, p, off, ms, gap)
 	for _, r := range rules {
 		if r.Protocol == k.proto && (r.Port == k.x || r.Port == k.y) {
-			f.class = r.Class
+			class, f.class = r.Class, r.Class
 			break
 		}
 	}
-	if sequence && f.class == Bulk {
+	if sequence && class == Bulk {
 		// В кадре 07 seq начинается с единицы. Пока ещё не закончились
 		// номера, выделяем новый поток для следующего участка.
 		if f.seq == ^uint32(0) {
 			f.id, f.seq = t.nextID(), 0
 		}
 		f.seq++
-		return Decision{Class: f.class, Flow: f.id, Seq: f.seq}
+		return Decision{Class: class, Flow: f.id, Seq: f.seq}
 	}
-	return Decision{Class: f.class, Flow: f.id}
+	return Decision{Class: class, Flow: f.id}
 }

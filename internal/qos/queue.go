@@ -17,6 +17,7 @@ type Packet struct {
 	buf   [wire.HdrRoom + MaxPacket + wire.Tag]byte
 	n     int
 	Class Class
+	ACK   bool
 	at    time.Time
 }
 
@@ -30,13 +31,22 @@ var pool = sync.Pool{New: func() any { return new(Packet) }}
 
 type Queue struct {
 	lanes            [3]chan *Packet
+	acks             chan *Packet
+	aqm              sojourn
 	urgent, ordinary int
 	pending          *Packet
 	blockedUntil     atomic.Int64
 }
 
 func NewQueue() *Queue {
-	return &Queue{lanes: [3]chan *Packet{make(chan *Packet, 1024), make(chan *Packet, 32), make(chan *Packet, 2048)}}
+	return &Queue{
+		acks: make(chan *Packet, 1024),
+		lanes: [3]chan *Packet{
+			Normal: make(chan *Packet, 1024),
+			Fast:   make(chan *Packet, 32),
+			Bulk:   make(chan *Packet, 2048),
+		},
+	}
 }
 func (q *Queue) Push(b []byte, d Decision) bool {
 	return q.push(nil, b, d)
@@ -55,6 +65,11 @@ func (q *Queue) push(single context.Context, b []byte, d Decision) bool {
 	}
 	p := pool.Get().(*Packet)
 	p.Class = d.Class
+	p.ACK = d.Class == Fast && PureACK(b)
+	lane := q.lanes[d.Class]
+	if p.ACK {
+		lane = q.acks
+	}
 	p.at = time.Now()
 	buf := p.buf[wire.HdrRoom:]
 	pos := 0
@@ -66,14 +81,14 @@ func (q *Queue) push(single context.Context, b []byte, d Decision) bool {
 	}
 	p.n = pos + copy(buf[pos:], b)
 	select {
-	case q.lanes[d.Class] <- p:
+	case lane <- p:
 		return true
 	default:
 	}
 	if d.Class != Fast && len(b) >= 20 && b[0]>>4 == 4 && b[9] == 6 {
 		if single != nil {
 			select {
-			case q.lanes[d.Class] <- p:
+			case lane <- p:
 				return true
 			case <-single.Done():
 			case <-time.After(40 * time.Millisecond):
@@ -82,7 +97,7 @@ func (q *Queue) push(single context.Context, b []byte, d Decision) bool {
 			// На хабе или при нескольких путях зависший сокет не должен
 			// надолго задерживать чтение TUN для других соединений.
 			select {
-			case q.lanes[d.Class] <- p:
+			case lane <- p:
 				return true
 			case <-time.After(10 * time.Millisecond):
 				q.blockedUntil.Store(time.Now().UnixMilli() + 10)
@@ -116,6 +131,11 @@ func (q *Queue) take(ctx context.Context) *Packet {
 			return p
 		default:
 		}
+		select {
+		case p := <-q.acks:
+			return p
+		default:
+		}
 	}
 	if q.pending != nil && (q.pending.Class == Bulk || q.ordinary < 4 || len(q.lanes[Bulk]) == 0) {
 		p := q.pending
@@ -142,6 +162,8 @@ func (q *Queue) take(ctx context.Context) *Packet {
 	select {
 	case <-ctx.Done():
 		return nil
+	case p := <-q.acks:
+		return p
 	case p := <-q.lanes[Fast]:
 		return p
 	case p := <-q.lanes[Normal]:
@@ -154,22 +176,26 @@ func (q *Queue) take(ctx context.Context) *Packet {
 // Run выполняется единственным писателем. Верхняя граница серии — восемь
 // срочных пакетов подряд при наличии работы других классов.
 func (q *Queue) Run(ctx context.Context, c *Counters, send func(*Packet) error, drop func()) error {
+	var burst Burst
 	for ctx.Err() == nil {
 		p := q.pop(ctx)
 		if p == nil {
 			break
 		}
-		if p.Class == Fast {
-			age := time.Since(p.at)
-			c.Delay.Store(uint64(age.Microseconds()))
-			if age > 40*time.Millisecond {
-				p.Release()
-				drop()
-				continue
-			}
+		start := time.Now()
+		c.Measure(Wait, p.at, start)
+		if p.Class == Fast && start.Sub(p.at) > 40*time.Millisecond ||
+			p.Class == Bulk && q.aqm.reject(p, start, len(q.lanes[Bulk])) {
+			p.Release()
+			drop()
+			continue
 		}
 		e := send(p)
+		end := time.Now()
+		c.Measure(Write, start, end)
+		c.Measure(Stream, p.at, end)
 		p.Release()
+		burst.Yield()
 		if e != nil {
 			return e
 		}
@@ -177,8 +203,7 @@ func (q *Queue) Run(ctx context.Context, c *Counters, send func(*Packet) error, 
 	return ctx.Err()
 }
 
-// TCP, включая короткие ACK, передаём потоком. Для них переполнение
-// очереди DATAGRAM и обгон данных подтверждениями создают потери.
+// Обычный TCP передаём потоком. Fast обрабатывается отдельно до сборки пачки.
 func (p *Packet) TCP() bool {
 	b := p.Data()
 	return len(b) >= 20 && b[0]>>4 == 4 && b[9] == 6
@@ -191,14 +216,20 @@ func (p *Packet) TCP() bool {
 func (q *Queue) StreamRecord(first *Packet, scratch []byte, batch bool) (row []byte, n, packets, payload int) {
 	row, n, packets, payload = first.buf[:], first.n, 1, first.n
 	k := first.Class
-	if !batch || k == Fast || first.n == 0 || first.Data()[0] == Ordered || len(scratch) < wire.HdrRoom+wire.MaxRecord {
+	if !batch || k == Fast && !first.ACK || first.n == 0 || first.Data()[0] == Ordered || len(scratch) < wire.HdrRoom+wire.MaxRecord {
 		return
 	}
 	lane := q.lanes[k]
+	if first.ACK {
+		lane = q.acks
+	}
 	dst := scratch[wire.HdrRoom:]
 	used := wire.BatchHdr + 2 + first.n
 	for packets < wire.BatchFramesMax && used+2+MaxPacket <= wire.MaxPlain-wire.ChannelHeader &&
-		len(lane) > 0 && len(q.lanes[Fast]) == 0 {
+		len(lane) > 0 && len(q.lanes[Fast]) == 0 && (first.ACK || len(q.acks) == 0) {
+		if first.ACK && q.urgent >= 8 && (len(q.lanes[Normal]) > 0 || len(q.lanes[Bulk]) > 0) {
+			break
+		}
 		if q.pending != nil || k == Bulk && len(q.lanes[Normal]) > 0 || k == Normal && q.ordinary >= 4 && len(q.lanes[Bulk]) > 0 {
 			break
 		}
@@ -220,6 +251,9 @@ func (q *Queue) StreamRecord(first *Packet, scratch []byte, batch bool) (row []b
 		used += 2 + copy(dst[used+2:], p.Data())
 		payload += p.n
 		packets++
+		if first.ACK {
+			q.urgent++
+		}
 		if k == Normal {
 			q.ordinary++
 		}
@@ -232,7 +266,7 @@ func (q *Queue) StreamRecord(first *Packet, scratch []byte, batch bool) (row []b
 // NextOrdered отдаёт только готовое продолжение серии кадров 07.
 // Вызывает тот же писатель, что и StreamRecord.
 func (q *Queue) NextOrdered() *Packet {
-	if q.pending != nil || len(q.lanes[Bulk]) == 0 || len(q.lanes[Fast]) > 0 || len(q.lanes[Normal]) > 0 {
+	if q.pending != nil || len(q.lanes[Bulk]) == 0 || len(q.lanes[Fast]) > 0 || len(q.acks) > 0 || len(q.lanes[Normal]) > 0 {
 		return nil
 	}
 	p := <-q.lanes[Bulk]

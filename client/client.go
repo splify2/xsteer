@@ -1471,7 +1471,10 @@ func (c *Client) onFrame(s *sess, id int, pt []byte, dev tun.Device) {
 	switch wire.FrameKind(pt) {
 	case wire.KindIPv4, wire.KindIPv6:
 		route.MSSClamp(pt, int(c.mtuNow.Load()))
-		if n, err := dev.Write(pt); err != nil || n != len(pt) {
+		at := time.Now()
+		n, err := dev.Write(pt)
+		c.qstats.Measure(qos.Device, at, time.Now())
+		if err != nil || n != len(pt) {
 			c.stats.tunDrop.Add(1)
 			c.stats.dropped.Add(1)
 			return

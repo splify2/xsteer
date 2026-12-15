@@ -47,6 +47,7 @@ const (
 // она выполняется вне замков сессии и не удерживает отправителя другого пира.
 type TunPackets struct {
 	sendMu         sync.Mutex
+	ackBatchUntil  time.Time
 	closed         bool
 	counters       *qos.Counters
 	fec            bool
@@ -108,19 +109,39 @@ func (p *TunPackets) Priority(b []byte) bool {
 	if p.closed {
 		return true
 	}
+	// Кумулятивные ACK приходят сериями. Не вытесняем игру из
+	// срочной очереди и не включаем ACK в её группы FEC. При заполнении
+	// возвращаем пакет писателю Fast, не расходуя номер DATAGRAM.
+	if qos.PureACK(b) {
+		now := time.Now()
+		if now.Before(p.ackBatchUntil) {
+			return false
+		}
+		if len(p.out) >= 4 {
+			p.ackBatchUntil = now.Add(50 * time.Millisecond)
+			return false
+		}
+		p.enqueue(b, p.out)
+		return true
+	}
 	send := func(data []byte) { p.enqueue(data, p.high) }
 	if p.fec {
-		p.encoder.Send(b, p.Loss.Load(), send)
+		loss := p.Loss.Load()
+		if local, ok := p.nc.(interface{ DatagramLoss() uint32 }); ok {
+			loss = max(loss, local.DatagramLoss())
+		}
+		p.encoder.Send(b, loss, send)
 	} else {
 		send(b)
 	}
 	return true
 }
 func (p *TunPackets) enqueue(b []byte, q chan queuedPacket) {
+	at := time.Now()
 	sealed, e := p.keys.Seal(b)
 	if e == nil {
 		select {
-		case q <- queuedPacket{sealed, time.Now()}:
+		case q <- queuedPacket{sealed, at}:
 			p.sent.Add(uint64(len(b)))
 			return
 		default:
@@ -170,7 +191,9 @@ func (p *TunPackets) Start(ctx context.Context, deliver func([]byte)) {
 			if burst != 0 {
 				ttl = 40 * time.Millisecond
 			}
-			if time.Since(q.at) > ttl || !p.keys.ch.Valid() || conn.SendDatagram(q.sealed) != nil {
+			drop := time.Since(q.at) > ttl || !p.keys.ch.Valid() || conn.SendDatagram(q.sealed) != nil
+			p.counters.Measure(qos.Datagram, q.at, time.Now())
+			if drop {
 				p.drop(DropSend)
 			}
 		}

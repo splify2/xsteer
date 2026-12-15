@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
@@ -211,6 +212,11 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 		}
 		return
 	}
+	if conns == 1 && rights == provider.Tun {
+		// Только игра на неизвестных портах. Запись в поток хаба всё
+		// время занята. Оба конца должны обойти её через DATAGRAM.
+		testGame(t, ctx, h, c, d)
+	}
 	for i, n := range []int{64, 1300, 96} {
 		if i == 2 {
 			c.NetChanged()
@@ -310,5 +316,50 @@ func TestSilentStream(t *testing.T) {
 	a.lastAuth.Store(nowMS())
 	if h.pick(0, p) != a {
 		t.Fatal("путь не восстановился")
+	}
+}
+
+func testGame(t *testing.T, ctx context.Context, h *Hub, c *client.Client, d packetDevice) {
+	t.Helper()
+	up := make([]byte, 128)
+	copy(up, []byte{0x45, 0, 0, 128, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1, 0xaf, 0xc9, 0xa8, 0x77, 0, 108})
+	down := bytes.Clone(up)
+	down[15], down[19] = 1, 2
+	down[20], down[21], down[22], down[23] = up[22], up[23], up[20], up[21]
+	receive := func(p []byte) {
+		select {
+		case b := <-d.out:
+			if !bytes.Equal(b, p) {
+				t.Fatal("данные игры изменились")
+			}
+		case <-ctx.Done():
+			t.Fatal("игра ждёт поток")
+		}
+	}
+	// Первая передача активирует сеанс с измерениями на хабе.
+	d.in <- up
+	receive(up)
+	s := h.slots(0)[0].Load()
+	if s == nil || s.packets == nil {
+		t.Fatal("нет DATAGRAM")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ticker := time.NewTicker(time.Second / 64)
+	defer ticker.Stop()
+	for range 16 {
+		<-ticker.C
+		d.in <- up
+		receive(up)
+		h.dispatch(s, down)
+		receive(down)
+	}
+	for _, v := range []qos.Stats{h.flows.Snapshot(time.Now(), &h.qstats), c.Snapshot("").Classes} {
+		if v.Fast != 1 || v.Normal+v.Bulk != 0 || v.QueueUS == 0 {
+			t.Fatal(v)
+		}
+	}
+	if sent, received := s.packets.Bytes(); sent < 16*128 || received < 17*128 {
+		t.Fatal(sent, received)
 	}
 }

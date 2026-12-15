@@ -1,0 +1,153 @@
+package transport
+
+import (
+	"net"
+	"sync/atomic"
+	"time"
+
+	cc "github.com/sagernet/quic-go/congestion"
+	"github.com/sagernet/quic-go/monotime"
+)
+
+// TuneTun применяется после согласования xtun. У других служб сохраняем
+// штатные окна, в том числе у измерителей пропускной способности.
+func TuneTun(nc net.Conn) func() {
+	if c, ok := nc.(*conn); ok {
+		c.tun.Store(true)
+		return nil
+	}
+	return tuneTCP(nc)
+}
+
+// DATAGRAM обходит блокировку потока, но разделяет с ним окно. Пока
+// очередь растёт, разрешаем держать в пути доставленный за минимальный
+// RTT объём с небольшим запасом. Управляем только верхней границей,
+// исходные pacer, восстановление потерь и предел BBR/Brutal остаются.
+type delaySender struct {
+	cc.CongestionControlEx
+	enabled *atomic.Bool
+	loss    *atomic.Uint32
+	sample  lossSample
+	rtt     cc.RTTStatsProvider
+	guard   flightGuard
+	paced   monotime.Time
+}
+
+func (s *delaySender) SetRTTStatsProvider(p cc.RTTStatsProvider) {
+	s.rtt = p
+	s.CongestionControlEx.SetRTTStatsProvider(p)
+}
+func (s *delaySender) CanSend(n cc.ByteCount) bool {
+	return (s.guard.limit == 0 || n < s.guard.limit) && s.CongestionControlEx.CanSend(n)
+}
+func (s *delaySender) GetCongestionWindow() cc.ByteCount {
+	w := s.CongestionControlEx.GetCongestionWindow()
+	if s.guard.limit != 0 {
+		w = min(w, s.guard.limit)
+	}
+	return w
+}
+
+// Даже при ограниченном окне серия ACK может сразу разрешить передачу
+// десятков килобайт. Кредит не накапливается дольше 1,5 мс. Таймер
+// обслуживает сам QUIC, писатель и отправитель DATAGRAM не спят под замком.
+func (s *delaySender) OnPacketSent(at monotime.Time, prior cc.ByteCount, n cc.PacketNumber, b cc.ByteCount, inFlight bool) {
+	s.CongestionControlEx.OnPacketSent(at, prior, n, b, inFlight)
+	if !inFlight || s.guard.limit == 0 {
+		return
+	}
+	gap := time.Duration(int64(b) * int64(s.rtt.MinRTT()+time.Millisecond) / int64(s.guard.limit))
+	s.paced = max(s.paced, at.Add(-1500*time.Microsecond)).Add(gap)
+}
+func (s *delaySender) HasPacingBudget(now monotime.Time) bool {
+	return (s.guard.limit == 0 || s.paced <= now) && s.CongestionControlEx.HasPacingBudget(now)
+}
+func (s *delaySender) TimeUntilSend(prior cc.ByteCount) monotime.Time {
+	deadline := s.CongestionControlEx.TimeUntilSend(prior)
+	if s.guard.limit != 0 {
+		deadline = max(deadline, s.paced)
+	}
+	return deadline
+}
+
+func (s *delaySender) OnPacketAcked(n cc.PacketNumber, b, prior cc.ByteCount, at monotime.Time) {
+	s.CongestionControlEx.OnPacketAcked(n, b, prior, at)
+	if s.enabled.Load() {
+		s.guard.ack(at, s.rtt.MinRTT(), s.rtt.LatestRTT(), b, prior)
+	}
+}
+
+type flightGuard struct {
+	start                  monotime.Time
+	lowest                 time.Duration
+	delivered, peak, limit cc.ByteCount
+}
+
+func (g *flightGuard) ack(now monotime.Time, base, rtt time.Duration, b, prior cc.ByteCount) {
+	if base < 5*time.Millisecond || base > time.Second || rtt < base {
+		g.limit = 0
+		return
+	}
+	elapsed := now.Sub(g.start)
+	if g.start.IsZero() || elapsed > max(4*base, 500*time.Millisecond) {
+		*g = flightGuard{start: now, lowest: rtt}
+		return
+	}
+	g.lowest = min(g.lowest, rtt)
+	g.delivered += b
+	g.peak = max(g.peak, prior)
+	if elapsed < max(10*time.Millisecond, base/2) {
+		return
+	}
+	const floor = 16 * 1500
+	extra := g.lowest - base
+	if g.peak >= floor && g.delivered >= floor/4 {
+		// Коррекция по отношению RTT устойчива к сгруппированным
+		// подтверждениям. Не уменьшаем окно по одиночному провалу скорости.
+		target := cc.ByteCount(int64(g.peak) * (base + 1500*time.Microsecond).Microseconds() / g.lowest.Microseconds())
+		switch {
+		case extra > 3*time.Millisecond && (g.limit == 0 || g.peak >= g.limit*9/10):
+			if g.limit == 0 {
+				g.limit = g.peak
+			}
+			g.limit = max(floor, g.limit*7/8, min(g.limit, target))
+		case g.limit != 0 && extra < 2*time.Millisecond && g.peak >= g.limit*9/10:
+			g.limit += max(6000, g.limit/32)
+		}
+	}
+	g.start, g.lowest, g.delivered, g.peak = now, rtt, 0, 0
+}
+
+// В используемом quic-go статистику PacketsLost увеличивает встроенный
+// Cubic. При внешнем CC берём события 1-RTT прямо из его обратной связи.
+// Оценка служит только выбору FEC, на решение xlink не влияет.
+type lossSample struct {
+	at          monotime.Time
+	acked, lost int
+}
+
+func (s *delaySender) OnCongestionEventEx(prior cc.ByteCount, at monotime.Time, acks []cc.AckedPacketInfo, lost []cc.LostPacketInfo) {
+	s.CongestionControlEx.OnCongestionEventEx(prior, at, acks, lost)
+	if s.enabled.Load() {
+		s.sample.update(at, len(acks), len(lost), s.loss)
+	}
+}
+
+func (l *lossSample) update(at monotime.Time, acks, lost int, rate *atomic.Uint32) {
+	if l.at.IsZero() || at.Sub(l.at) > 3*time.Second {
+		*l = lossSample{at: at}
+		rate.Store(0)
+	}
+	l.acked += acks
+	l.lost += lost
+	total := l.acked + l.lost
+	if total >= 32 && at.Sub(l.at) >= time.Second {
+		loss := uint32(0)
+		if l.lost > 0 {
+			loss = uint32(max(1, 1000*l.lost/total))
+		}
+		rate.Store(loss)
+		*l = lossSample{at: at}
+	}
+}
+func (c *conn) DatagramLoss() uint32 { return c.loss.Load() }

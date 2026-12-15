@@ -430,6 +430,7 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 	lastProbe := int64(0)
 	lastReport := nowMS()
 	var more bool
+	var tunBurst qos.Burst
 	send := func(n int) error { live.write.Lock(); defer live.write.Unlock(); return c.streamSend(st, tx, row, n) }
 	for ctx.Err() == nil {
 		// Проверяем обратное направление по времени даже при непрерывной
@@ -548,6 +549,9 @@ func (c *Client) streamOut(ctx context.Context, id int, st *wire.Stream, tx *noi
 			total += 2 + n
 		}
 		if len(frames) == 0 {
+			if more && queued {
+				tunBurst.Yield()
+			}
 			continue
 		}
 		var pn int
@@ -638,6 +642,7 @@ func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *nois
 			c.flush(dev)
 		})
 	}
+	var burst qos.Burst
 	for ctx.Err() == nil {
 		body, hdr, rel, err := st.ReadRecord()
 		if err != nil {
@@ -685,6 +690,7 @@ func (c *Client) streamIn(ctx context.Context, id int, st *wire.Stream, rx *nois
 		// Там, где Flush ничего не делает, вызов ничего и не стоит.
 		c.flush(dev)
 		mu.Unlock()
+		burst.Yield()
 	}
 	return ctx.Err()
 }

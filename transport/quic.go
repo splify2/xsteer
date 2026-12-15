@@ -40,6 +40,8 @@ type conn struct {
 	q      *quic.Conn
 	socket net.PacketConn
 	acked  atomic.Uint64
+	tun    atomic.Bool
+	loss   atomic.Uint32
 	once   sync.Once
 }
 
@@ -55,13 +57,10 @@ func (c *conn) Close() error {
 	})
 	return nil
 }
-func congestion(q *quic.Conn, bps uint64) {
-	if bps != 0 {
-		q.SetCongestionControl(brutal.NewBrutalSender(bps, q.InitialPacketSize(), false, nil))
-	} else {
-		q.SetCongestionControl(bbr.NewBbrSenderWithProfile(q.InitialPacketSize(), bbr.ProfileStandard))
-	}
+func (c *conn) install(sender cc.CongestionControlEx) {
+	c.q.SetCongestionControl(&delaySender{CongestionControlEx: sender, enabled: &c.tun, loss: &c.loss})
 }
+
 func Dial(ctx context.Context, addr string, control func(string, string, syscall.RawConn) error, bps uint64) (net.Conn, error) {
 	return Client{}.DialQUIC(ctx, addr, control, bps)
 }
@@ -87,14 +86,20 @@ func (c Client) DialQUIC(ctx context.Context, addr string, control func(string, 
 		socket.Close()
 		return nil, e
 	}
-	congestion(q, bps)
+	nc := &conn{q: q, socket: socket}
+	if bps != 0 {
+		nc.install(brutal.NewBrutalSender(bps, q.InitialPacketSize(), false, nil))
+	} else {
+		nc.install(bbr.NewBbrSenderWithProfile(q.InitialPacketSize(), bbr.ProfileStandard))
+	}
 	s, e := q.OpenStreamSync(ctx)
 	if e != nil {
 		q.CloseWithError(1, "")
 		socket.Close()
 		return nil, e
 	}
-	return &conn{Stream: s, q: q, socket: socket}, nil
+	nc.Stream = s
+	return nc, nil
 }
 
 type Listener struct{ l *quic.Listener }
@@ -208,7 +213,7 @@ func (c *conn) setDownlink(kbps uint32) string {
 	} else {
 		sender = bbr.NewBbrSenderWithProfile(c.q.InitialPacketSize(), bbr.ProfileStandard)
 	}
-	c.q.SetCongestionControl(&countedSender{sender, &c.acked})
+	c.install(&countedSender{sender, &c.acked})
 	return mode
 }
 

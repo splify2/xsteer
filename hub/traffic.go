@@ -7,6 +7,7 @@ import (
 
 	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/route"
+	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/wire"
 )
 
@@ -49,8 +50,12 @@ func (h *Hub) dispatch(d *session, p []byte) {
 }
 
 func (h *Hub) transmit(ctx context.Context, s *session, nc net.Conn) {
+	tune := transport.TuneTun(nc)
 	scratch := make([]byte, wire.HdrRoom+wire.MaxRecord)
 	err := s.out.Run(ctx, &h.qstats, func(pkt *qos.Packet) error {
+		if tune != nil && pkt.Class != qos.Fast {
+			tune()
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.phase != phEst || !s.reachable(nowMS()) {
@@ -59,7 +64,7 @@ func (h *Hub) transmit(ctx context.Context, s *session, nc net.Conn) {
 		data := pkt.Data()
 		dg := false
 		if pkt.Class == qos.Fast {
-			dg = s.packets.Priority(data)
+			dg = !pkt.ACK && s.packets.Priority(data)
 		} else if pkt.Class != qos.Bulk && !pkt.TCP() {
 			dg = s.packets.Send(data)
 		}
@@ -86,4 +91,11 @@ func (h *Hub) transmit(ctx context.Context, s *session, nc net.Conn) {
 	if err != nil {
 		nc.Close()
 	}
+}
+
+func (w *worker) flushDevice() error {
+	at := time.Now()
+	err := w.dev.Flush()
+	w.h.qstats.Measure(qos.Device, at, time.Now())
+	return err
 }

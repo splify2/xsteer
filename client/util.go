@@ -45,6 +45,7 @@ type DropStats struct {
 // Секретов здесь нет ни одного, и это не обещание, а следствие: собирается снимок из счётчиков и
 // из conf.Conf, до приватного ключа отсюда не дотянуться.
 type State struct {
+	Queue        qos.Delays   `json:"queue_us"`
 	Drops        DropStats    `json:"drops"`
 	Classes      qos.Stats    `json:"classes"`
 	Paths        []PathStatus `json:"xlink,omitempty"`
@@ -82,7 +83,7 @@ func (c *Client) Snapshot(devName string) State {
 		}
 	}
 	return State{
-		Paths: paths, Schema: 1, Classes: c.flows.Snapshot(time.Now(), &c.qstats),
+		Queue: c.qstats.Delays(time.Now()), Paths: paths, Schema: 1, Classes: c.flows.Snapshot(time.Now(), &c.qstats),
 		Device:       devName,
 		Up:           up > 0,
 		Conns:        int(up),

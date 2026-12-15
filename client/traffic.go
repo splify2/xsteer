@@ -6,6 +6,7 @@ import (
 
 	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/route"
+	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
 )
@@ -38,10 +39,14 @@ func (c *Client) enqueue(ctx context.Context, b []byte) {
 }
 
 func (c *Client) sendQueued(ctx context.Context, p *prepared, live *streamLive) error {
+	tune := transport.TuneTun(p.nc)
 	scratch := make([]byte, wire.HdrRoom+wire.MaxRecord)
 	return live.out.Run(ctx, &c.qstats, func(pkt *qos.Packet) error {
+		if tune != nil && pkt.Class != qos.Fast {
+			tune()
+		}
 		b := pkt.Data()
-		dg := pkt.Class == qos.Fast && p.packets.Priority(b) || pkt.Class == qos.Normal && !pkt.TCP() && p.packets.Send(b)
+		dg := pkt.Class == qos.Fast && !pkt.ACK && p.packets.Priority(b) || pkt.Class == qos.Normal && !pkt.TCP() && p.packets.Send(b)
 		packets, payload := 1, len(b)
 		if !dg {
 			batch := !c.opt.NoBatch && live.classes && (p.packets == nil || pkt.Class == qos.Bulk || pkt.TCP())
@@ -78,7 +83,10 @@ func (c *Client) receive(s *sess, id int, pt []byte, dev tun.Device, live *strea
 }
 
 func (c *Client) flush(dev tun.Device) {
-	if err := dev.Flush(); err != nil {
+	at := time.Now()
+	err := dev.Flush()
+	c.qstats.Measure(qos.Device, at, time.Now())
+	if err != nil {
 		c.stats.tunDrop.Add(1)
 		c.stats.dropped.Add(1)
 	}

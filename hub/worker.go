@@ -675,7 +675,10 @@ func (w *worker) route(from *session, pt []byte) {
 	}
 	// Свой адрес или выход наружу — отдаём ядру, в СВОЮ очередь устройства.
 	if w.dev != nil {
-		if _, err := w.dev.Write(pt); err != nil {
+		at := time.Now()
+		_, err := w.dev.Write(pt)
+		w.h.qstats.Measure(qos.Device, at, time.Now())
+		if err != nil {
 			w.h.stats.dropped.Add(1)
 		}
 		return
@@ -695,6 +698,7 @@ func (w *worker) tunLoop(ctx context.Context) {
 	frames := make([][]byte, 0, wire.BatchFramesMax)
 	// Свой кэш маршрута: эта горутина не имеет права трогать w.rcache, он принадлежит приёму.
 	var rc route.Cache
+	var tunBurst qos.Burst
 	for ctx.Err() == nil {
 		ok, err := w.dev.WaitRead(200 * time.Millisecond)
 		if err != nil {
@@ -750,6 +754,7 @@ func (w *worker) tunLoop(ctx context.Context) {
 			used += n
 			total += 2 + n
 		}
+		tunBurst.Yield()
 		if len(frames) > 0 && dst != nil {
 			w.sendFrames(dst, row, frames)
 		}

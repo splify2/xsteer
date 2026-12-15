@@ -661,6 +661,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 	cctx, stop := context.WithCancel(ctx)
 	defer stop()
 	var receive sync.Mutex
+	var burst qos.Burst
 	if s.out != nil {
 		joined := make(chan struct{})
 		go func() { defer close(joined); h.transmit(cctx, s, nc) }()
@@ -673,7 +674,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 			receive.Lock()
 			defer receive.Unlock()
 			w.onFrame(s, pt)
-			if w.dev != nil && w.dev.Flush() != nil {
+			if w.dev != nil && w.flushDevice() != nil {
 				h.stats.dropped.Add(1)
 			}
 		})
@@ -738,11 +739,12 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 		// отдаёт содержимое сам, когда полон. То есть чем меньше трафика, тем дольше висел пакет —
 		// ровно наоборот тому, что нужно человеку.
 		if w.dev != nil {
-			if err := w.dev.Flush(); err != nil {
+			if err := w.flushDevice(); err != nil {
 				h.stats.dropped.Add(1)
 			}
 		}
 		receive.Unlock()
+		burst.Yield()
 	}
 }
 
