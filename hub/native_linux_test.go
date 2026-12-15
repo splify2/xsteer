@@ -73,6 +73,7 @@ func (d *benchTun) Write(b []byte) (int, error) {
 func (d *benchTun) schedule(ctx context.Context) {
 	defer close(d.q)
 	var next time.Time
+	outer := os.Getenv("XS_OUTER") == "1"
 	for {
 		p := d.l.ReadContext(ctx)
 		if p == nil {
@@ -82,10 +83,12 @@ func (d *benchTun) schedule(ctx context.Context) {
 		b := bytes.Clone(v.AsSlice())
 		v.Release()
 		p.DecRef()
-		if at := time.Now().Add(13 * time.Millisecond); at.After(next) {
-			next = at
+		if !outer {
+			if at := time.Now().Add(13 * time.Millisecond); at.After(next) {
+				next = at
+			}
+			next = next.Add(time.Duration(8*len(b)) * time.Nanosecond)
 		}
-		next = next.Add(time.Duration(8*len(b)) * time.Nanosecond)
 		select {
 		case d.q <- scheduled{b, next}:
 		case <-ctx.Done():
