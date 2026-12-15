@@ -155,6 +155,17 @@ func snmp(t *testing.T) map[string]int64 {
 // Проверено, что стенд ловит: испорченное поле неполной суммы даёт здесь сегменты с несошедшейся
 // суммой, то есть тест падает.
 func TestOffloadPartialSumSurvivesKernelSegmentation(t *testing.T) {
+	checkForwardedTCP(t, false)
+}
+
+// При разгрузке на обоих TUN ядро может передать GSO дальше целиком.
+// Первый сегмент находится в линейной части, как после приёма с NIC.
+func TestOffloadForwardedKernel(t *testing.T) {
+	checkForwardedTCP(t, true)
+}
+
+func checkForwardedTCP(t *testing.T, offloadBoth bool) {
+	t.Helper()
 	const devA, devB = "xs-gso-a", "xs-gso-b"
 	a, err := openOne(devA, false, true)
 	if err != nil {
@@ -164,8 +175,7 @@ func TestOffloadPartialSumSurvivesKernelSegmentation(t *testing.T) {
 	if a.(*linuxDev).off == nil {
 		t.Skipf("пропущено: разгрузка не встала (%s)", a.(*linuxDev).offWhy)
 	}
-	// Второе устройство БЕЗ разгрузки — в этом весь смысл: ядро обязано порезать кадр само.
-	b, err := openOne(devB, false, false)
+	b, err := openOne(devB, false, offloadBoth)
 	if err != nil {
 		t.Skipf("пропущено: второе устройство не открылось (%v)", err)
 	}
@@ -187,6 +197,26 @@ func TestOffloadPartialSumSurvivesKernelSegmentation(t *testing.T) {
 	defer setSysctl(t, "/proc/sys/net/ipv4/conf/"+devA+"/rp_filter", "0")()
 
 	const gso = 1400
+	if offloadBoth {
+		src, dst := a.(*linuxDev).off, b.(*linuxDev).off
+		if dst == nil {
+			t.Skip("нет разгрузки на втором TUN")
+		}
+		write := src.wf
+		src.wf = func(frame []byte) (int, error) {
+			vnetPut(frame[2:4], 40+gso)
+			return write(frame)
+		}
+		read := dst.rf
+		dst.rf = func(frame []byte) (int, error) {
+			n, err := read(frame)
+			if n >= vnetHdrLen && frame[1] == vnetGSOTCPv4 {
+				t.Logf("TUN после пересылки: hdr_len=%d, gso_size=%d, длина IP-пакета=%d",
+					vnetGet(frame[2:4]), vnetGet(frame[4:6]), n-vnetHdrLen)
+			}
+			return n, err
+		}
+	}
 	segs := 4
 	seq := uint32(0x40000)
 	want := make([]byte, 0, segs*gso)
@@ -210,7 +240,7 @@ func TestOffloadPartialSumSurvivesKernelSegmentation(t *testing.T) {
 		t.Fatalf("сброс: %v", err)
 	}
 
-	// Читаем то, что ядро нарезало и отдало второму устройству.
+	// Сегменты после разбиения ядром или самим устройством.
 	got := make([]byte, 0, len(want))
 	buf := make([]byte, 2048)
 	deadline := time.Now().Add(2 * time.Second)
