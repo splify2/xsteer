@@ -3,6 +3,7 @@ package xlink
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+
 	"errors"
 	"fmt"
 	"net/netip"
@@ -32,7 +33,7 @@ func TestModel(t *testing.T) {
 			now := time.Now()
 			stats := Counters{}
 			var r Report
-			for j := 0; j < 10; j++ {
+			for j := 0; j < 32; j++ {
 				stats.Sent += 1400
 				if i != 4 && j%2 == 1 {
 					stats.Lost++
@@ -48,7 +49,7 @@ func TestModel(t *testing.T) {
 				}
 				r = m.Measure(now, ack, 0, stats)
 				now = now.Add(2 * time.Second)
-				r.Class, r.Confidence, r.Shelf = m.Push(Sample{r.Rate, r.RTT, r.Loss}, a, b)
+				r.Class, r.Confidence, r.Shelf = m.PushAt(now, Sample{r.Rate, r.RTT, r.Loss}, a, b)
 				if j < 7 && (m.Candidate || r.Class == Plateau) {
 					t.Fatal("ранняя реакция", j, r)
 				}
@@ -63,7 +64,7 @@ func TestModel(t *testing.T) {
 				t.Fatal(r)
 			}
 			for i := 0; i < 3; i++ {
-				k, _, _ := m.Push(Sample{}, a, b)
+				k, _, _ := m.PushAt(now.Add(time.Duration(i)*2*time.Second), Sample{}, a, b)
 				if (k == Plateau) != (i < 2) {
 					t.Fatal("гистерезис", i, k)
 				}

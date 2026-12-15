@@ -72,6 +72,10 @@ func (c Capacity) Available() uint32 {
 
 type Sample struct{ Rate, RTT, Loss uint32 }
 type Detector struct {
+	history                                                     baseline
+	last                                                        time.Time
+	delay, loss                                                 streak
+	reason                                                      Reason
 	window                                                      [6]Sample
 	n                                                           int
 	base, streak, flatWindows, misses, class, confidence, shelf uint32
@@ -79,9 +83,10 @@ type Detector struct {
 }
 
 func (d *Detector) Push(s Sample, a, b Capacity) (uint32, uint32, uint32) {
-	if s.RTT > 0 && (d.base == 0 || d.base > s.RTT) {
-		d.base = s.RTT
-	}
+	return d.PushAt(time.Now(), s, a, b)
+}
+func (d *Detector) PushAt(now time.Time, s Sample, a, b Capacity) (uint32, uint32, uint32) {
+	d.observe(now, s, a, b)
 	d.window[d.n%len(d.window)] = s
 	d.n++
 	lo, hi, delay, lost := uint32(math.MaxUint32), uint32(0), uint32(0), 0
@@ -95,18 +100,18 @@ func (d *Detector) Push(s Sample, a, b Capacity) (uint32, uint32, uint32) {
 	}
 	d.Candidate = false
 	next, confidence := uint32(Unknown), uint32(0)
-	if lo >= 256 && d.base != 0 {
+	if lo >= 256 && s.RTT != 0 {
 		flat := uint64(hi)*100 <= uint64(lo)*112
-		calm := uint64(delay) <= uint64(d.base)+uint64(max(5000, d.base/5))
-		limited := func(c Capacity) bool {
-			return c.CPU > 0 && uint64(c.CPU)*9 <= uint64(hi)*10 ||
-				c.Limit != 0 && uint64(c.Available())*9 <= uint64(hi)*10
-		}
+		calm := d.base != 0 && uint64(delay) <= uint64(d.base)+uint64(max(5000, d.base/5))
 		switch {
-		case limited(a) || limited(b):
+		case saturated(a, s.Rate) || saturated(b, s.Rate):
 			next, confidence = Endpoint, 90
-		case !calm || !flat && lost >= 2:
-			next, confidence = Congestion, 80
+		case occupied(a) || occupied(b):
+		case d.reason != "":
+			next, confidence = Congestion, 90
+			if d.loss.count >= 12 && d.delay.count >= 12 {
+				confidence = 95
+			}
 		case flat && calm:
 			d.Candidate = true
 			if uint64(min(a.Available(), b.Available())) >= uint64(hi)*2 && lost >= 2 {
@@ -137,8 +142,10 @@ func (d *Detector) Push(s Sample, a, b Capacity) (uint32, uint32, uint32) {
 		if next == Plateau {
 			d.shelf = lo + (hi-lo)/2
 		}
-	} else if d.misses++; d.misses >= 3 {
+	} else if d.misses++; d.misses >= 3 || d.class == Congestion && (s.Rate < 256 || occupied(a) || occupied(b)) {
 		d.class, d.confidence, d.shelf = 0, 0, 0
+	} else {
+		d.confidence /= 2
 	}
 	return d.class, d.confidence, d.shelf
 }
@@ -161,6 +168,10 @@ func (m *Meter) Measure(now time.Time, ack, received uint64, c Counters) Report 
 	r := Report{Received: received}
 	m.Outgoing = 0
 	ms := now.Sub(m.at).Milliseconds()
+	if ms > 6000 || ms <= 0 || ack < m.ack || received < m.received {
+		m.Detector = Detector{}
+		m.peak, m.age = 0, 0
+	}
 	if !m.at.IsZero() && ms > 0 && ms <= 6000 && ack >= m.ack && received >= m.received {
 		m.Outgoing = uint32(min(uint64(math.MaxUint32), (ack-m.ack)*8/uint64(ms)))
 		r.Rate = uint32(min(uint64(math.MaxUint32), max(ack-m.ack, received-m.received)*8/uint64(ms)))
