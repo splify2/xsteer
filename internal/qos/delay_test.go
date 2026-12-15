@@ -155,3 +155,57 @@ func TestFastStreamExpiry(t *testing.T) {
 		}
 	})
 }
+
+// Обратный ACK первым отмечает Bulk. При следующем сегменте данных
+// очередь Normal ещё занята, и приоритет 4:1 нарушил бы порядок TCP.
+func TestTCPBulkTransition(t *testing.T) {
+	var table Table
+	q := NewQueue()
+	start := time.Unix(1000, 0)
+	data := packet(1400, 6, false)
+	data[32], data[33] = 0x50, 0x10
+	for i := range 1600 {
+		d := table.Observe(0, data, start.Add(time.Duration(i)*time.Millisecond), nil, false)
+		if i >= 1580 {
+			data[50] = byte(i - 1580)
+			if !q.Push(data, d) {
+				t.Fatal(i)
+			}
+		}
+	}
+	ack := packet(40, 6, true)
+	ack[32], ack[33] = 0x50, 0x10
+	at := start.Add(2500 * time.Millisecond)
+	if d := table.Observe(0, ack, at, nil, false); d.Class != Fast || d.transition {
+		t.Fatal(d)
+	}
+	for i := 20; i < 28; i++ {
+		data[50] = byte(i)
+		d := table.Observe(0, data, at, nil, false)
+		if d.Class != Bulk || d.transition != (i == 20) || !q.Push(data, d) {
+			t.Fatal(i, d)
+		}
+	}
+	for i := range 21 {
+		if i == 6 {
+			q.Push(packet(120, 17, false), Decision{Class: Fast})
+			urgent := q.pop(t.Context())
+			if urgent.Class != Fast {
+				t.Fatal("задержан Fast")
+			}
+			urgent.Release()
+			q.Push(packet(1300, 6, false), Decision{})
+		}
+		p := q.pop(t.Context())
+		if int(p.Data()[50]) != i {
+			t.Fatalf("сегмент %d вместо %d", p.Data()[50], i)
+		}
+		p.Release()
+	}
+	// После перехода чередование очередей возобновляется.
+	p := q.pop(t.Context())
+	defer p.Release()
+	if p.Class != Normal {
+		t.Fatal(p.Class)
+	}
+}

@@ -14,11 +14,12 @@ const Ordered = 0x07
 const MaxPacket = 2048
 
 type Packet struct {
-	buf   [wire.HdrRoom + MaxPacket + wire.Tag]byte
-	n     int
-	Class Class
-	ACK   bool
-	at    time.Time
+	buf        [wire.HdrRoom + MaxPacket + wire.Tag]byte
+	n          int
+	Class      Class
+	ACK        bool
+	transition bool
+	at         time.Time
 }
 
 // Record даёт писателю место под заголовки и тег до вызова Release.
@@ -35,6 +36,8 @@ type Queue struct {
 	aqm              sojourn
 	urgent, ordinary int
 	pending          *Packet
+	firstBulk        *Packet
+	normalEnd        int
 	blockedUntil     atomic.Int64
 }
 
@@ -65,6 +68,7 @@ func (q *Queue) push(single context.Context, b []byte, d Decision) bool {
 	}
 	p := pool.Get().(*Packet)
 	p.Class = d.Class
+	p.transition = d.transition
 	p.ACK = d.Class == Fast && PureACK(b)
 	lane := q.lanes[d.Class]
 	if p.ACK {
@@ -110,6 +114,18 @@ func (q *Queue) push(single context.Context, b []byte, d Decision) bool {
 
 func (q *Queue) pop(ctx context.Context) *Packet {
 	p := q.take(ctx)
+	if p != nil && p.transition {
+		// При переходе TCP из Normal в Bulk чередование 4:1 может
+		// вынести новый сегмент вперёд сотен старых. Дочитываем только
+		// уже накопленный хвост. Новые Normal не продлевают ожидание.
+		p.transition = false
+		q.firstBulk = p
+		q.normalEnd = q.ordinary + len(q.lanes[Normal])
+		if q.pending != nil {
+			q.normalEnd++
+		}
+		p = q.drainNormal()
+	}
 	if p != nil {
 		if p.Class == Fast {
 			q.urgent++
@@ -124,6 +140,22 @@ func (q *Queue) pop(ctx context.Context) *Packet {
 	}
 	return p
 }
+
+// Единственный читатель, q.ordinary включает и пакеты внутри пачек.
+func (q *Queue) drainNormal() *Packet {
+	if q.ordinary < q.normalEnd {
+		if q.pending != nil {
+			p := q.pending
+			q.pending = nil
+			return p
+		}
+		return <-q.lanes[Normal]
+	}
+	p := q.firstBulk
+	q.firstBulk = nil
+	return p
+}
+
 func (q *Queue) take(ctx context.Context) *Packet {
 	if q.urgent < 8 {
 		select {
@@ -136,6 +168,9 @@ func (q *Queue) take(ctx context.Context) *Packet {
 			return p
 		default:
 		}
+	}
+	if q.firstBulk != nil {
+		return q.drainNormal()
 	}
 	if q.pending != nil && (q.pending.Class == Bulk || q.ordinary < 4 || len(q.lanes[Bulk]) == 0) {
 		p := q.pending
@@ -237,8 +272,13 @@ func (q *Queue) StreamRecord(first *Packet, scratch []byte, batch bool) (row []b
 		if first.ACK && q.urgent >= 8 && (len(q.lanes[Normal]) > 0 || len(q.lanes[Bulk]) > 0) {
 			break
 		}
-		if q.pending != nil || k == Bulk && len(q.lanes[Normal]) > 0 || k == Normal && q.ordinary >= 4 && len(q.lanes[Bulk]) > 0 {
+		if q.pending != nil || k == Bulk && len(q.lanes[Normal]) > 0 {
 			break
+		}
+		if k == Normal && q.ordinary >= 4 {
+			if q.firstBulk != nil && q.ordinary >= q.normalEnd || q.firstBulk == nil && len(q.lanes[Bulk]) > 0 {
+				break
+			}
 		}
 		// В очередь только добавляют. Единственный читатель видит
 		// минимум один элемент после проверки len(lane).

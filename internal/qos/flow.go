@@ -56,6 +56,7 @@ type direction struct {
 	rtp                   bool
 	window                uint16
 	growth                bool
+	normalTCP             bool
 }
 type flow struct {
 	side                         [2]direction
@@ -67,8 +68,9 @@ type flow struct {
 	id, seq                      uint32
 }
 type Decision struct {
-	Class     Class
-	Flow, Seq uint32
+	Class      Class
+	Flow, Seq  uint32
+	transition bool
 }
 type Table struct {
 	mu     sync.Mutex
@@ -194,6 +196,12 @@ func (t *Table) Observe(peer int, p []byte, now time.Time, rules []Rule, sequenc
 			break
 		}
 	}
+	// Встречный ACK может первым обнаружить Bulk. Запоминаем переход
+	// отдельно для каждого направления, до первого сегмента данных.
+	transition := class == Bulk && a.normalTCP
+	if k.proto == 6 && class != Fast {
+		a.normalTCP = class == Normal
+	}
 	if sequence && class == Bulk {
 		// В кадре 07 seq начинается с единицы. Пока ещё не закончились
 		// номера, выделяем новый поток для следующего участка.
@@ -203,5 +211,5 @@ func (t *Table) Observe(peer int, p []byte, now time.Time, rules []Rule, sequenc
 		f.seq++
 		return Decision{Class: class, Flow: f.id, Seq: f.seq}
 	}
-	return Decision{Class: class, Flow: f.id}
+	return Decision{Class: class, Flow: f.id, transition: transition}
 }
