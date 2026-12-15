@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/tun"
 	"github.com/splify2/xsteer/wire"
+	"github.com/splify2/xsteer/xlink"
 )
 
 type packetDevice struct{ in, out chan []byte }
@@ -63,7 +65,8 @@ func testXTunDatagram(t *testing.T, rights uint16, conns int, mode string) {
 }
 
 func TestXTunRekey(t *testing.T) {
-	runXTun(t, provider.Tun, 1, "quic", true)
+	t.Run("xtun", func(t *testing.T) { t.Parallel(); runXTun(t, provider.Tun, 1, "quic", true) })
+	t.Run("xtun+xlink", func(t *testing.T) { t.Parallel(); runXTun(t, provider.Tun|provider.Link, 1, "quic", true) })
 }
 
 func runXTun(t *testing.T, rights uint16, conns int, mode string, rekey bool) {
@@ -139,19 +142,42 @@ func runXTun(t *testing.T, rights uint16, conns int, mode string, rekey bool) {
 	}
 	finished := make(chan error, 1)
 	ready := make(chan *client.Client, 1)
-	go func() {
-		finished <- client.Run(ctx, client.Options{Conf: cc, Sec: cs, Conns: conns, Devs: []tun.Device{d}, Managed: true, NoNetWatch: true, Ready: func(c *client.Client) { ready <- c }})
-	}()
+	opt := client.Options{Conf: cc, Sec: cs, Conns: conns, Devs: []tun.Device{d}, Managed: true, NoNetWatch: true, Ready: func(c *client.Client) { ready <- c }}
+	if rekey && rights&provider.Link != 0 {
+		previous := netip.MustParseAddrPort("192.0.2.1:4455")
+		opt.Previous = xlink.Route{Entry: previous, Exit: previous, Transport: 2}
+	}
+	go func() { finished <- client.Run(ctx, opt) }()
+	var accepted int
 	serve := func() chan struct{} {
 		nc, err := acceptConn()
-		if rekey && h.connections[0].Load() != 0 && h.slots(0)[0].Load() == nil {
+		accepted++
+		if rekey && accepted == 2 && h.slots(0)[0].Load() == nil {
 			t.Fatal("исчез действующий слот до начала нового рукопожатия")
 		}
 		if err != nil {
 			t.Fatal(err)
 		}
 		done := make(chan struct{})
-		go func() { defer close(done); h.streamConn(ctx, nc) }()
+		if rekey {
+			// После выхода serveStream виден окончательный результат проверки
+			// жетона без чтения состояния незавершённого рукопожатия.
+			renewal := accepted == 2
+			pending := h.reserveTCP(nc, time.Now())
+			if pending == nil {
+				nc.Close()
+				t.Fatal("не принят канал")
+			}
+			go func() {
+				defer close(done)
+				h.serveStream(ctx, nc, pending, 0)
+				if pending.valid != renewal {
+					t.Errorf("жетон при замене %v, ожидался %v", pending.valid, renewal)
+				}
+			}()
+		} else {
+			go func() { defer close(done); h.streamConn(ctx, nc) }()
+		}
 		return done
 	}
 	done := serve()
@@ -312,6 +338,12 @@ func runXTun(t *testing.T, rights uint16, conns int, mode string, rekey bool) {
 				t.Fatal("нет отчёта xlink после переподключения с DATAGRAM")
 			case <-time.After(20 * time.Millisecond):
 			}
+		}
+	}
+	if rekey && rights&provider.Link != 0 {
+		events := h.paths.book.History()[xlink.ID{Key: cp}]
+		if len(events) != 1 || events[0].Reason != xlink.Manual || len(c.StateNow().Switches) != 1 {
+			t.Errorf("история после смены ключа: %v", events)
 		}
 	}
 	cancel()
