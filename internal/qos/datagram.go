@@ -21,6 +21,7 @@ func DatagramBudget(bdp int64) int64 {
 }
 
 type byteQueue struct {
+	wide         bool
 	used         atomic.Int64
 	blockedUntil atomic.Int64
 	bdp          func() int64
@@ -79,12 +80,12 @@ func (q *byteQueue) admit(p *Packet, ctx context.Context, tcp bool) bool {
 
 // Писатель вызывает SendDatagram синхронно. Вся очередь данных
 // видна классификатору, приоритетам, измерению задержки и AQM.
-func NewDatagramQueue(bdp func() int64) *Queue {
+func NewDatagramQueue(bdp func() int64, wide bool) *Queue {
 	q := &Queue{acks: make(chan *Packet, 1024)}
 	q.lanes[Fast] = make(chan *Packet, 32)
 	for _, k := range []Class{Normal, Bulk} {
 		q.lanes[k] = make(chan *Packet, datagramSlots)
-		q.bytes[k] = &byteQueue{bdp: bdp, space: make(chan struct{}, 1)}
+		q.bytes[k] = &byteQueue{wide: wide, bdp: bdp, space: make(chan struct{}, 1)}
 	}
 	return q
 }

@@ -16,6 +16,7 @@ type queueVector struct {
 		MS, Wait int64
 		Left     int
 		ECT      byte
+		TCPFlow  uint32
 		Action   string
 	}
 }
@@ -35,7 +36,7 @@ func (v *queueVector) check(t *testing.T) {
 	if got := DatagramBudget(v.BDP); got != v.Limit {
 		t.Fatal("бюджет", got)
 	}
-	q := NewDatagramQueue(func() int64 { return v.BDP })
+	q := NewDatagramQueue(func() int64 { return v.BDP }, true)
 	b := packet(v.Size, 17, false)
 	for i := range v.Accepted + 1 {
 		if q.Push(b, d) != (i < v.Accepted) {
@@ -49,7 +50,11 @@ func (v *queueVector) check(t *testing.T) {
 		t.Fatal("не возвращены байты")
 	}
 	for i, step := range v.AQM {
-		b[1] = step.ECT
+		b[1], b[9] = step.ECT, 17
+		if step.TCPFlow != 0 {
+			d.Flow = step.TCPFlow
+			b[9], b[32] = 6, 0x50
+		}
 		if !q.Push(b, d) {
 			t.Fatal("приём после опустошения")
 		}

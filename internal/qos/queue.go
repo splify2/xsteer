@@ -14,6 +14,7 @@ const Ordered = 0x07
 const MaxPacket = 2048
 
 type Packet struct {
+	flow       uint32
 	buf        [wire.HdrRoom + MaxPacket + wire.Tag]byte
 	n          int
 	Class      Class
@@ -76,6 +77,7 @@ func (q *Queue) push(single context.Context, b []byte, d Decision) bool {
 		return false
 	}
 	p := pool.Get().(*Packet)
+	p.flow = d.Flow
 	p.Class = d.Class
 	p.Datagram = false
 	p.transition = d.transition

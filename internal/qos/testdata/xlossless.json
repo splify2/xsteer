@@ -548,7 +548,14 @@
         {"ms": 200, "wait": 10, "left": 7, "ect": 2, "action": "ce"},
         {"ms": 271, "wait": 7, "left": 7, "action": "send"},
         {"ms": 400, "wait": 10, "left": 4, "action": "send"},
-        {"ms": 500, "wait": 9, "left": 3, "action": "send"}
+        {"ms": 500, "wait": 9, "left": 3, "action": "send"},
+        {"ms": 600, "wait": 50, "left": 70, "tcpFlow": 1, "action": "send"},
+        {"ms": 601, "wait": 25, "left": 70, "tcpFlow": 2, "action": "send"},
+        {"ms": 602, "wait": 26, "left": 63, "tcpFlow": 1, "action": "send"},
+        {"ms": 603, "wait": 26, "left": 64, "tcpFlow": 2, "action": "drop"},
+        {"ms": 702, "wait": 45, "left": 90, "tcpFlow": 1, "action": "send"},
+        {"ms": 703, "wait": 45, "left": 90, "tcpFlow": 2, "action": "drop"},
+        {"ms": 803, "wait": 45, "left": 90, "tcpFlow": 2, "action": "send"}
       ]
     }
   },

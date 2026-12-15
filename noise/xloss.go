@@ -53,9 +53,9 @@ func (p *TunPackets) Queue() *qos.Queue {
 		return qos.NewQueue()
 	}
 	if c, ok := p.nc.(interface{ DatagramBDP() int64 }); ok {
-		return qos.NewDatagramQueue(c.DatagramBDP)
+		return qos.NewDatagramQueue(c.DatagramBDP, p.Wide())
 	}
-	return qos.NewDatagramQueue(func() int64 { return 0 })
+	return qos.NewDatagramQueue(func() int64 { return 0 }, p.Wide())
 }
 
 func (p *TunPackets) seal(dst, b []byte) ([]byte, error) {
