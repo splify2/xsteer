@@ -114,16 +114,16 @@ func (c *Client) streamEgress(ctx context.Context) ([4]byte, error) {
 
 // Переезд на том же UDP-сокете проверяет сам QUIC (PATH_CHALLENGE).
 // Смена интерфейса с закреплённым сокетом может потребовать нового набора.
-// TCP, явный сигнал платформы и незавершённое рукопожатие прерываем сразу.
-func (c *Client) watchStreamNet(ctx context.Context, cancel context.CancelFunc, id int, changed *netEvent) {
+// TCP и незавершённое рукопожатие прерываем сразу.
+func (c *Client) watchStreamNet(ctx context.Context, cancel context.CancelFunc, id int, changed <-chan struct{}) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-changed.done:
+		case <-changed:
 		}
 		live := c.lanes[id].Load()
-		if !changed.roam || live == nil || live.packets == nil {
+		if live == nil || live.packets == nil {
 			cancel()
 			return
 		}
@@ -136,7 +136,7 @@ func (c *Client) watchStreamNet(ctx context.Context, cancel context.CancelFunc, 
 		select {
 		case <-ctx.Done():
 			return
-		case <-changed.done:
+		case <-changed:
 			continue
 		case <-time.After(time.Second):
 			if live.rx.Load() <= at && c.lanes[id].Load() == live {
@@ -147,7 +147,7 @@ func (c *Client) watchStreamNet(ctx context.Context, cancel context.CancelFunc, 
 	}
 }
 
-func (c *Client) streamAttempt(parent context.Context, id int, dev tun.Device, changed *netEvent) error {
+func (c *Client) streamAttempt(parent context.Context, id int, dev tun.Device, changed <-chan struct{}) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	go c.watchStreamNet(ctx, cancel, id, changed)

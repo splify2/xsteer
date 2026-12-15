@@ -26,7 +26,7 @@ func TestRoamRequiresFreshResponse(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		go c.watchStreamNet(ctx, cancel, 0, c.netChanged())
-		c.bumpNet(true)
+		c.NetChanged()
 		synctest.Wait()
 		select {
 		case <-live.roam:
@@ -40,7 +40,7 @@ func TestRoamRequiresFreshResponse(t *testing.T) {
 		if ctx.Err() != nil {
 			t.Fatal("живой путь снят")
 		}
-		c.bumpNet(true)
+		c.NetChanged()
 		synctest.Wait()
 		time.Sleep(time.Second)
 		synctest.Wait()

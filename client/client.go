@@ -113,10 +113,10 @@ type Options struct {
 	ExternalDeviceOwner bool
 	// NoNetWatch — не следить за сменой сети своими силами.
 	//
-	// Своё слежение там, где нет netlink, сводится к опросу адреса выхода раз в пять секунд
+	// Своё слежение там, где нет netlink, сводится к опросу адреса выхода раз в секунду
 	// (netwatch_other.go). Внутри расширения iOS это не просто бесполезно, а вредно: адресом
 	// источника ядро может назвать адрес самого туннеля, и опрос решит, что сеть сменилась, —
-	// то есть переподнимет все соединения, и так каждые пять секунд. У платформы для этого есть
+	// то есть переподнимет все соединения, и так каждую секунду. У платформы для этого есть
 	// свой источник правды (NWPathMonitor), и встраивающий обязан двигать поколение сам —
 	// методом NetChanged.
 	NoNetWatch bool
@@ -130,8 +130,8 @@ type Options struct {
 	// включает уже подготовленный маршрут только после ответа хаба.
 	DialControl  func(string, string, syscall.RawConn) error
 	GuardDefault bool
-	// Защитой управляет внешняя служба. WFP разрешает ей только сокеты
-	// выбранного хаба. При обрыве полный маршрут остаётся в туннеле.
+	// Сохранено для совместимости с внешней службой. При обрыве
+	// полный маршрут теперь остаётся в туннеле при любом значении.
 	KeepDefaultRoute bool
 	FixedEndpoint    bool
 	Negotiated       func(StreamInfo)
@@ -220,30 +220,19 @@ type Client struct {
 	// netMu и netWait — оповещение ждущих. Канал ЗАКРЫВАЕТСЯ на изменении и заменяется новым:
 	// закрытие — единственный способ разбудить сразу всех, не заводя списка подписчиков.
 	netMu   sync.Mutex
-	netWait *netEvent
+	netWait chan struct{}
 
 	wg sync.WaitGroup
 }
 
-type netEvent struct {
-	done chan struct{}
-	roam bool // записывается под netMu до закрытия done
-}
-
-func (c *Client) netChanged() *netEvent {
+func (c *Client) netChanged() <-chan struct{} {
 	c.netMu.Lock()
 	defer c.netMu.Unlock()
 	if c.netWait == nil {
-		c.netWait = &netEvent{done: make(chan struct{})}
+		c.netWait = make(chan struct{})
 	}
 	return c.netWait
 }
-
-// bumpNet объявляет, что сеть изменилась: поколение вперёд, все ждущие разбужены.
-// NetChanged говорит клиенту, что сеть под ним сменилась: все соединения надо переподнять, не
-// дожидаясь таймаутов. Для тех, кто отключил своё слежение ключом NoNetWatch и получает
-// извещения от платформы (NWPathMonitor на iOS, ConnectivityManager на Android).
-func (c *Client) NetChanged() { c.bumpNet(false) }
 
 // StateNow — снимок состояния без файла на диске. Тот же, что пишет StatePath.
 func (c *Client) StateNow() State {
@@ -254,12 +243,13 @@ func (c *Client) StateNow() State {
 	return c.Snapshot(name)
 }
 
-func (c *Client) bumpNet(roam bool) {
+// NetChanged вызывают наблюдатель ОС и платформы с NoNetWatch.
+// Живой QUIC проверяет обратный путь. TCP требуется новый сокет.
+func (c *Client) NetChanged() {
 	c.netGen.Add(1)
 	c.netMu.Lock()
 	if c.netWait != nil {
-		c.netWait.roam = roam
-		close(c.netWait.done)
+		close(c.netWait)
 		c.netWait = nil
 	}
 	c.netMu.Unlock()
@@ -856,7 +846,7 @@ func (c *Client) worker(ctx context.Context, id int, dev tun.Device, devName str
 		select {
 		case <-ctx.Done():
 			return
-		case <-changed.done:
+		case <-changed:
 			c.retryUDP[id] = time.Time{}
 			wait = redialMin
 		case <-time.After(wait):

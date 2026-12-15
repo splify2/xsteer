@@ -230,7 +230,20 @@ func runXTun(t *testing.T, rights uint16, conns int, mode string, rekey bool) {
 	for i, n := range []int{64, 1300, 96} {
 		if i == 2 {
 			if !rekey {
+				// Сигнал платформы при живом UDP не требует нового IK.
+				before := h.slots(0)[0].Load()
 				c.NetChanged()
+				select {
+				case <-done:
+					t.Fatal("NetChanged разорвал рабочий QUIC")
+				case <-time.After(1100 * time.Millisecond):
+				}
+				if before == nil || h.slots(0)[0].Load() != before {
+					t.Fatal("NetChanged сменил слот")
+				}
+				// Физический обрыв по-прежнему должен привести к
+				// автоматическому новому соединению на том же TUN.
+				before.nc.Close()
 			}
 			old := done
 			done = serve()

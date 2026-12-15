@@ -47,6 +47,6 @@ func (c *Client) watchNet(ctx context.Context) {
 			c.logf("сеть: адрес выхода к %s сменился — проверяю соединения", c.hub.str)
 		}
 		have, had = now, ok
-		c.bumpNet(true)
+		c.NetChanged()
 	}
 }

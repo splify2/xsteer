@@ -75,7 +75,7 @@ func (c *Client) watchNet(ctx context.Context) {
 				c.hub.str, have[0], have[1], have[2], have[3], now[0], now[1], now[2], now[3])
 		}
 		have, had = now, ok
-		c.bumpNet(true)
+		c.NetChanged()
 	}
 
 	t := time.NewTicker(netPoll)
