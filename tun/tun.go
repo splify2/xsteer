@@ -65,3 +65,11 @@ type Device interface {
 	SetMTU(mtu int) error
 	Close() error
 }
+
+// OnReadDrop учитывает кадры, отброшенные внутри Read до выдачи пакета.
+// Вызывается владельцем очереди до запуска читателя.
+func OnReadDrop(d Device, f func()) {
+	if r, ok := d.(interface{ onReadDrop(func()) }); ok {
+		r.onReadDrop(f)
+	}
+}

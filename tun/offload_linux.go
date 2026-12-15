@@ -60,7 +60,7 @@ var hostU16 = func() (get func([]byte) uint16, put func([]byte, uint16)) {
 var vnetGet, vnetPut = hostU16()
 
 const (
-	// vnetHdrLen — sizeof(struct virtio_net_hdr): флаги, тип разгрузки, длина заголовков, размер
+	// vnetHdrLen — sizeof(struct virtio_net_hdr): флаги, тип разгрузки, длина линейной части, размер
 	// сегмента, начало суммы, смещение суммы.
 	vnetHdrLen = 10
 	// frameMax — предел кадра. Столько же, сколько предел skb->len у ядра: длина в заголовке IP
@@ -118,6 +118,20 @@ type offload struct {
 	// Dropped — кадры, которые не удалось ни разобрать, ни отдать. Не отказ, но и не ноль на
 	// исправной системе: растёт, значит ядро отдаёт то, чего мы не умеем.
 	Dropped uint64
+	onDrop  func()
+}
+
+func (o *offload) drop() {
+	o.Dropped++
+	if o.onDrop != nil {
+		o.onDrop()
+	}
+}
+
+func (d *linuxDev) onReadDrop(f func()) {
+	if d.off != nil {
+		d.off.onDrop = f
+	}
 }
 
 // tryOffload включает разгрузку на уже открытом дескрипторе. Ошибка НЕ отказ подъёма: старое ядро
@@ -162,7 +176,7 @@ func (o *offload) read(p []byte) (int, error) {
 			n := len(o.single)
 			if n > len(p) {
 				o.single = nil
-				o.Dropped++
+				o.drop()
 				continue
 			}
 			copy(p, o.single)
@@ -172,7 +186,7 @@ func (o *offload) read(p []byte) (int, error) {
 		if o.segI < o.segN {
 			n, err := o.emit(p)
 			if err != nil {
-				o.Dropped++
+				o.drop()
 				continue
 			}
 			return n, nil
@@ -182,6 +196,7 @@ func (o *offload) read(p []byte) (int, error) {
 			return 0, err
 		}
 		if n <= vnetHdrLen {
+			o.drop()
 			continue
 		}
 		o.take(o.rd[:n])
@@ -194,7 +209,6 @@ func (o *offload) read(p []byte) (int, error) {
 func (o *offload) take(frame []byte) {
 	flags := frame[0]
 	gsoType := frame[1] &^ vnetGSOECN
-	hdrLen := int(vnetGet(frame[2:4]))
 	gsoSize := int(vnetGet(frame[4:6]))
 	csumStart := int(vnetGet(frame[6:8]))
 	csumOff := int(vnetGet(frame[8:10]))
@@ -208,7 +222,7 @@ func (o *offload) take(frame []byte) {
 		// туннель как есть значит отдать пиру пакет, который его же стек молча выбросит.
 		if flags&vnetNeedsCsum != 0 {
 			if csumStart+csumOff+2 > len(pkt) {
-				o.Dropped++
+				o.drop()
 				return
 			}
 			// Поле с неполной суммой входит в считаемый отрезок, поэтому отдельного слагаемого не
@@ -219,43 +233,34 @@ func (o *offload) take(frame []byte) {
 		return
 	}
 
-	// Склеенное. Заголовки общие, нагрузка нарезается по gsoSize.
-	if gsoSize <= 0 || hdrLen < 40 || hdrLen > len(pkt) {
-		o.Dropped++
-		return
-	}
+	// Linux записывает в virtio_net_hdr.hdr_len длину линейной части
+	// skb (skb_headlen). После GRO и пересылки там могут быть и данные.
+	// Если скопировать их в каждый заголовок, сегменты не влезут в MTU,
+	// а у короткого хвоста будут неверными данные и номер TCP.
+	iph := 0
 	switch gsoType {
 	case vnetGSOTCPv4:
-		if pkt[0]>>4 != 4 || pkt[0]&0x0F < 5 || int(pkt[0]&0x0F)*4+20 > hdrLen {
-			o.Dropped++
-			return
+		if len(pkt) >= 20 && pkt[0]>>4 == 4 && pkt[9] == 6 && pkt[0]&15 >= 5 {
+			iph = int(pkt[0]&15) * 4
 		}
-		o.v6 = false
 	case vnetGSOTCPv6:
-		if pkt[0]>>4 != 6 {
-			o.Dropped++
-			return
+		if len(pkt) >= 40 && pkt[0]>>4 == 6 && pkt[6] == 6 {
+			iph = 40
 		}
-		o.v6 = true
-	default:
-		// UDP-разгрузку мы у ядра не просили; если она всё же пришла — в счётчик, а не наугад.
-		o.Dropped++
+	}
+	if iph == 0 || len(pkt) < iph+20 || gsoSize == 0 {
+		o.drop()
 		return
 	}
-	iph := 20
-	if o.v6 {
-		iph = 40
-	} else {
-		// Опции IP у IPv4 сдвигают TCP: жёсткие 20 байт читали бы за заголовок TCP хвост
-		// опций и считали суммы не над теми байтами.
-		iph = int(pkt[0]&0x0F) * 4
+	th := pkt[iph:]
+	tcpLen := int(th[12]>>4) * 4
+	hdrLen := iph + tcpLen
+	if tcpLen < 20 || hdrLen >= len(pkt) {
+		o.drop()
+		return
 	}
+	o.v6 = gsoType == vnetGSOTCPv6
 	o.iph = iph
-	th := pkt[iph:hdrLen]
-	if len(th) < 20 {
-		o.Dropped++
-		return
-	}
 	o.hdr = pkt[:hdrLen]
 	o.body = pkt[hdrLen:]
 	o.gso = gsoSize
@@ -264,9 +269,6 @@ func (o *offload) take(frame []byte) {
 	o.flags = th[13]
 	if !o.v6 {
 		o.baseID = binary.BigEndian.Uint16(pkt[4:6])
-	}
-	if o.segN == 0 {
-		o.Dropped++
 	}
 }
 

@@ -471,6 +471,12 @@ func Run(ctx context.Context, opt Options) error {
 		if err != nil {
 			return err
 		}
+		for _, d := range devs {
+			tun.OnReadDrop(d, func() {
+				c.stats.tunDrop.Add(1)
+				c.stats.dropped.Add(1)
+			})
+		}
 	}
 	c.devs = devs
 	started := false

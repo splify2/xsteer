@@ -330,3 +330,77 @@ func TestOffloadCompletesPartialSum(t *testing.T) {
 		t.Fatal("сумма готового сегмента не ноль")
 	}
 }
+
+// У пересылаемого GRO skb линейная часть может включать данные
+// первого сегмента и даже весь пакет. hdr_len описывает эту часть.
+func TestOffloadForwardedGRO(t *testing.T) {
+	const mss = 1387
+	for _, count := range []int{2, 5} {
+		var segs [][]byte
+		for i := range count {
+			size := mss
+			if i == 4 {
+				size = 318
+			}
+			segs = append(segs, mkTCP4(t, uint16(100+i), 443, 3456, uint32(200+i*mss), 123, 0x10, 12, bytes.Repeat([]byte{byte(i + 1)}, size)))
+		}
+		frame := frameOf(t, segs, mss)
+		for _, linear := range []int{128, 1439, len(frame) - vnetHdrLen} {
+			vnetPut(frame[2:4], uint16(linear))
+			fed := false
+			o := newOffload(func(p []byte) (int, error) {
+				if fed {
+					return 0, ErrAgain
+				}
+				fed = true
+				return copy(p, frame), nil
+			}, nil)
+			var buf [1439]byte
+			for i, want := range segs {
+				n, err := o.read(buf[:])
+				if err != nil || !bytes.Equal(buf[:n], want) {
+					t.Errorf("сегментов %d, hdr_len %d, сегмент %d, размер %d, сбросов %d, ошибка %v", count, linear, i, n, o.Dropped, err)
+					break
+				}
+			}
+			if _, err := o.read(buf[:]); err != ErrAgain || o.Dropped != 0 {
+				t.Errorf("после разбиения: %v, сбросов %d", err, o.Dropped)
+			}
+		}
+	}
+}
+
+func TestOffloadInvalidGSO(t *testing.T) {
+	frame := frameOf(t, segRun(t, 0), 1400)
+	for _, modify := range []func([]byte) []byte{
+		func(f []byte) []byte { return f[:vnetHdrLen] },
+		func(f []byte) []byte { return f[:vnetHdrLen+39] },
+		func(f []byte) []byte { f[vnetHdrLen+32] = 4 << 4; return f },
+		func(f []byte) []byte { f[vnetHdrLen+32] = 15 << 4; return f[:vnetHdrLen+50] },
+		func(f []byte) []byte { f[vnetHdrLen+9] = 17; return f },
+		func(f []byte) []byte { vnetPut(f[4:6], 0); return f },
+	} {
+		o := newOffload(nil, nil)
+		o.take(modify(bytes.Clone(frame)))
+		if o.segN != 0 || o.Dropped != 1 {
+			t.Fatalf("сегментов %d, сбросов %d", o.segN, o.Dropped)
+		}
+	}
+}
+
+func TestOffloadReadDrops(t *testing.T) {
+	frame := frameOf(t, segRun(t, 0)[:2], 1400)
+	fed := false
+	d := &linuxDev{off: newOffload(func(b []byte) (int, error) {
+		if fed {
+			return 0, ErrAgain
+		}
+		fed = true
+		return copy(b, frame), nil
+	}, nil)}
+	var drops int
+	OnReadDrop(d, func() { drops++ })
+	if _, err := d.Read(make([]byte, 1439)); err != ErrAgain || drops != 2 {
+		t.Fatalf("ожидались два сброса до выхода из Read, получено %d, ошибка %v", drops, err)
+	}
+}

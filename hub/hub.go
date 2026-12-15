@@ -644,6 +644,16 @@ func Run(ctx context.Context, opt Options) error {
 			return fmt.Errorf("%w — хаб не сможет отдавать трафик наружу (на LXC и OpenVZ "+
 				"устройства TUN часто нет вовсе; тогда --no-tun и только трафик пир↔пир)", err)
 		}
+		for _, d := range devs {
+			var next time.Time
+			tun.OnReadDrop(d, func() {
+				h.stats.dropped.Add(1)
+				if now := time.Now(); !now.Before(next) {
+					h.logf("%s: сброс при разборе кадра TUN, проверьте MTU и GSO", d.Name())
+					next = now.Add(time.Minute)
+				}
+			})
+		}
 		h.dev = shareDevs(devs)
 		name := devs[0].Name()
 		// ПОТОЛОК ЗДЕСЬ ОБЯЗАТЕЛЕН, и по той же причине, по которой он стоит у клиента
