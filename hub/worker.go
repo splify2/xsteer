@@ -503,11 +503,15 @@ func (w *worker) onRecord(s *session, body, hdr []byte, rel uint32) {
 	w.onFrame(s, pt)
 }
 
-// onFrame — один кадр открытого текста от пира.
-func (w *worker) onFrame(s *session, pt []byte) {
+func (w *worker) countFrame(s *session, pt []byte) {
 	s.upPkts++
 	w.h.stats.rxPkts.Add(1)
 	w.h.stats.rxBytes.Add(uint64(len(pt)))
+}
+
+// onFrame — один кадр открытого текста от пира.
+func (w *worker) onFrame(s *session, pt []byte) {
+	w.countFrame(s, pt)
 	switch wire.FrameKind(pt) {
 	case wire.KindCtl:
 		w.onCtl(s, pt)

@@ -669,6 +669,21 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, p *handshake, outerU
 	cctx, stop := context.WithCancel(ctx)
 	defer stop()
 	var receive sync.Mutex
+	// Проба приходит потоком, а её ответ может ждать занятого писателя.
+	// На это время отпускаем приём DATAGRAM. Для эха нужен отдельный
+	// буфер, потому что w.row в это время принадлежит приёмнику.
+	var echo [wire.HdrRoom + 3 + wire.Tag]byte
+	streamFrame := func(frame []byte) {
+		if size := wire.ProbeSize(frame); packets != nil && size > 0 {
+			w.countFrame(s, frame)
+			receive.Unlock()
+			n := wire.PackBuild(echo[wire.HdrRoom:], size)
+			w.sendTo(s, echo[:], n)
+			receive.Lock()
+			return
+		}
+		w.onFrame(s, frame)
+	}
 	var burst qos.Burst
 	if s.out != nil {
 		joined := make(chan struct{})
@@ -735,11 +750,11 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, p *handshake, outerU
 		}
 		receive.Lock()
 		if len(pt) > 0 && pt[0] == wire.CtlBatch {
-			if !wire.BatchIter(pt, func(f []byte) { w.onFrame(s, f) }) {
+			if !wire.BatchIter(pt, streamFrame) {
 				h.stats.dropped.Add(1)
 			}
 		} else {
-			w.onFrame(s, pt)
+			streamFrame(pt)
 		}
 		// ВСПЛЕСК КОНЧИЛСЯ ЗДЕСЬ: следующая запись придёт из ReadRecord, который блокирует, то
 		// есть ждать её можно сколько угодно долго. Без этого вызова последний пакет всплеска

@@ -418,6 +418,9 @@ func testGame(t *testing.T, ctx context.Context, h *Hub, c *client.Client, d pac
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Вызвать пробу при занятом писателе. Ожидание ответа на неё
+	// не должно блокировать игровые DATAGRAM в любом направлении.
+	c.NetChanged()
 	ticker := time.NewTicker(time.Second / 64)
 	defer ticker.Stop()
 	for range 16 {
