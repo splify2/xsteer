@@ -211,3 +211,33 @@ QUIC запускались последовательно в одной дву�
 | --- | --- | --- |
 | quic | 0/1221 | 0/1225 |
 | auto | 0/1221 | 0/1226 |
+
+## Повтор xloss на хосте
+
+Вызов из корня с тем же `wireguard-go`, что и в исходной нативной серии.
+Каждый из 48 случаев начинает с новых netns и рукопожатия. Ошибка
+одного iperf оставляет строку FAILED, последующие замеры продолжаются.
+Скрипт возвращает ненулевой статус при любом таком отказе. Запускать
+только на стенде с разрешением на netns, TUN и netem.
+
+```bash
+set -eo pipefail
+out=$(mktemp -d)
+ln -s /tmp/xwg/wireguard "$out/wireguard-go"
+CGO_ENABLED=0 go build -trimpath -o "$out/xsteer" ./cmd/xsteer
+CGO_ENABLED=0 go build -trimpath -o "$out/profiles" ./tests/xtun
+status=0
+sudo env PATH="$out:$PATH" XSTEER_BIN="$out/xsteer" XS_FIXTURE="$out/profiles" \
+  XS_CPU=2 XS_SECS=15 XS_MODES='wg quic auto tcp' \
+  bench/wg/loss.sh 2>&1 | tee "$out/native.log" || status=$?
+echo "$out/native.log"
+python3 bench/wg/loss.py "$out/native.log" || status=1
+exit "$status"
+```
+
+`loss.py` требует все пары для quic и auto, даёт ошибку на пропуске,
+скорости ниже 70% одновременной серии WG на b/c или RTT более 1,5 × WG.
+Для a нижняя граница скорости берётся из замера d87c95a на этом хосте.
+Для проверки только quic добавить `--modes quic`. Сравнение a с
+нативными порогами в эмуляторе неинформативно. Старый сценарий
+`run.sh` без фильтра `XS_DIRECTIONS` по-прежнему измеряет оба направления.
