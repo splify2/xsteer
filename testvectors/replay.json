@@ -1,0 +1,18 @@
+[
+  [0, false],
+  [1, true],
+  [1, false],
+  [8194, true],
+  [2, false],
+  [3, true],
+  [3, false],
+  [8130, true],
+  [8193, true],
+  [8194, false],
+  [16386, true],
+  [8194, false],
+  [8195, true],
+  [4294967297, true],
+  [4294967296, true],
+  [4294967296, false]
+]

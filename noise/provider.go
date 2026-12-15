@@ -256,19 +256,7 @@ func (hs *HS) upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 		defer clear(ss)
 	}
 	// Буфер чтения живёт до следующей записи. Сначала завершаем хеш.
-	h := sha256.New()
-	h.Write(hs.h[:])
-	h.Write(offer)
-	h.Write(reply)
-	digest := h.Sum(nil)
-	var input [72]byte
-	copy(input[:], "xsteer/2")
-	copy(input[8:], ss)
-	copy(input[40:], digest)
-	prk := hkdf.Extract(sha256.New, input[:], hs.ck[:])
-	clear(input[:])
-	copy(hs.ck[:], prk)
-	clear(prk)
+	digest := hs.mixHybrid(offer, reply, ss)
 	a, b, e := hs.split()
 	if e != nil {
 		return nil, nil, e
@@ -302,6 +290,24 @@ func (hs *HS) upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 		return nil, nil, e
 	}
 	return a, b, nil
+}
+
+// mixHybrid связывает обе расшифрованные записи и секрет ML-KEM с IK.
+func (hs *HS) mixHybrid(offer, reply, ss []byte) []byte {
+	h := sha256.New()
+	h.Write(hs.h[:])
+	h.Write(offer)
+	h.Write(reply)
+	digest := h.Sum(nil)
+	var input [72]byte
+	copy(input[:], "xsteer/2")
+	copy(input[8:], ss)
+	copy(input[40:], digest)
+	prk := hkdf.Extract(sha256.New, input[:], hs.ck[:])
+	clear(input[:])
+	copy(hs.ck[:], prk)
+	clear(prk)
+	return digest
 }
 
 // WriteTun занимает место под заголовок перед пакетом в том же буфере.
