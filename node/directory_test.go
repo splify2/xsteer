@@ -8,6 +8,7 @@ import (
 
 	"github.com/splify2/xsteer/bootstrap"
 	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/xlink"
 )
 
@@ -28,6 +29,23 @@ func TestPublishDirectory(t *testing.T) {
 		t.Fatal(e)
 	}
 	start(t, b)
+	// Отдельная проверка не даёт старой короткой пробе скрыть ошибку
+	// нового протокола при обновлении обеих сторон.
+	a.mu.Lock()
+	net := a.data.Network
+	member := net.Members[net.index.members[b.id]]
+	dial := xlink.Dialer{Priv: a.data.Private, Exit: member.Key, Trust: a.trust(&net)}
+	a.mu.Unlock()
+	dial.Carrier, e = transport.NewClientWithCA(member.ServerName, "", net.TLSCA)
+	if e != nil {
+		t.Fatal(e)
+	}
+	path := xlink.Path{Key: member.Key, Addr: member.public().Addr, Transport: 1}
+	rate, err := dial.MeasureUplink(t.Context(), path)
+	if err != nil || rate == 0 {
+		t.Fatal("замер отдачи", rate, err)
+	}
+	t.Log("получено соседом, кбит/с", rate)
 	a.measure(t.Context())
 	if a.LinkKbps() == 0 {
 		t.Fatal("нет пробы")

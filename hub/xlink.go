@@ -218,6 +218,11 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 			}
 		}
 	}
+	if mesh && f.Op == xlink.CapacityOp && len(p) == 0 {
+		nc.SetDeadline(time.Now().Add(4 * time.Second))
+		_ = xlink.ServeCapacity(s)
+		return
+	}
 	if f.Op == xlink.ProbeOp {
 		remote, ok := xlink.Decode(p)
 		if !ok {

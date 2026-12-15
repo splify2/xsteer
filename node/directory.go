@@ -62,9 +62,14 @@ func (n *Node) measure(ctx context.Context) {
 			continue
 		}
 		d := xlink.Dialer{Carrier: carrier, Priv: priv, Exit: m.Key, Trust: trust}
-		q, _, err := d.Probe(ctx, xlink.Path{Key: m.Key, Addr: m.public().Addr, Transport: 1}, true, xlink.Report{})
-		if err == nil {
-			peak = max(peak, q.Rate)
+		path := xlink.Path{Key: m.Key, Addr: m.public().Addr, Transport: 1}
+		if rate, err := d.MeasureUplink(ctx, path); err == nil {
+			peak = max(peak, rate)
+		} else if ctx.Err() == nil {
+			// Во время поэтапного обновления сосед может знать только ProbeOp.
+			if q, _, err := d.Probe(ctx, path, true, xlink.Report{}); err == nil {
+				peak = max(peak, q.Rate)
+			}
 		}
 	}
 	if peak > 0 {
