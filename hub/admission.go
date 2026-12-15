@@ -25,7 +25,7 @@ const (
 	// в 6 с; строгий срок нужен только под нагрузкой, где своих пропускает жетон.
 	relaxedTimeout = 15 * time.Second
 	quicTimeout    = 4 * time.Second
-	sourceLimit    = 8 // четыре пути xtun, xlink и служебные подключения
+	sourceLimit    = 12 // C-клиент при переподключении: 4 пути xtun + 1 замена ключей, xlink, dns/down/lossless, до 3 проб
 	sourceHistory  = 4096
 	tokenCost      = time.Second / 10
 	burst          = 20 * tokenCost

@@ -140,7 +140,7 @@ func TestAdmissionFairness(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := &Hub{}
 		a := h.pool()
-		a.stats.Limit = 16
+		a.stats.Limit = 2 * sourceLimit
 		ip := netip.MustParseAddr("192.0.2.10")
 		if remoteIP(&net.TCPAddr{IP: net.IPv4(192, 0, 2, 10)}) != ip || remoteIP(&net.UDPAddr{IP: net.ParseIP("::ffff:192.0.2.10")}) != ip {
 			t.Fatal("адреса TCP и QUIC не совпали")
@@ -157,23 +157,23 @@ func TestAdmissionFairness(t *testing.T) {
 		}
 		first := add(0, ip)
 		old := add(1, v6)
-		for i := range 6 {
+		for i := range sourceLimit - 2 {
 			add(i+2, v6.Next())
 		}
 		if a.retry() {
 			t.Fatal("Retry на половине пула")
 		}
-		add(8, v6.Next())
+		add(sourceLimit, v6.Next())
 		if !a.retry() {
 			t.Fatal("не включился Retry")
 		}
 		if h.reserveHandshake(v6.Next().Next(), time.Now(), false, nil) != nil {
 			t.Fatal("не соблюдён /64")
 		}
-		for i := 9; i < 16; i++ {
+		for i := sourceLimit + 1; i < 2*sourceLimit; i++ {
 			add(i, netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 10)}))
 		}
-		p := add(16, netip.MustParseAddr("2001:db8:2::1"))
+		p := add(2*sourceLimit, netip.MustParseAddr("2001:db8:2::1"))
 		synctest.Wait()
 		if len(evicted) != 1 || <-evicted != 1 || old.release() {
 			t.Fatal("не вытеснен старейший у самого занятого адреса")
@@ -181,12 +181,12 @@ func TestAdmissionFairness(t *testing.T) {
 		if !p.release() || p.release() || !first.release() {
 			t.Fatal("повторная выдача слота")
 		}
-		if s := a.snapshot(); s.Pool != 1 || s.Address != 1 || s.Pending != 14 || s.Evicted != 1 {
+		if s := a.snapshot(); s.Pool != 1 || s.Address != 1 || s.Pending != 2*sourceLimit-2 || s.Evicted != 1 {
 			t.Fatal(s)
 		}
 		time.Sleep(4 * time.Second)
 		synctest.Wait()
-		if s := a.snapshot(); s.Timeout != 14 || s.Pending != 0 || a.retry() {
+		if s := a.snapshot(); s.Timeout != 2*sourceLimit-2 || s.Pending != 0 || a.retry() {
 			t.Fatal(s)
 		}
 	})
@@ -236,7 +236,7 @@ func TestAdmissionPriority(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := &Hub{}
 		a := h.pool()
-		a.stats.Limit = 16
+		a.stats.Limit = 2 * sourceLimit
 		ip := netip.MustParseAddr("192.0.2.1")
 		add := func(addr netip.Addr) *handshake {
 			p := h.reserveHandshake(addr, time.Now(), false, func() {})
@@ -248,9 +248,9 @@ func TestAdmissionPriority(t *testing.T) {
 		if !add(ip).finish(true) {
 			t.Fatal("первый вход")
 		}
-		for i := range 16 {
+		for i := range 2 * sourceLimit {
 			addr := ip
-			if i >= 8 {
+			if i >= sourceLimit {
 				addr = netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 10)})
 			}
 			add(addr)
@@ -262,7 +262,7 @@ func TestAdmissionPriority(t *testing.T) {
 		if !p.admit(true, true) {
 			t.Fatal("нет приоритета")
 		}
-		if s := a.snapshot(); s.Pending != 16 || s.Priority != 1 || s.Pool != 0 || s.InvalidToken != 1 || s.Address != 1 {
+		if s := a.snapshot(); s.Pending != 2*sourceLimit || s.Priority != 1 || s.Pool != 0 || s.InvalidToken != 1 || s.Address != 1 {
 			t.Fatal(s)
 		}
 		add(ip.Next())
