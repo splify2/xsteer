@@ -81,3 +81,26 @@ func TestStreamReplayAtNextOffset(t *testing.T) {
 		t.Fatalf("повтор принят: %v", e)
 	}
 }
+
+func TestDatagramFallbackBeforeSeal(t *testing.T) {
+	root := &Keys{root: [32]byte{42}, kind: AEADChaCha}
+	ch := Channel{Mask: provider.Tun, Until: ^uint64(0)}
+	keys, err := deriveDatagrams(root, root, ch, 1, "xsteer/2 xtun datagram")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keys.Close()
+	p := &TunPackets{keys: keys, out: make(chan queuedPacket, 1),
+		drop: func(reason DropReason) { t.Fatalf("потерян кадр %d", reason) }}
+	pkt := make([]byte, 64)
+	pkt[0] = 0x45
+	if !p.Send(pkt) || p.Send(pkt) || keys.seq != 1 {
+		t.Fatal("занятый DATAGRAM должен уступить потоку без выделения номера")
+	}
+	if b, err := keys.Open((<-p.out).sealed); err != nil || !bytes.Equal(b, pkt) {
+		t.Fatal("первый пакет", err)
+	}
+	if !p.Send(pkt) || keys.seq != 2 {
+		t.Fatal("не возобновлена отправка DATAGRAM")
+	}
+}

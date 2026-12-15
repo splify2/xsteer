@@ -91,6 +91,12 @@ func (p *TunPackets) Send(b []byte) bool {
 	if p.closed {
 		return true
 	}
+	// Только sendMu позволяет публиковать DATAGRAM. Если места нет,
+	// оставляем кадр вызывающему для обычной записи потока. Номер
+	// DATAGRAM не расходуется и дубликат в другом канале невозможен.
+	if len(p.out) == cap(p.out) {
+		return false
+	}
 	p.enqueue(b, p.out)
 	return true
 }
