@@ -377,7 +377,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 	// Пока не известен режим канала, считаем все потоки, включая
 	// рукопожатия. На управляемой ноде есть место для запроса обновления,
 	// даже если этот запрос пришёл раньше четвёртого пути xtun.
-	managed := h.opt.Policy != nil && !initial
+	managed := h.opt.Policy != nil
 	if hs.Provider && found >= 0 {
 		if hs.Peer.ConnID() >= wire.ConnsMax {
 			return
@@ -497,7 +497,7 @@ func (h *Hub) serveStream(ctx context.Context, nc net.Conn, release func(), oute
 			return
 		}
 		release()
-		if managed && found >= 0 && (ch.Mode != 1 || ch.Mask != provider.Link) {
+		if managed && found >= 0 && (initial || ch.Mode != 1 || ch.Mask != provider.Link) {
 			if !h.reserve(found) {
 				return
 			}
