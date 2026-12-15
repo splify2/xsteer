@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("XSN2\x00\x00\x00\x00\x00\x00\x00\x05c8BC819Y8\xff\x00\x00\x0001\x1fBYB2128A*10Y7A2b#8A9YY708x\x0220C\x03)7819Y80A")
