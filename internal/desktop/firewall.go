@@ -8,51 +8,51 @@ import (
 
 // Правила одного подуровня WFP. Больший вес рассматривается первым.
 type rule struct {
-	priority                uint64
-	allow, v6, loop, tunnel bool
-	app                     string
-	remote                  netip.Prefix
-	port, localPort         uint16
-	protocol                uint8
+	Priority                uint64
+	Allow, V6, Loop, Tunnel bool
+	App                     string
+	Remote                  netip.Prefix
+	Port, LocalPort         uint16
+	Protocol                uint8
 }
 
 func firewallPlan(p Policy, ep netip.AddrPort, exe string, xdns bool, dns, routes []string) []rule {
 	v4loop := netip.MustParsePrefix("127.0.0.1/32")
 	plan := []rule{
-		{priority: 100, allow: true, app: exe, remote: netip.PrefixFrom(ep.Addr(), 32), port: ep.Port()},
-		{priority: 90, v6: true, loop: true, allow: true},
-		{priority: 10, v6: true},
+		{Priority: 100, Allow: true, App: exe, Remote: netip.PrefixFrom(ep.Addr(), 32), Port: ep.Port()},
+		{Priority: 90, V6: true, Loop: true, Allow: true},
+		{Priority: 10, V6: true},
 	}
 	if len(p.Apps) > 0 {
 		for _, app := range p.Apps {
-			plan = append(plan, rule{priority: 99, allow: true, app: app, remote: v4loop, port: ProxyPort, protocol: 6}, rule{priority: 40, app: app})
+			plan = append(plan, rule{Priority: 99, Allow: true, App: app, Remote: v4loop, Port: ProxyPort, Protocol: 6}, rule{Priority: 40, App: app})
 		}
-		plan = append(plan, rule{priority: 98, remote: v4loop, port: ProxyPort, protocol: 6})
+		plan = append(plan, rule{Priority: 98, Remote: v4loop, Port: ProxyPort, Protocol: 6})
 	}
 	if xdns || len(dns) > 0 {
 		if xdns {
-			plan = append(plan, rule{priority: 96, allow: true, remote: v4loop, port: 53})
+			plan = append(plan, rule{Priority: 96, Allow: true, Remote: v4loop, Port: 53})
 		} else {
 			for _, s := range dns {
 				ip, e := netip.ParseAddr(s)
 				if e == nil && ip.Is4() {
-					plan = append(plan, rule{priority: 96, allow: true, tunnel: true, remote: netip.PrefixFrom(ip, 32), port: 53})
+					plan = append(plan, rule{Priority: 96, Allow: true, Tunnel: true, Remote: netip.PrefixFrom(ip, 32), Port: 53})
 				}
 			}
 		}
 		for _, port := range []uint16{53, 853, 5353, 5355, 137} {
-			plan = append(plan, rule{priority: 95, port: port})
+			plan = append(plan, rule{Priority: 95, Port: port})
 		}
 	}
-	plan = append(plan, rule{priority: 90, loop: true, allow: true}, rule{priority: 80, tunnel: true, allow: true}, rule{priority: 75, app: exe})
+	plan = append(plan, rule{Priority: 90, Loop: true, Allow: true}, rule{Priority: 80, Tunnel: true, Allow: true}, rule{Priority: 75, App: exe})
 	if p.Kill {
-		plan = append(plan, rule{priority: 35, allow: true, protocol: 17, localPort: 68, port: 67})
+		plan = append(plan, rule{Priority: 35, Allow: true, Protocol: 17, LocalPort: 68, Port: 67})
 		for _, s := range routes {
 			n, _ := netip.ParsePrefix(s)
 			if n.Bits() == 0 {
 				n = netip.Prefix{}
 			}
-			plan = append(plan, rule{priority: 10, remote: n})
+			plan = append(plan, rule{Priority: 10, Remote: n})
 		}
 	}
 	return plan
@@ -62,26 +62,28 @@ func firewallPlan(p Policy, ep netip.AddrPort, exe string, xdns bool, dns, route
 // Запрет здесь сработал бы ещё до появления пакета на слое NETWORK.
 func appFirewall(mode appvpn.Mode, paths []string, ep netip.AddrPort, exe, systemHost string, up bool) []rule {
 	plan := []rule{
-		{priority: 100, allow: true, app: exe, remote: netip.PrefixFrom(ep.Addr(), 32), port: ep.Port()},
-		{priority: 99, allow: true, loop: true},
-		{priority: 99, allow: true, loop: true, v6: true},
-		{priority: 98, app: exe},
-		{priority: 97, allow: true, app: systemHost, protocol: 17, localPort: 68, port: 67},
+		{Priority: 100, Allow: true, App: exe, Remote: netip.PrefixFrom(ep.Addr(), 32), Port: ep.Port()},
+		{Priority: 99, Allow: true, Loop: true},
+		{Priority: 99, Allow: true, Loop: true, V6: true},
+		{Priority: 98, App: exe},
+		{Priority: 97, Allow: true, App: systemHost, Protocol: 17, LocalPort: 68, Port: 67},
 	}
-	// Запросы DNS Client идут от общего процесса svchost. Допускается
-	// локальный xdns. Собственный резолвер прямого приложения не затронут.
-	for _, port := range []uint16{53, 853, 5353, 5355, 137} {
-		plan = append(plan, rule{priority: 96, app: systemHost, port: port}, rule{priority: 96, app: systemHost, port: port, v6: true})
+	// DNS Client обслуживает и прямые приложения. Правила отдельных
+	// процессов применяются только к принадлежащим им сокетам.
+	if mode == appvpn.Except {
+		for _, proto := range []byte{6, 17} {
+			plan = append(plan, rule{Priority: 96, App: systemHost, Port: 53, Protocol: proto, Allow: true}, rule{Priority: 96, App: systemHost, Port: 53, Protocol: proto, V6: true, Allow: true})
+		}
 	}
 	protect := func(app string) {
-		plan = append(plan, rule{priority: 30, app: app}, rule{priority: 30, app: app, v6: true})
+		plan = append(plan, rule{Priority: 30, App: app}, rule{Priority: 30, App: app, V6: true})
 		if up {
-			plan = append(plan, rule{priority: 40, allow: true, app: app, protocol: 6}, rule{priority: 40, allow: true, app: app, protocol: 17})
+			plan = append(plan, rule{Priority: 40, Allow: true, App: app, Protocol: 6}, rule{Priority: 40, Allow: true, App: app, Protocol: 17})
 		}
 	}
 	if mode == appvpn.Except {
 		for _, path := range paths {
-			plan = append(plan, rule{priority: 60, allow: true, app: path}, rule{priority: 60, allow: true, app: path, v6: true})
+			plan = append(plan, rule{Priority: 60, Allow: true, App: path}, rule{Priority: 60, Allow: true, App: path, V6: true})
 		}
 		protect("")
 	} else {
@@ -90,4 +92,17 @@ func appFirewall(mode appvpn.Mode, paths []string, ep netip.AddrPort, exe, syste
 		}
 	}
 	return plan
+}
+
+// Разрешение на Wintun по LUID действительно только при живом адаптере.
+func crashPlan(plan []rule, kill bool) []rule {
+	var out []rule
+	if kill {
+		for _, r := range plan {
+			if !r.Tunnel {
+				out = append(out, r)
+			}
+		}
+	}
+	return out
 }

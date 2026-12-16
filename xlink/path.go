@@ -3,6 +3,7 @@
 package xlink
 
 import (
+	"container/list"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -178,7 +179,11 @@ func (m *Meter) Measure(now time.Time, ack, received uint64, c Counters) Report 
 // Book учитывает только локальные наблюдения и хранит последнюю сводку по ключу.
 type Book struct {
 	mu      sync.Mutex
-	entries map[ID]entry
+	entries map[ID]*list.Element
+	order   list.List
+	active  *list.Element
+	sum     uint64
+	latest  time.Time
 	peak    uint32
 	at      time.Time
 }
@@ -187,6 +192,7 @@ type ID struct {
 	Conn int
 }
 type entry struct {
+	id     ID
 	rate   uint32
 	at     time.Time
 	report Report
@@ -196,20 +202,48 @@ func (b *Book) Update(now time.Time, id ID, rate uint32, peer Report) (peak, bus
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.entries == nil {
-		b.entries = make(map[ID]entry)
+		b.entries = make(map[ID]*list.Element)
 	}
-	b.entries[id] = entry{rate, now, peer}
-	var sum uint64
-	for key, e := range b.entries {
-		if now.Sub(e.at) > 5*time.Minute {
-			delete(b.entries, key)
-			continue
-		}
+	// Отчёты разных соединений могут прийти под блокировку в обратном
+	// порядке. В очереди храним ровно одну запись на соединение.
+	if now.Before(b.latest) {
+		now = b.latest
+	}
+	b.latest = now
+	for b.active != nil {
+		e := b.active.Value.(*entry)
 		if now.Sub(e.at) < 6*time.Second {
-			sum += uint64(e.rate)
+			break
 		}
+		b.sum -= uint64(e.rate)
+		e.rate = 0
+		b.active = b.active.Next()
 	}
-	total := uint32(min(sum, uint64(math.MaxUint32)))
+	for front := b.order.Front(); front != nil; front = b.order.Front() {
+		e := front.Value.(*entry)
+		if now.Sub(e.at) <= 5*time.Minute {
+			break
+		}
+		delete(b.entries, e.id)
+		b.order.Remove(front)
+	}
+	item := b.entries[id]
+	if item == nil {
+		item = b.order.PushBack(&entry{id: id})
+		b.entries[id] = item
+	} else {
+		if b.active == item {
+			b.active = item.Next()
+		}
+		b.order.MoveToBack(item)
+	}
+	if b.active == nil {
+		b.active = item
+	}
+	e := item.Value.(*entry)
+	b.sum = b.sum - uint64(e.rate) + uint64(rate)
+	e.rate, e.at, e.report = rate, now, peer
+	total := uint32(min(b.sum, uint64(math.MaxUint32)))
 	if total > b.peak || now.Sub(b.at) > 5*time.Minute {
 		b.peak, b.at = total, now
 	}
@@ -218,9 +252,11 @@ func (b *Book) Update(now time.Time, id ID, rate uint32, peer Report) (peak, bus
 func (b *Book) Snapshot() map[ID]Report {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := make(map[ID]Report)
-	for k, e := range b.entries {
-		if time.Since(e.at) < 5*time.Minute {
+	out := make(map[ID]Report, len(b.entries))
+	now := time.Now()
+	for k, item := range b.entries {
+		e := item.Value.(*entry)
+		if now.Sub(e.at) < 5*time.Minute {
 			out[k] = e.report
 		}
 	}

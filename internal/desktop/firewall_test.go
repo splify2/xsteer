@@ -1,7 +1,9 @@
 package desktop
 
 import (
+	"encoding/json"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/splify2/xsteer/internal/appvpn"
@@ -21,14 +23,14 @@ func TestПравилаWFP(t *testing.T) {
 		plan := firewallPlan(p, ep, "служба", true, nil, routes)
 		allow := func(ip, app string, port uint16, tun bool) bool {
 			addr := netip.MustParseAddr(ip)
-			best := rule{allow: true}
+			best := rule{Allow: true}
 			for _, r := range plan {
-				if r.priority <= best.priority || r.v6 != addr.Is6() || r.app != "" && r.app != app || r.loop && !addr.IsLoopback() || r.remote.IsValid() && !r.remote.Contains(addr) || r.port != 0 && r.port != port || r.tunnel && !tun || r.protocol != 0 && r.protocol != 6 {
+				if r.Priority <= best.Priority || r.V6 != addr.Is6() || r.App != "" && r.App != app || r.Loop && !addr.IsLoopback() || r.Remote.IsValid() && !r.Remote.Contains(addr) || r.Port != 0 && r.Port != port || r.Tunnel && !tun || r.Protocol != 0 && r.Protocol != 6 {
 					continue
 				}
 				best = r
 			}
-			return best.allow
+			return best.Allow
 		}
 		if !allow("192.0.2.3", "служба", 443, false) || allow("10.0.1.1", "браузер", 80, false) || allow("2001:db8::1", "браузер", 80, false) || !allow("10.0.1.1", "браузер", 80, true) {
 			t.Fatal("маршрутизация")
@@ -57,22 +59,61 @@ func TestЗащитаПриложенийWFP(t *testing.T) {
 		for _, up := range []bool{false, true} {
 			plan := appFirewall(mode, []string{"браузер"}, ep, "служба", "DNS", up)
 			allows := func(app string, v6 bool, port uint16, proto uint8) bool {
-				best := rule{allow: true}
+				best := rule{Allow: true}
 				for _, r := range plan {
-					if r.priority > best.priority && !r.loop && r.localPort == 0 && (r.app == "" || r.app == app) && r.v6 == v6 && (r.port == 0 || r.port == port) && (r.protocol == 0 || r.protocol == proto) {
+					if r.Priority > best.Priority && !r.Loop && r.LocalPort == 0 && (r.App == "" || r.App == app) && r.V6 == v6 && (r.Port == 0 || r.Port == port) && (r.Protocol == 0 || r.Protocol == proto) {
 						best = r
 					}
 				}
-				return best.allow
+				return best.Allow
 			}
 			for _, proto := range []byte{6, 17} {
-				if !allows("служба", false, 443, proto) || allows("служба", false, 80, proto) || !allows(direct, false, 443, proto) || !allows(direct, true, 80, proto) || allows(protected, false, 443, proto) != up || allows(protected, true, 443, proto) || allows("DNS", false, 53, proto) || !allows(direct, false, 53, proto) {
+				if !allows("служба", false, 443, proto) || allows("служба", false, 80, proto) || !allows(direct, false, 443, proto) || !allows(direct, true, 80, proto) || allows(protected, false, 443, proto) != up || allows(protected, true, 443, proto) || !allows("DNS", false, 53, proto) || !allows(direct, false, 53, proto) {
 					t.Fatal("нарушена изоляция", mode, up, proto)
 				}
 			}
 			if allows(protected, false, 0, 1) {
 				t.Fatal("неподдерживаемый протокол")
 			}
+		}
+	}
+}
+
+func TestCrashPlan(t *testing.T) {
+	ep := netip.MustParseAddrPort("192.0.2.3:443")
+	full := firewallPlan(Policy{Full: true, Kill: true}, ep, "service", true, nil, []string{"0.0.0.0/0"})
+	if len(crashPlan(full, false)) != 0 {
+		t.Fatal("kill выключен")
+	}
+	for _, r := range crashPlan(full, true) {
+		if r.Tunnel {
+			t.Fatal("постоянный LUID")
+		}
+	}
+	for _, r := range appFirewall(appvpn.Only, []string{"selected"}, ep, "service", "system", false) {
+		if !r.Allow && r.App != "selected" && r.App != "service" {
+			t.Fatal("заблокированы прямые приложения")
+		}
+		if r.App == "selected" && r.Allow {
+			t.Fatal("разрешение пережило аварию")
+		}
+	}
+}
+
+func TestProtectionJournal(t *testing.T) {
+	ep := netip.MustParseAddrPort("192.0.2.3:443")
+	for _, plan := range [][]rule{
+		crashPlan(firewallPlan(Policy{Full: true, Kill: true}, ep, "service", true, nil, []string{"0.0.0.0/0"}), true),
+		appFirewall(appvpn.Only, []string{"C:\\Apps\\browser.exe"}, ep, "service", "system", false),
+		appFirewall(appvpn.Except, []string{"C:\\Apps\\browser.exe"}, ep, "service", "system", false),
+	} {
+		data, err := json.Marshal(plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var restored []rule
+		if err = json.Unmarshal(data, &restored); err != nil || !slices.Equal(restored, plan) {
+			t.Fatal("неполное восстановление WFP", err)
 		}
 	}
 }

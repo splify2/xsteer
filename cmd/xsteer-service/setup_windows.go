@@ -27,6 +27,9 @@ func setup(action string) error {
 	}
 	s, e := m.OpenService(desktop.ServiceName)
 	if errors.Is(e, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		if action == "--remove" || action == "--unlock" {
+			return desktop.ReleaseProtection()
+		}
 		if action != "--install" {
 			return nil
 		}
@@ -68,6 +71,11 @@ func setup(action string) error {
 		time.Sleep(250 * time.Millisecond)
 		st, e = s.Query()
 		if e != nil {
+			return e
+		}
+	}
+	if action == "--remove" || action == "--unlock" {
+		if e = desktop.ReleaseProtection(); e != nil {
 			return e
 		}
 	}

@@ -263,7 +263,7 @@ func (w *worker) free(k skey, s *session) {
 	s.conn.Close()
 	s.mu.Unlock()
 	if s.peer >= 0 && s.connID >= 0 {
-		w.h.peerSess[s.peer][s.connID].CompareAndSwap(s, nil)
+		w.h.slots(s.peer)[s.connID].CompareAndSwap(s, nil)
 	}
 	delete(w.sess, k)
 }
@@ -409,7 +409,7 @@ func (w *worker) confirm(k skey, s *session, seg *link.Seg) {
 	// пир→сессия указывает не на неё. Трафика она не несёт с этой секунды, потому что пир в неё
 	// больше не отправляет.
 	s.lastAuth.Store(nowMS())
-	w.h.peerSess[s.peer][connID].Store(s)
+	w.h.slots(s.peer)[connID].Store(s)
 	// Пир мог прийти с ДРУГОГО адреса: тогда его прежние соединения, скорее всего, ведут в точку,
 	// которой больше нет, — и трафик в них уезжает в никуда. Проверяем это пробой, а не догадкой.
 	w.roamStart(s)
@@ -446,7 +446,7 @@ func (w *worker) roamStart(ns *session) {
 	}
 	now := nowMS()
 	for c := 0; c < wire.ConnsMax; c++ {
-		s := w.h.peerSess[ns.peer][c].Load()
+		s := w.h.slots(ns.peer)[c].Load()
 		if s == nil || s == ns {
 			continue
 		}
@@ -628,8 +628,15 @@ func (w *worker) route(from *session, pt []byte) {
 		return
 	}
 	to := w.h.router.Lookup(dst, &w.rcache)
+	policy := w.h.opt.Policy
+	if policy != nil && !policy.Allow(from.peer, pt, false, to < 0) {
+		return
+	}
 	if to >= 0 && to != from.peer {
 		if d := w.h.pick(to, pt); d != nil {
+			if policy != nil && !policy.Allow(to, pt, true, false) {
+				return
+			}
 			// Пир↔пир: уменьшаем TTL (иначе петля в звезде живёт вечно) и шифруем В ТОЙ ЖЕ строке.
 			if !route.TTLDec(pt) {
 				return
@@ -651,6 +658,12 @@ func (w *worker) route(from *session, pt []byte) {
 			w.sendTo(d, w.row, len(pt))
 			return
 		}
+	}
+	if policy != nil && to >= 0 {
+		if to != from.peer && route.TTLDec(pt) {
+			policy.Relay(to, pt)
+		}
+		return
 	}
 	// Свой адрес или выход наружу — отдаём ядру, в СВОЮ очередь устройства.
 	if w.dev != nil {
@@ -697,7 +710,7 @@ func (w *worker) tunLoop(ctx context.Context) {
 			pkt := slab[used : used+n]
 			to := w.h.router.Lookup(binary.BigEndian.Uint32(pkt[16:20]), &rc)
 			var d *session
-			if to >= 0 {
+			if to >= 0 && (w.h.opt.Policy == nil || w.h.opt.Policy.Allow(to, pkt, true, true)) {
 				d = w.h.pick(to, pkt)
 			}
 			if d == nil {
@@ -754,12 +767,12 @@ func (w *worker) sendFrames(d *session, row []byte, frames [][]byte) {
 // Хеш берётся от внутренних адресов и портов, слот — по кругу от него до первого живого. Изменение
 // числа живых соединений переставит потоки один раз, и это допустимо: событие редкое.
 func (h *Hub) pick(peer int, pt []byte) *session {
-	if peer < 0 || peer >= conf.PeersMax {
+	if peer < 0 || peer >= conf.PeersMax+len(h.extra) {
 		return nil
 	}
 	start := int(route.FlowHash(pt) % wire.ConnsMax)
 	for k := 0; k < wire.ConnsMax; k++ {
-		if s := h.peerSess[peer][(start+k)%wire.ConnsMax].Load(); s != nil {
+		if s := h.slots(peer)[(start+k)%wire.ConnsMax].Load(); s != nil {
 			return s
 		}
 	}
@@ -861,7 +874,7 @@ func (w *worker) maintain() {
 				w.h.logf("пир %s: точка %s:%d не ответила на пробу — снимаю её слот сразу, "+
 					"без ожидания простоя", w.peerFP(s), ip4b(k.addr), k.port)
 				if s.peer >= 0 && s.connID >= 0 {
-					w.h.peerSess[s.peer][s.connID].CompareAndSwap(s, nil)
+					w.h.slots(s.peer)[s.connID].CompareAndSwap(s, nil)
 				}
 				s.roamCheck.Store(0)
 				w.free(k, s)
@@ -905,7 +918,7 @@ func (w *worker) maintain() {
 		// Смещённая сессия: пир пересоединился с другого порта, привязка пир→сессия указывает уже
 		// не на нас. Убирает её именно ВЛАДЕЛЕЦ — тот, в чьей таблице она лежит.
 		if s.phase == phEst && s.peer >= 0 && s.connID >= 0 {
-			if cur := w.h.peerSess[s.peer][s.connID].Load(); cur != nil && cur != s {
+			if cur := w.h.slots(s.peer)[s.connID].Load(); cur != nil && cur != s {
 				w.free(k, s)
 				continue
 			}
@@ -996,9 +1009,9 @@ func (h *Hub) retuneMTU() {
 	h.ctl.Lock()
 	defer h.ctl.Unlock()
 	best := 0
-	for p := 0; p < conf.PeersMax; p++ {
+	for p := 0; p < conf.PeersMax+len(h.extra); p++ {
 		for c := 0; c < wire.ConnsMax; c++ {
-			s := h.peerSess[p][c].Load()
+			s := h.slots(p)[c].Load()
 			if s == nil {
 				continue
 			}
@@ -1072,3 +1085,16 @@ func ip4str(v uint32) string {
 }
 
 func ip4b(a [4]byte) string { return fmt.Sprintf("%d.%d.%d.%d", a[0], a[1], a[2], a[3]) }
+
+// deliver принимает только проверенные пакеты межнодового xlink. Повторный
+// выход в TUN и рекурсивная пересылка отсюда невозможны.
+func (h *Hub) deliver(to int, p []byte) {
+	d := h.pick(to, p)
+	if d == nil || len(p) > wire.MTUDefault || !h.opt.Policy.Allow(to, p, true, false) {
+		return
+	}
+	row := make([]byte, wire.HdrRoom+wire.MaxRecord+wire.Tag)
+	route.MSSClamp(p, int(d.mtu.Load()))
+	copy(row[wire.HdrRoom:], p)
+	(&worker{h: h}).sendTo(d, row, len(p))
+}

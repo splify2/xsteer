@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/skip2/go-qrcode"
+	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
 )
 
@@ -141,7 +143,7 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.CSRF = secret()
 			cookie(w, "login", s.CSRF, 600)
 		}
-		p.render(w, logged, s.CSRF, "", "")
+		p.render(w, logged, s.CSRF, "", "", r.URL.Query())
 		return
 	}
 	if origin := r.Header.Get("Origin"); origin != "" && origin != "https://"+r.Host {
@@ -192,7 +194,7 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.n.change("администратор", action, src, func(*Network) error { return nil })
 		if !ok {
 			w.WriteHeader(403)
-			p.render(w, false, csrf, "Вход отклонён", "")
+			p.render(w, false, csrf, "Вход отклонён", "", nil)
 			return
 		}
 		sid = secret()
@@ -226,11 +228,11 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		link, e := p.action(op, src, r)
 		if e != nil {
 			w.WriteHeader(400)
-			p.render(w, true, csrf, "Операция отклонена. Проверьте права, параметры и доступность корня.", "")
+			p.render(w, true, csrf, "Операция отклонена. Проверьте права, параметры и доступность корня.", "", nil)
 			return
 		}
 		if link != "" {
-			p.render(w, true, csrf, "Сохраните ссылку сейчас. Повторный показ невозможен.", link)
+			p.render(w, true, csrf, "Сохраните ссылку сейчас. Повторный показ невозможен.", link, nil)
 			return
 		}
 	}
@@ -243,6 +245,12 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 	key := f("id")
 	if op == "promote" && f("confirm") == "yes" {
 		return "", n.promote(key, src)
+	}
+	if op == "sni" {
+		names := strings.Fields(strings.ToLower(f("names")))
+		return "", n.change("администратор", "Обновление SNI", src, func(s *Network) error {
+			return n.refreshTLS(s, names)
+		})
 	}
 	if op == "issue" {
 		var rights uint16
@@ -259,28 +267,35 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 		default:
 			return "", denied
 		}
-		return n.issue(Grant{Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
+		return n.issue(Grant{Full: f("full") == "yes", Exit: f("exit"), SNI: f("sni"), NodeName: f("node_label"), Label: f("label"), Role: f("role"), Until: now() + int64(days*86400), Limit: number(f("limit")), Rights: rights, Nodes: r.PostForm["nodes"]}, f("pin"), src)
 	}
-	actions := map[string]string{"revoke": "Отзыв токена", "ban": "Отзыв устройства", "approve": "Одобрение заявки", "transfer": "Передача управления", "rotate": "Ротация издателя", "main": "Назначение главной ноды", "publish": "Публикация xdown", "remove": "Удаление публикации"}
+	actions := map[string]string{"egress": "Изменение выхода", "revoke": "Отзыв токена", "ban": "Отзыв устройства", "approve": "Одобрение заявки", "transfer": "Передача управления", "rotate": "Ротация издателя", "main": "Назначение главной ноды", "publish": "Публикация xdown", "remove": "Удаление публикации"}
 	if actions[op] == "" || len(key) > 64 || strings.Trim(key, "0123456789abcdef") != "" {
 		return "", denied
 	}
 	return "", n.change("администратор", actions[op]+" · "+key, src, func(s *Network) error {
 		switch op {
+		case "egress":
+			i, ok := s.index.devices[key]
+			limit, err := strconv.ParseUint(f("kbps"), 10, 32)
+			if !ok || err != nil || limit > 10000000 || len(s.Devices[i].Chain) == 0 {
+				return denied
+			}
+			s.Devices[i].Egress = f("allow") == "yes"
+			s.Devices[i].Kbps = int(limit)
+			return nil
 		case "revoke":
 			if t := s.token(key); t != nil {
 				t.Revoked = true
 				return nil
 			}
 		case "approve", "ban":
-			for i, d := range s.Devices {
-				if d.ID == key {
-					if op == "approve" {
-						return n.approve(s, &s.Devices[i])
-					}
-					s.Devices[i].Revoked = true
-					return nil
+			if i, ok := s.index.devices[key]; ok {
+				if op == "approve" {
+					return n.approve(s, &s.Devices[i])
 				}
+				s.Devices[i].Revoked = true
+				return nil
 			}
 		case "main":
 			if f("confirm") != "yes" || key != n.id {
@@ -331,7 +346,27 @@ func (p *panel) action(op, src string, r *http.Request) (string, error) {
 	})
 }
 
+type pager struct {
+	Page, Prev, Next, Count int
+	Key                     string
+}
+
+func window(q url.Values, key string, count int) (pager, int, int) {
+	const size = 50
+	last := max(1, (count+size-1)/size)
+	current := min(last, max(1, number(q.Get(key))))
+	start := (current - 1) * size
+	return pager{current, max(1, current-1), min(last, current+1), count, key}, start, min(count, start+size)
+}
+
 type view struct {
+	Egress              string
+	Usage               map[string]usage
+	TPage, DPage, APage pager
+	TokenRows           []Token
+	DeviceRows          []Device
+	Events              []Event
+	ControllerName      string
 	Network
 	CSRF, Message, Link, ID, TLS, Controller string
 	QR                                       template.URL
@@ -371,14 +406,15 @@ var page = template.Must(template.New("panel").Funcs(template.FuncMap{
 	"online":  func(t int64) bool { return now()-t < 12 },
 	"hex":     func(k Key) string { return hex.EncodeToString(k[:]) },
 	"expiry": func(b []byte) int64 {
-		if len(b) < 128 {
+		chain, err := provider.ParseChain(b)
+		if err != nil || len(chain) == 0 {
 			return 0
 		}
-		return int64(be.Uint64(b[len(b)-112:]))
+		return int64(chain[len(chain)-1].End)
 	},
 }).Parse(html))
 
-func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link string) {
+func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link string, q url.Values) {
 	n := p.n
 	v := view{Logged: logged, CSRF: csrf, Message: msg, Link: link, OTP: n.cfg.TOTP != ""}
 	if logged {
@@ -388,6 +424,7 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 		v.Active = v.Manager == n.id
 		v.Offline = !v.Active && time.Since(n.lastSync) > time.Minute
 		v.Controller = v.member(v.Manager).Panel.String()
+		v.ControllerName = v.member(v.Manager).Name
 		v.Stats = map[string]Metrics{}
 		for k, m := range n.stats {
 			v.Stats[k] = m
@@ -402,8 +439,23 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 		if pin := n.tls.pin(); pin != (Key{}) {
 			v.TLS += fmt.Sprintf(" · SHA-256 %x", pin[:])
 		}
-		v.Audit = slices.Clone(v.Audit)
-		slices.Reverse(v.Audit)
+		var first, last int
+		v.TPage, first, last = window(q, "tokens", len(v.Tokens))
+		v.TokenRows = slices.Clone(v.Tokens[len(v.Tokens)-last : len(v.Tokens)-first])
+		slices.Reverse(v.TokenRows)
+		v.DPage, first, last = window(q, "devices", len(v.Devices))
+		v.DeviceRows = v.Devices[first:last]
+		v.Egress = n.cfg.Egress
+		v.Usage = map[string]usage{}
+		n.mu.Lock()
+		for _, d := range v.DeviceRows {
+			v.Usage[d.ID] = n.traffic[d.ID]
+		}
+		n.mu.Unlock()
+		v.APage, first, last = window(q, "audit", len(v.Audit))
+		for i := first; i < last; i++ {
+			v.Events = append(v.Events, v.Audit[(v.Cursor+len(v.Audit)-1-i)%len(v.Audit)])
+		}
 		entries, _ := os.ReadDir(n.path("objects"))
 		for _, f := range entries {
 			if strings.HasSuffix(f.Name(), ".pub") {
@@ -419,6 +471,12 @@ func (p *panel) render(w http.ResponseWriter, logged bool, csrf, msg, link strin
 	if e := page.Execute(w, v); e != nil {
 		return
 	}
+}
+func (v view) NodeName(k string) string {
+	if m := v.member(k); m != nil {
+		return m.Name
+	}
+	return k
 }
 func (v view) Source(e Event) string { return v.source(e) }
 func (v view) Blocked(d Device) bool {
@@ -453,6 +511,10 @@ func (p *panel) changePassword(r *http.Request, src string) bool {
 	n.data.Password, n.data.Salt = hash, salt
 	s := n.data.Network
 	if s.Manager == n.id {
+		if n.archive(s) != nil {
+			n.data = old
+			return false
+		}
 		s.Audit = slices.Clone(s.Audit)
 		s.record("администратор", "Смена пароля", src)
 		s.Revision++
@@ -466,3 +528,5 @@ func (p *panel) changePassword(r *http.Request, src string) bool {
 	p.mu.Unlock()
 	return true
 }
+
+func (v view) Address(d Device) string { return v.prefix(d.Slot) }

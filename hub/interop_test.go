@@ -9,6 +9,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -87,7 +88,50 @@ func readLegacyOutput(path string) (*conf.Conf, *conf.Secrets, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return conf.Parse(bytes.Replace(b, []byte("[Interface]"), []byte("[Interface]\nTLSMode = legacy"), 1), conf.RoleSpoke)
+	if !bytes.Contains(b, []byte("TLSMode = legacy")) {
+		b = bytes.Replace(b, []byte("[Interface]"), []byte("[Interface]\nTLSMode = legacy"), 1)
+	}
+	return conf.Parse(b, conf.RoleSpoke)
+}
+
+func namedPair(t *testing.T, h, d *identity, wrong bool, zone string) string {
+	t.Helper()
+	root, sk, _ := ed25519.GenerateKey(rand.Reader)
+	mid, ik, _ := ed25519.GenerateKey(rand.Reader)
+	now := uint64(time.Now().Unix())
+	p := provider.Cert{Role: provider.Intermediate, Key: [32]byte(mid), Rights: 31, Start: now - 5, End: now + 600, Name: "test"}
+	prefix, err := p.Sign(sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "aa.test.xst"
+	for _, peer := range []*identity{h, d} {
+		c := provider.Cert{Role: provider.Device, Key: peer.pub, Rights: 31, Start: now - 5, End: now + 600}
+		if peer == h {
+			c.Role = provider.Hub
+			c.Name = name
+		}
+		chain, err := c.Issue(ik, prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer.trust = provider.Trust{Root: [32]byte(root), Chain: chain}
+	}
+	if wrong {
+		name = "ab.test.xst"
+	}
+	d.trust.Names = map[[32]byte]string{h.pub: name}
+	list := xlink.Directory{Start: now - 5, End: now + 600, Nodes: []xlink.Node{{Key: h.pub, Name: name, IPv4: [4]byte{10, 0, 0, 7}, IPv6: [16]byte{0xfd, 1}, Tunnel: [4]byte{10, 77, 0, 1}, Addr: netip.MustParseAddrPort("127.0.0.1:12345"), Modes: 3}}}
+	raw, err := list.Sign(sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zone != "" {
+		if err := os.WriteFile(zone+"/nodes.xsn", raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return "# XNodes64 " + base64.StdEncoding.EncodeToString(raw) + "\nEndpoint = " + name + "\n"
 }
 
 func TestInterop(t *testing.T) {
@@ -97,11 +141,11 @@ func TestInterop(t *testing.T) {
 	}
 	for _, proto := range []string{"tcp", "quic"} {
 		for _, side := range []string{"hub", "client"} {
-			for _, fault := range []string{"ok", "meter", "probe", "dns", "loss", "link", "list", "pending", "down", "foreign", "revoke", "intermediate", "expired"} {
+			for _, fault := range []string{"ok", "named", "wrongname", "meter", "probe", "dns", "loss", "link", "list", "pending", "down", "foreign", "revoke", "intermediate", "expired"} {
 				if fault == "loss" && proto == "tcp" {
 					continue
 				}
-				if proto == "quic" && fault != "meter" && fault != "probe" && fault != "loss" && fault != "ok" && fault != "down" && fault != "link" && fault != "list" && fault != "dns" {
+				if proto == "quic" && fault != "named" && fault != "wrongname" && fault != "meter" && fault != "probe" && fault != "loss" && fault != "ok" && fault != "down" && fault != "link" && fault != "list" && fault != "dns" {
 					continue
 				}
 				t.Run(proto+"/"+side+"/"+fault, func(t *testing.T) {
@@ -115,6 +159,14 @@ func TestInterop(t *testing.T) {
 						}
 					}
 					h, d := identities(t, expired)
+					endpoint := "Endpoint = 127.0.0.1:12345\n"
+					zone := ""
+					if fault == "dns" {
+						zone = t.TempDir()
+					}
+					if fault == "named" || fault == "wrongname" || zone != "" {
+						endpoint = namedPair(t, &h, &d, fault == "wrongname", zone)
+					}
 					local, remote := h, d
 					if side == "client" {
 						local, remote = d, h
@@ -228,7 +280,7 @@ func TestInterop(t *testing.T) {
 					if side == "hub" {
 						cfg += "ListenPort = 12345\n"
 						if resolverPort != 0 {
-							cfg += fmt.Sprintf("ResolverPort = %d\n", resolverPort)
+							cfg += fmt.Sprintf("ResolverPort = %d\nServiceDir = %s\n", resolverPort, zone)
 						}
 						if dir != "" {
 							cfg += "ServiceDir = " + dir + "\n"
@@ -236,7 +288,7 @@ func TestInterop(t *testing.T) {
 					}
 					cfg += "[Peer]\nPublicKey = " + conf.KeyEncode(remote.pub) + "\nAllowedIPs = 10.77.0.1/32\n"
 					if side == "client" {
-						cfg += "Endpoint = 127.0.0.1:12345\n"
+						cfg += endpoint
 					}
 					path := t.TempDir() + "/test.conf"
 					if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
@@ -345,6 +397,21 @@ func TestInterop(t *testing.T) {
 								if err != nil || len(reply) != 35 || reply[34] != 7 {
 									t.Fatal("ответ xdns", err)
 								}
+								zoneQ := append(q[:12:12], []byte("\x02aa\x04test\x03xst\x00\x00\x01\x00\x01")...)
+								reply, err = service.Query(s, zoneQ)
+								if err != nil || len(reply) != len(zoneQ)+32 || reply[7] != 2 || !bytes.Equal(reply[len(reply)-4:], []byte{10, 77, 0, 1}) {
+									t.Fatal("A xst", err)
+								}
+								zoneQ[len(zoneQ)-3] = 28
+								reply, err = service.Query(s, zoneQ)
+								if err != nil || len(reply) != len(zoneQ)+28 || reply[7] != 1 || reply[len(reply)-16] != 0xfd {
+									t.Fatal("AAAA xst", err)
+								}
+								zoneQ[13] = 'z'
+								reply, err = service.Query(s, zoneQ)
+								if err != nil || reply[3] != 3 || reply[7] != 0 {
+									t.Fatal("NXDOMAIN xst", err)
+								}
 							} else if fault == "down" {
 								e = service.Download(s, id, output)
 							} else if fault == "list" {
@@ -389,13 +456,13 @@ func TestInterop(t *testing.T) {
 						if e != nil {
 							t.Fatal(e)
 						}
-						hub := Hub{opt: Options{Conf: &conf.Conf{Provider: true, ResolverPort: resolverPort, LosslessPort: lossPort, Trust: remote.trust, Peers: []conf.Peer{{Pub: local.pub}}}, Sec: &conf.Secrets{Priv: remote.priv, HasPriv: true}}}
+						hub := Hub{opt: Options{Conf: &conf.Conf{Provider: true, ServiceDir: zone, ResolverPort: resolverPort, LosslessPort: lossPort, Trust: remote.trust, Peers: []conf.Peer{{Pub: local.pub}}}, Sec: &conf.Secrets{Priv: remote.priv, HasPriv: true}}}
 						if dir != "" {
 							hub.opt.Conf.ServiceDir = dir
 							hub.opt.Conf.Peers = nil
 						}
 						dev := &captureIP{}
-						if fault == "ok" {
+						if fault == "ok" || fault == "named" {
 							peers := hub.opt.Conf.Peers
 							peers[0].Allowed = []conf.Allowed{{Net: 0x0a4d0001, Mask: 0xffffffff, Plen: 32}}
 							hub.router = route.NewRouter(peers)
@@ -409,7 +476,7 @@ func TestInterop(t *testing.T) {
 								t.Fatal("не принят отчёт", r)
 							}
 						}
-						if fault == "ok" && (len(dev.packets) != 1 || !bytes.Equal(dev.packets[0], interopPacket()) || hub.stats.dropped.Load() != 1) {
+						if (fault == "ok" || fault == "named") && (len(dev.packets) != 1 || !bytes.Equal(dev.packets[0], interopPacket()) || hub.stats.dropped.Load() != 1) {
 							t.Fatalf("xtun, получено %x, отброшено %d", dev.packets, hub.stats.dropped.Load())
 						}
 					}
@@ -438,7 +505,7 @@ func TestInterop(t *testing.T) {
 							t.Fatal("заявка не дошла", err)
 						}
 					}
-					ok := fault == "ok" || fault == "meter" || fault == "probe" || dir != "" || fault == "dns" || fault == "loss"
+					ok := fault == "ok" || fault == "named" || fault == "meter" || fault == "probe" || dir != "" || fault == "dns" || fault == "loss"
 					if ctx.Err() != nil || ok && (e != nil || runErr != nil) || !ok && e == nil {
 						t.Fatalf("C %v Go %v срок %v", e, runErr, ctx.Err())
 					}

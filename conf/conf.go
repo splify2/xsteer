@@ -2,15 +2,20 @@ package conf
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/xlink"
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Пределы. Совпадают с движком на C (XS_PEERS_MAX и прочие) — конфигурация носится между
@@ -30,7 +35,7 @@ const (
 	// разумный список исключений; таблица маршрутов — просто срез, платить за запас нечем.
 	AllowedMax = 64
 	// ConfMax — предел файла. Больший отвергается, а не читается частично.
-	ConfMax = 16 * 1024
+	ConfMax = 65533
 	// LinkMax повторяет предел канала из пакета wire; продублирован здесь, чтобы разбор не
 	// зависел от него импортом: conf обязан собираться сам по себе, его читают утилиты.
 	LinkMax = 1500
@@ -57,9 +62,8 @@ type Allowed struct {
 // Peer — пир из конфигурации.
 type Peer struct {
 	Pub [32]byte
-	// Endpoint — только литерал IPv4. Имя пришлось бы разрешать через DNS, а он сам может быть
-	// направлен в этот же туннель — тогда туннель не поднимется никогда. Разрешает имя тот,
-	// кто пишет файл.
+	// Для именного профиля Endpoint и порт извлекаются из каталога CA.
+	Name         string
 	Endpoint     string
 	EndpointPort int // 0 — Endpoint не задан (так у хаба: пир позвонит сам)
 	Allowed      []Allowed
@@ -73,28 +77,29 @@ type Peer struct {
 
 // Conf — всё, что можно печатать. Секретов здесь нет ни одного.
 type Conf struct {
-	TokenLabel   string
-	SignedNodes  []byte
-	LosslessPort int
-	ResolverPort int
-	ServiceDir   string
-	Transport    string
-	TLSMode      string // пусто и required требуют TLS; legacy — только явная совместимость
-	RevokedFile  string
-	TLSName      string // имя хаба в сертификате внешнего TLS; не SNI внутреннего Hello
-	TLSCA        []byte // корень X.509 в переносимом профиле ноды
-	TLSCAFile    string // отдельные корни X.509 клиента (PEM)
-	TLSCertFile  string // цепочка X.509 хаба (PEM)
-	TLSKeyFile   string // путь к ключу TLS хаба
-	BrutalBPS    uint64
-	LinkKbps     uint32
-	Trust        provider.Trust
-	Provider     bool
-	Addr         uint32 // адрес внутри туннеля, хостовый порядок
-	AddrPlen     int
-	MTU          int // 0 — вывести из MTU канала
-	ListenPort   int // 0 — не слушать (пир)
-	SNI          string
+	GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error) `json:"-"`
+	TokenLabel     string
+	SignedNodes    []byte
+	LosslessPort   int
+	ResolverPort   int
+	ServiceDir     string
+	Transport      string
+	TLSMode        string // пусто и required требуют TLS; legacy — только явная совместимость
+	RevokedFile    string
+	TLSName        string // имя хаба в сертификате внешнего TLS; не SNI внутреннего Hello
+	TLSCA          []byte // корень X.509 в переносимом профиле ноды
+	TLSCAFile      string // отдельные корни X.509 клиента (PEM)
+	TLSCertFile    string // цепочка X.509 хаба (PEM)
+	TLSKeyFile     string // путь к ключу TLS хаба
+	BrutalBPS      uint64
+	LinkKbps       uint32
+	Trust          provider.Trust
+	Provider       bool
+	Addr           uint32 // адрес внутри туннеля, хостовый порядок
+	AddrPlen       int
+	MTU            int // 0 — вывести из MTU канала
+	ListenPort     int // 0 — не слушать (пир)
+	SNI            string
 	// DNS — серверы имён, которые встают на устройство туннеля. Пусто — не трогать резолвер.
 	//
 	// Нужны полному туннелю: без них запросы уходят серверу физического интерфейса (обычно это
@@ -251,14 +256,20 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 		if label, ok := strings.CutPrefix(rawLine, "# XToken "); ok && len(label) <= 64 {
 			c.TokenLabel = label
 		}
-		if v, ok := strings.CutPrefix(rawLine, "# XNodes64 "); ok && len(v) <= 624 {
-			if b, e := base64.StdEncoding.Strict().DecodeString(v); e == nil {
-				c.SignedNodes = b
-			}
-		}
-		if v, ok := strings.CutPrefix(rawLine, "# XNodesHex "); ok && len(v) <= 936 {
-			if b, e := hex.DecodeString(v); e == nil {
-				c.SignedNodes = b
+		for _, prefix := range []string{"# XNodes64 ", "# XNodesHex "} {
+			if v, ok := strings.CutPrefix(rawLine, prefix); ok {
+				if len(c.SignedNodes) != 0 {
+					return nil, nil, provider.ErrCert
+				}
+				var err error
+				if prefix == "# XNodes64 " {
+					c.SignedNodes, err = base64.StdEncoding.Strict().DecodeString(v)
+				} else {
+					c.SignedNodes, err = hex.DecodeString(v)
+				}
+				if err != nil || len(c.SignedNodes) == 0 || len(c.SignedNodes) > xlink.DirectoryMax {
+					return nil, nil, provider.ErrCert
+				}
 			}
 		}
 		line := strings.Trim(rawLine, " \t")
@@ -405,7 +416,7 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 				c.Provider = true
 			case ieq(key, "Certificate"):
 				b, e := hex.DecodeString(val)
-				if e != nil || len(c.Trust.Chain) != 0 || len(b) == 0 || len(b)%provider.Size != 0 || len(b) > 3*provider.Size {
+				if _, err := provider.ParseChain(b); e != nil || len(c.Trust.Chain) != 0 || err != nil {
 					return nil, nil, provider.ErrCert
 				}
 				c.Trust.Chain = b
@@ -511,6 +522,13 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 				pe.Allowed = append(pe.Allowed, a)
 			}
 		case ieq(key, "Endpoint"):
+			if pe.Name != "" || pe.Endpoint != "" {
+				return nil, nil, provider.ErrCert
+			}
+			if _, _, ok := provider.SplitName(val); ok {
+				pe.Name = val
+				continue
+			}
 			colon := strings.LastIndexByte(val, ':')
 			if colon < 0 {
 				return nil, nil, fmt.Errorf("строка %d: Endpoint должен быть вида адрес:порт", lineNo)
@@ -540,6 +558,35 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 	}
 
 	// ---- проверки целого файла ----
+	if len(c.SignedNodes) > 0 || len(c.Peers) > 0 && c.Peers[0].Name != "" {
+		if !c.Provider || role == RoleHub || len(c.Peers) != 1 {
+			return nil, nil, provider.ErrCert
+		}
+		pe := &c.Peers[0]
+		d, e := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+		if e != nil {
+			return nil, nil, e
+		}
+		n, ok := d.Find(pe.Pub)
+		if !ok || n.Name != pe.Name {
+			return nil, nil, provider.ErrCert
+		}
+		if pe.Name != "" {
+			pe.Endpoint, pe.EndpointPort = n.Addr.Addr().String(), int(n.Addr.Port())
+			if len(d.SNI) > 0 {
+				if c.TLSName != "@node" || len(c.TLSCA) == 0 || sha256.Sum256(c.TLSCA) != d.CAHash || !slices.Contains(d.SNI, c.SNI) {
+					return nil, nil, provider.ErrCert
+				}
+				c.TLSName = c.SNI
+			} else if c.TLSName == "@node" {
+				c.TLSName = pe.Endpoint
+			}
+			c.Trust.Names = d.Names()
+		} else if pe.Endpoint != n.Addr.Addr().String() || pe.EndpointPort != int(n.Addr.Port()) {
+			return nil, nil, provider.ErrCert
+		}
+	}
+
 	if err := c.ValidateTLS(role); err != nil {
 		return nil, nil, err
 	}

@@ -1,20 +1,19 @@
 package main
 
 import (
-	"crypto/ed25519"
 	"errors"
 	"net/netip"
-	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/xlink"
 )
 
 func signNodes(args []string) error {
-	usage := errors.New("ca nodes КЛЮЧ_CA ФАЙЛ СРОК КЛЮЧ,IPv4:ПОРТ,tcp|quic|auto,ЗАГРУЗКА,КБИТ,МКС ...")
+	usage := errors.New("ca nodes КЛЮЧ_CA ФАЙЛ СРОК [ИМЯ.xst,]КЛЮЧ,IPv4:ПОРТ,tcp|quic|auto,ЗАГРУЗКА,КБИТ,МКС[,IPv4,IPv6,ТУННЕЛЬ] ...")
 	if len(args) < 4 || len(args) > 3+xlink.MaxNodes {
 		return usage
 	}
@@ -22,10 +21,45 @@ func signNodes(args []string) error {
 	if e != nil || ttl < time.Second {
 		return usage
 	}
+	sk, domain, e := readCA(args[0])
+	if e != nil {
+		return e
+	}
+	defer clear(sk)
 	now := time.Now()
 	d := xlink.Directory{Start: uint64(now.Unix()), End: uint64(now.Add(ttl).Unix())}
 	for _, a := range args[3:] {
 		p := strings.Split(a, ",")
+		var node xlink.Node
+		if len(p) >= 7 {
+			node.Name = p[0]
+			p = p[1:]
+			if _, d, ok := provider.SplitName(node.Name); !ok || domain != "" && d != domain {
+				return usage
+			}
+			if len(p) == 9 {
+				for i, raw := range p[6:] {
+					if raw == "-" {
+						continue
+					}
+					ip, err := netip.ParseAddr(raw)
+					if err != nil || ip.Zone() != "" || ip.Is4() != (i != 1) || ip.IsMulticast() || ip.IsUnspecified() {
+						return usage
+					}
+					switch i {
+					case 0:
+						node.IPv4 = ip.As4()
+					case 1:
+						node.IPv6 = ip.As16()
+					case 2:
+						node.Tunnel = ip.As4()
+					}
+				}
+				p = p[:6]
+			}
+		} else if domain != "" {
+			return usage
+		}
 		if len(p) != 6 {
 			return usage
 		}
@@ -49,18 +83,10 @@ func signNodes(args []string) error {
 		if e != nil {
 			return usage
 		}
-		d.Nodes = append(d.Nodes, xlink.Node{Key: key, Addr: addr, Modes: map[string]byte{"tcp": 1, "quic": 2, "auto": 3}[p[2]], Load: byte(load), Rate: uint32(rate), RTT: uint32(rtt)})
+		node.Key, node.Addr, node.Modes = key, addr, map[string]byte{"tcp": 1, "quic": 2, "auto": 3}[p[2]]
+		node.Load, node.Rate, node.RTT = byte(load), uint32(rate), uint32(rtt)
+		d.Nodes = append(d.Nodes, node)
 	}
-	seed, e := os.ReadFile(args[0])
-	if e != nil {
-		return e
-	}
-	defer clear(seed)
-	if len(seed) != 32 {
-		return usage
-	}
-	sk := ed25519.NewKeyFromSeed(seed)
-	defer clear(sk)
 	b, e := d.Sign(sk)
 	if e != nil {
 		return e

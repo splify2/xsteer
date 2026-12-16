@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -50,7 +52,8 @@ func config(t *testing.T) Config {
 		defer l.Close()
 		ports = append(ports, l.Addr().(*net.TCPAddr).Port)
 	}
-	return Config{Dir: t.TempDir(), IP: "127.0.0.1", HTTP: ports[0], HTTPS: ports[1], Hub: ports[2], Directory: "off"}
+	// Тесты не должны менять маршруты и nftables даже на хосте с NET_ADMIN.
+	return Config{Egress: "off", Dir: t.TempDir(), IP: "127.0.0.1", HTTP: ports[0], HTTPS: ports[1], Hub: ports[2], Directory: "off"}
 }
 func start(t *testing.T, n *Node) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -153,6 +156,9 @@ func TestNode(t *testing.T) {
 			var pool *x509.CertPool
 			var cert *x509.Certificate
 			if public {
+				if err := n.change("test", "sni", "", func(s *Network) error { k, _ := n.root(); return s.reissue(k, []string{"test.example", n.cfg.IP}) }); err != nil {
+					t.Fatal(err)
+				}
 				cert = pebble(t, n)
 				pool = x509.NewCertPool()
 				pool.AddCert(cert)
@@ -200,6 +206,49 @@ func TestNode(t *testing.T) {
 					t.Fatal("нет метки в профиле steer")
 				}
 				checkPackets(t, n, profile, file)
+				quic, err := os.ReadFile(file)
+				if err != nil || !bytes.Contains(quic, []byte("Transport = quic")) {
+					t.Fatal("нет транспорта в профиле C")
+				}
+				tcp := bytes.Replace(quic, []byte("Transport = quic"), []byte("Transport = tcp"), 1)
+				if err = os.WriteFile(file+".tcp", tcp, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if b, err := exec.Command(cli, "xsteer-revocations", file+".tcp", file+".tcpsync").CombinedOutput(); err != nil {
+					t.Fatalf("steer TCP %v %s", err, b)
+				}
+				foreign, err := Open(config(t), "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, body := range [][]byte{tcp, quic} {
+					for _, field := range []string{"SNI", "Endpoint", "TLSCA"} {
+						lines := bytes.Split(body, []byte("\n"))
+						replaced := false
+						for i, line := range lines {
+							if bytes.HasPrefix(line, []byte(field+" = ")) {
+								value := "missing.example"
+								if field == "Endpoint" {
+									value = "other.local.xst"
+								}
+								if field == "TLSCA" {
+									value = base64.StdEncoding.EncodeToString(foreign.data.Network.TLSCA)
+								}
+								lines[i] = []byte(field + " = " + value)
+								replaced = true
+							}
+						}
+						if !replaced {
+							t.Fatal("нет поля", field)
+						}
+						if err = os.WriteFile(file+".bad", bytes.Join(lines, []byte("\n")), 0600); err != nil {
+							t.Fatal(err)
+						}
+						if exec.Command(cli, "xsteer-revocations", file+".bad", file+".bad-out").Run() == nil {
+							t.Fatal("steer принял подмену", field)
+						}
+					}
+				}
 				cmd = exec.Command(cli, "xsteer-link", file)
 				cmd.Env = append(os.Environ(), "XSTEER_PIN=74825916")
 				fromC, e := cmd.Output()
@@ -306,6 +355,7 @@ func TestJoin(t *testing.T) {
 	}
 	b.mu.Lock()
 	c.Peers[0].Pub = pub(b.data.Private)
+	c.Peers[0].Name = b.data.Network.member(b.id).Name
 	b.mu.Unlock()
 	c.Peers[0].EndpointPort = b.cfg.Hub
 	cfg, _ := conf.Render(c, k)
@@ -342,6 +392,15 @@ func TestJoin(t *testing.T) {
 	}
 	if _, e = b.web.action("rotate", "", &http.Request{PostForm: url.Values{"confirm": {"yes"}}}); e != nil {
 		t.Fatal("ротация через главную", e)
+	}
+	if _, e = b.web.action("sni", "", &http.Request{PostForm: url.Values{"names": {"rotate.example 127.0.0.1"}}}); e != nil {
+		t.Fatal("перевыпуск через главную ноду", e)
+	}
+	if e = a.syncOnce(t.Context()); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = a.certificate(&tls.ClientHelloInfo{ServerName: "rotate.example"}); e != nil {
+		t.Fatal(e)
 	}
 	again, e := bootstrap.Import(t.Context(), private, "", nil)
 	if e != nil || dial(again, provider.Tun) != nil {
@@ -734,5 +793,54 @@ func TestACMEFailure(t *testing.T) {
 	}
 	if _, e = bootstrap.Import(t.Context(), link, "", nil); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestBootstrapBeforeACME(t *testing.T) {
+	n, err := Open(config(t), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := grant()
+	g.Limit = 1
+	link, err := n.issue(g, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cLink, err := n.issue(g, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := n.tls.pin()
+	root := pebble(t, n)
+	if cli := os.Getenv("STEER_XNODE_TEST"); cli != "" {
+		path := filepath.Join(t.TempDir(), "ca.pem")
+		if err = os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(cli, "xsteer-bootstrap", path+".conf")
+		cmd.Stdin = strings.NewReader(cLink + "\n")
+		cmd.Env = append(os.Environ(), "XSTEER_CA_FILE="+path)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("bootstrap steer после ACME %v %s", err, out)
+		}
+	}
+	if pin == (Key{}) || n.tls.pin() != (Key{}) {
+		t.Fatal("не произошла смена сертификата")
+	}
+	if _, err := bootstrap.Import(t.Context(), link, "", x509.NewCertPool()); err != bootstrap.ErrCertificate {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	if _, err := bootstrap.Import(t.Context(), link, "", roots); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bootstrap.Import(t.Context(), link, "", roots); err != bootstrap.ErrToken {
+		t.Fatal(err)
+	}
+	certs, err := certificates(n.cfg)
+	if err != nil || sha256.Sum256(certs.fallback.Certificate[0]) != pin {
+		t.Fatal("утрачен резервный сертификат")
 	}
 }

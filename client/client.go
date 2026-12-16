@@ -398,6 +398,9 @@ func newClient(opt Options) (*Client, error) {
 	}
 	c := &Client{opt: opt, carrier: carrier, trust: store, dialControl: opt.DialControl}
 	p := &opt.Conf.Peers[0]
+	if p.Name != "" && opt.StreamPort != 0 && opt.StreamPort != p.EndpointPort {
+		return nil, errors.New("порт именованной ноды задан подписанным каталогом")
+	}
 	ip, err := parseIP4(p.Endpoint)
 	if err != nil {
 		return nil, err

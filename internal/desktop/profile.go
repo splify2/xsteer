@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
+	"github.com/splify2/xsteer/xlink"
 )
 
 type Node struct {
@@ -64,11 +66,23 @@ func Public(s *conf.Secrets) [32]byte {
 func (n Node) apply(c *conf.Conf) error {
 	a, e := netip.ParseAddrPort(n.Endpoint)
 	k, err := conf.KeyDecodeURL(n.Key)
+	if c.Trust.Names != nil {
+		if err != nil || c.Trust.Names[k] != n.Endpoint || n.Endpoint == "" {
+			return errProfile
+		}
+		d, bad := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+		v, ok := d.Find(k)
+		if bad != nil || !ok || v.Name != n.Endpoint {
+			return errProfile
+		}
+		a, e = v.Addr, nil
+		c.Peers[0].Name = v.Name
+	}
 	if e != nil || !a.Addr().Is4() || a.Port() == 0 || a.Addr().IsUnspecified() || a.Addr().IsMulticast() || err != nil || k == [32]byte{} {
 		return errProfile
 	}
 	p := &c.Peers[0]
-	if c.Provider && c.TLSMode != "legacy" && (c.TLSName == "" || c.TLSName == p.Endpoint) {
+	if c.Provider && c.TLSMode != "legacy" && !(len(c.SignedNodes) > 4 && c.SignedNodes[3] == '4') && (c.TLSName == "" || c.TLSName == p.Endpoint) {
 		c.TLSName = a.Addr().String()
 	}
 	p.Pub = k
@@ -79,7 +93,7 @@ func (n Node) apply(c *conf.Conf) error {
 
 // Open повторяет строгий разбор и на границе привилегированной службы.
 func (p Profile) Open() (*conf.Conf, *conf.Secrets, error) {
-	if p.Selected < 0 || p.Selected >= len(p.Nodes) || len(p.Nodes) > 32 || len(p.Config) > conf.ConfMax || len(p.Name) > 192 || strings.ContainsAny(p.Name, "\r\n\x00") {
+	if p.Selected < 0 || p.Selected >= len(p.Nodes) || len(p.Nodes) > xlink.MaxNodes || len(p.Config) > conf.ConfMax || len(p.Name) > 253 || strings.ContainsAny(p.Name, "\r\n\x00") {
 		return nil, nil, errProfile
 	}
 	c, s, e := conf.Parse([]byte(p.Config), conf.RoleSpoke)
@@ -133,6 +147,40 @@ func (p Profile) AddNodes(invite Profile) (Profile, error) {
 	if !c.Provider || !other.Provider || other.Trust.Root != c.Trust.Root {
 		return p, errors.New("у профилей разные провайдеры")
 	}
+	if c.Trust.Names != nil || other.Trust.Names != nil {
+		if c.Trust.Names == nil || other.Trust.Names == nil || !bytes.Equal(c.TLSCA, other.TLSCA) {
+			return p, errProfile
+		}
+		// Части двух подписей объединять нельзя. Новый каталог обязан
+		// подтверждать все сохранённые пары имени и ключа.
+		d, err := xlink.Verify(other.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+		if err != nil {
+			return p, errProfile
+		}
+		names := d.Names()
+		for _, node := range p.Nodes {
+			key, err := conf.KeyDecodeURL(node.Key)
+			if err != nil || names[key] != node.Endpoint || node.Endpoint == "" {
+				return p, errProfile
+			}
+		}
+		c.SignedNodes, c.Trust.Names = other.SignedNodes, names
+		if len(d.SNI) > 0 && !slices.Contains(d.SNI, c.SNI) {
+			c.SNI, c.TLSName = other.SNI, other.SNI
+		}
+		if err := p.Nodes[p.Selected].apply(c); err != nil {
+			return p, err
+		}
+		next := p
+		next.Nodes = make([]Node, 0, len(d.Nodes))
+		for i, n := range d.Nodes {
+			next.Nodes = append(next.Nodes, Node{n.Name, conf.KeyEncodeURL(n.Key)})
+			if n.Key == c.Peers[0].Pub {
+				next.Selected = i
+			}
+		}
+		return next.save(c, s)
+	}
 	var nodes []Node
 	known := make(map[string][32]byte)
 	for _, list := range [][]Node{p.Nodes, invite.Nodes} {
@@ -151,8 +199,8 @@ func (p Profile) AddNodes(invite Profile) (Profile, error) {
 			nodes = append(nodes, node)
 		}
 	}
-	if len(nodes) > 32 {
-		return p, errors.New("в профиле может быть до 32 нод")
+	if len(nodes) > xlink.MaxNodes {
+		return p, errors.New("в профиле может быть до 256 нод")
 	}
 	p.Nodes = nodes
 	return p, nil
@@ -169,7 +217,7 @@ func ImportWithPIN(ctx context.Context, raw, root, password string, httpClient *
 	var p Profile
 	raw = strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff"))
 	root = strings.TrimSpace(root)
-	if len(raw) > conf.ConfMax || raw == "" {
+	if len(raw) > invite.MaxLength || raw == "" {
 		return p, errProfile
 	}
 	var c *conf.Conf
@@ -199,7 +247,11 @@ func ImportWithPIN(ctx context.Context, raw, root, password string, httpClient *
 			}
 			p.Selected = -1
 			for i, n := range entries {
-				p.Nodes = append(p.Nodes, Node{n.Address.String(), conf.KeyEncodeURL(n.Key)})
+				ep := n.Name
+				if ep == "" {
+					ep = n.Address.String()
+				}
+				p.Nodes = append(p.Nodes, Node{ep, conf.KeyEncodeURL(n.Key)})
 				if n.Key == c.Peers[0].Pub && n.Address.Addr().String() == c.Peers[0].Endpoint && int(n.Address.Port()) == c.Peers[0].EndpointPort {
 					p.Selected = i
 				}
@@ -219,7 +271,7 @@ func ImportWithPIN(ctx context.Context, raw, root, password string, httpClient *
 			network.Root = root
 		}
 		pin, e := conf.KeyDecodeURL(network.Root)
-		if e != nil || pin == [32]byte{} || len(network.Nodes) == 0 || len(network.Nodes) > 32 {
+		if e != nil || pin == [32]byte{} || len(network.Nodes) == 0 || len(network.Nodes) > xlink.MaxNodes {
 			return p, errProfile
 		}
 		p.Nodes = network.Nodes
@@ -266,13 +318,25 @@ func ImportWithPIN(ctx context.Context, raw, root, password string, httpClient *
 	if c.Provider && c.TLSMode != "legacy" && c.TLSName == "" {
 		c.TLSName = peer.Endpoint
 	}
+	if len(p.Nodes) == 0 && peer.Name != "" {
+		d, err := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+		if err != nil {
+			return Profile{}, errProfile
+		}
+		for i, n := range d.Nodes {
+			if n.Key == peer.Pub {
+				p.Selected = i
+			}
+			p.Nodes = append(p.Nodes, Node{n.Name, conf.KeyEncodeURL(n.Key)})
+		}
+	}
 	if len(p.Nodes) == 0 {
 		p.Nodes = []Node{{fmt.Sprintf("%s:%d", peer.Endpoint, peer.EndpointPort), conf.KeyEncodeURL(peer.Pub)}}
 	}
 	if p.Name == "" {
 		p.Name = p.Nodes[0].Endpoint
 	}
-	if len(p.Name) > 192 || strings.ContainsAny(p.Name, "\r\n\x00") {
+	if len(p.Name) > 253 || strings.ContainsAny(p.Name, "\r\n\x00") {
 		return Profile{}, errProfile
 	}
 	if !p.AwaitingAddress {
@@ -336,7 +400,7 @@ func ReadImport(r io.Reader) (string, error) {
 	}
 	cfg, _, e := image.DecodeConfig(bytes.NewReader(b))
 	if e != nil {
-		if len(b) > conf.ConfMax {
+		if len(b) > invite.MaxLength {
 			return "", errProfile
 		}
 		return string(b), nil
@@ -362,4 +426,18 @@ func ReadImport(r io.Reader) (string, error) {
 		return "", errors.New("не удалось прочитать QR-код")
 	}
 	return code.GetText(), nil
+}
+
+func (p Profile) SetSNI(name string) (Profile, error) {
+	c, s, err := p.Open()
+	if err != nil {
+		return p, err
+	}
+	defer s.Wipe()
+	d, err := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+	if err != nil || !slices.Contains(d.SNI, name) {
+		return p, errProfile
+	}
+	c.TLSName, c.SNI = name, name
+	return p.save(c, s)
 }

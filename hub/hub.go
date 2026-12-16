@@ -9,7 +9,7 @@
 // ПОЧЕМУ TUN ВСЁ РАВНО ЕСТЬ. Он нужен не для трафика между пирами, а для выхода в интернет:
 // AllowedIPs со 0.0.0.0/0 означает, что пакет должен покинуть хаб наружу, а это уже ядро,
 // masquerade оператора и его же правила — ровно модель WireGuard. Цена называется вслух: без
-// net.ipv4.ip_forward=1 выход в интернет не работает, и правило masquerade оператор ставит сам.
+// net.ipv4.ip_forward=1 выход в интернет не работает, xnode устанавливает masquerade в режиме nat.
 //
 // ЧТО ЭТО ЗНАЧИТ ДЛЯ FIREWALL. Трафик пир↔пир через firewall хаба НЕ ПРОХОДИТ: он разворачивается
 // в пользовательском пространстве. Это плата за отсутствие копий, и её надо знать заранее, а не
@@ -189,14 +189,18 @@ const (
 type Policy interface {
 	Lookup([32]byte) (int, provider.Trust, uint16)
 	Link(*noise.Session, [32]byte)
-	Mesh(*noise.Session, [32]byte, byte, []byte)
+	Mesh(context.Context, net.Conn, *noise.Session, [32]byte, byte, []byte)
 	Directory() (provider.Trust, []byte)
 	Observe([32]byte, xlink.Report)
-	Track() func()
+	Track(int) func()
+	Relay(int, []byte)
+	Receiver(func(int, []byte))
+	Allow(slot int, p []byte, download, internet bool) bool
 }
 
 // Options — что нужно хабу, чтобы подняться.
 type Options struct {
+	Resolver *net.UDPAddr
 	// Ошибка привязки порта должна остановить контейнер.
 	ListenerFailed func(error)
 	Policy         Policy
@@ -240,7 +244,21 @@ type Options struct {
 }
 
 // Hub — поднятый хаб.
+// DeviceSlots — адресуемые устройства управляемой сети. У статических
+// хабов остаётся небольшой встроенный массив.
+const DeviceSlots = 1 << 16
+
+type sessionRow = [wire.ConnsMax]atomic.Pointer[session]
+
+func (h *Hub) slots(i int) *sessionRow {
+	if i < conf.PeersMax {
+		return &h.peerSess[i]
+	}
+	return &h.extra[i-conf.PeersMax]
+}
+
 type Hub struct {
+	extra   []sessionRow
 	trust   *conf.TrustStore
 	carrier transport.Server
 	paths   pathState
@@ -262,7 +280,7 @@ type Hub struct {
 	// msg1. Общая для всех воркеров: один и тот же пир приходит с разных портов, то есть к разным
 	// воркерам, и защита обязана быть общей. В памяти, а не на диске: перезапуск хаба и так
 	// требует нового рукопожатия.
-	lastStamp [conf.PeersMax]uint64
+	lastStamp [DeviceSlots]uint64
 	devMTU    int
 
 	stats struct {
@@ -566,7 +584,7 @@ func Run(ctx context.Context, opt Options) error {
 	if opt.Conf.ListenPort == 0 {
 		return errors.New("хабу нужен ListenPort")
 	}
-	if opt.Conf.TLSCertFile != "" {
+	if opt.Conf.TLSCertFile != "" || opt.Conf.GetCertificate != nil {
 		if opt.Decoy.Mode != "" || opt.Decoy.Dest != "" || opt.Decoy.FollowSNI {
 			return errors.New("внешний TLS несовместим с --decoy: расшифрованные записи не пересылаются")
 		}
@@ -575,8 +593,21 @@ func Run(ctx context.Context, opt Options) error {
 	if err != nil {
 		return err
 	}
+	if opt.Conf.GetCertificate != nil {
+		carrier = transport.ManagedServer(opt.Conf.GetCertificate)
+	}
 	h := &Hub{opt: opt, router: route.NewRouter(opt.Conf.Peers), carrier: carrier, trust: store}
+	if n := len(opt.Conf.Peers); n > conf.PeersMax {
+		if n > DeviceSlots || opt.Policy == nil {
+			return fmt.Errorf("слишком много пиров")
+		}
+		h.extra = make([]sessionRow, n-conf.PeersMax)
+	}
 
+	if opt.Policy != nil {
+		opt.Policy.Receiver(h.deliver)
+		defer opt.Policy.Receiver(nil)
+	}
 	n := workerCount(opt)
 	if opt.StreamOnly {
 		if opt.StreamPort == 0 {
@@ -640,6 +671,9 @@ func Run(ctx context.Context, opt Options) error {
 		// Маршруты к сетям пиров: без них ядро не знает, что ответы им идут через это устройство, и
 		// выход в интернет работал бы только в одну сторону.
 		for i := range opt.Conf.Peers {
+			if opt.Policy != nil {
+				break
+			} // Весь пул уже подключён через адрес TUN.
 			for _, a := range opt.Conf.Peers[i].Allowed {
 				if a.Plen == 0 {
 					continue // 0.0.0.0/0 — не наш маршрут

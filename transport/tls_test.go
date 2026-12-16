@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -144,6 +145,30 @@ func TestVerifiedTransport(t *testing.T) {
 					t.Fatal(err)
 				}
 			})
+		}
+	}
+}
+
+func TestQUICClientHello(t *testing.T) {
+	for _, name := range []string{"test.example", "192.0.2.9"} {
+		client, err := NewClient(name, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := tls.QUICClient(&tls.QUICConfig{TLSConfig: client.cfg})
+		q.SetTransportParameters([]byte{})
+		if err = q.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var hello []byte
+		for e := q.NextEvent(); e.Kind != tls.QUICNoEvent; e = q.NextEvent() {
+			if e.Kind == tls.QUICWriteData && e.Level == tls.QUICEncryptionLevelInitial {
+				hello = append(hello, e.Data...)
+			}
+		}
+		q.Close()
+		if len(hello) == 0 || bytes.Contains(hello, []byte(".xst")) || bytes.Contains(hello, []byte(name)) != (net.ParseIP(name) == nil) {
+			t.Fatal("QUIC ClientHello", name)
 		}
 	}
 }

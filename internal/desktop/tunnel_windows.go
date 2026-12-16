@@ -15,61 +15,64 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func install(s *wf.Session, luid uint64, rules []rule) error {
-	key, e := windows.GenerateGUID()
-	if e != nil {
-		return e
-	}
-	sub := wf.SublayerID(key)
-	if e = s.AddSublayer(&wf.Sublayer{ID: sub, Name: "xsteer", Weight: 0xffff}); e != nil {
-		return e
-	}
-	for _, r := range rules {
-		id, e := windows.GenerateGUID()
+// Разрешения живут только до завершения службы. В том же подслое
+// запреты с меньшим весом продолжают действовать после закрытия сессии.
+func install(s *wf.Session, luid uint64, rules []rule, persistent []string) error {
+	for i, r := range rules {
+		var id windows.GUID
+		var e error
+		if persistent == nil {
+			id, e = windows.GenerateGUID()
+		} else {
+			id, e = windows.GUIDFromString(persistent[i])
+		}
 		if e != nil {
 			return e
 		}
-		filter := &wf.Rule{ID: wf.RuleID(id), Sublayer: sub, Name: "xsteer", Weight: r.priority, Layer: wf.LayerALEAuthConnectV4, Action: wf.ActionBlock}
-		if r.v6 {
+		filter := &wf.Rule{ID: wf.RuleID(id), Provider: guardProvider, Sublayer: guardLayer, Persistent: persistent != nil, Name: "xsteer", Weight: r.Priority, Layer: wf.LayerALEAuthConnectV4, Action: wf.ActionBlock}
+		if r.V6 {
 			filter.Layer = wf.LayerALEAuthConnectV6
 		}
-		if r.allow {
+		if r.Allow {
 			filter.Action = wf.ActionPermit
 		}
 		add := func(f wf.FieldID, v any) {
 			filter.Conditions = append(filter.Conditions, &wf.Match{Field: f, Op: wf.MatchTypeEqual, Value: v})
 		}
-		if r.app != "" {
-			root, e := windows.UTF16PtrFromString(r.app[:3])
+		if r.App != "" {
+			if len(r.App) < 3 {
+				return errors.New("неверный путь WFP")
+			}
+			root, e := windows.UTF16PtrFromString(r.App[:3])
 			if e != nil || windows.GetDriveType(root) != windows.DRIVE_FIXED {
 				return errors.New("приложение должно быть на локальном диске")
 			}
-			app, e := wf.AppID(r.app)
+			app, e := wf.AppID(r.App)
 			if e != nil {
 				return e
 			}
 			add(wf.FieldALEAppID, app)
 		}
-		if r.loop {
+		if r.Loop {
 			filter.Conditions = append(filter.Conditions, &wf.Match{Field: wf.FieldFlags, Op: wf.MatchTypeFlagsAllSet, Value: wf.ConditionFlagIsLoopback})
 		}
-		if r.remote.IsValid() {
-			add(wf.FieldIPRemoteAddress, r.remote)
+		if r.Remote.IsValid() {
+			add(wf.FieldIPRemoteAddress, r.Remote)
 		}
-		if r.tunnel {
+		if r.Tunnel {
 			add(wf.FieldIPLocalInterface, luid)
 		}
-		if r.protocol != 0 {
-			add(wf.FieldIPProtocol, r.protocol)
+		if r.Protocol != 0 {
+			add(wf.FieldIPProtocol, r.Protocol)
 		}
-		if r.port != 0 {
-			add(wf.FieldIPRemotePort, r.port)
+		if r.Port != 0 {
+			add(wf.FieldIPRemotePort, r.Port)
 		}
-		if r.localPort != 0 {
-			add(wf.FieldIPLocalPort, r.localPort)
+		if r.LocalPort != 0 {
+			add(wf.FieldIPLocalPort, r.LocalPort)
 		}
 		if e = s.AddRule(filter); e != nil {
-			return fmt.Errorf("фильтр %d — %w", r.priority, e)
+			return fmt.Errorf("фильтр %d — %w", r.Priority, e)
 		}
 	}
 	return nil
@@ -84,7 +87,14 @@ func physical(network, address string, raw syscall.RawConn) error {
 	return control(network, address, raw)
 }
 
-func RunTunnel(ctx context.Context, p Profile, c *Controller) error {
+func RunTunnel(ctx context.Context, p Profile, c *Controller) (result error) {
+	defer func() {
+		if ctx.Err() != nil {
+			if err := ReleaseProtection(); err != nil {
+				result = fmt.Errorf("снятие защиты WFP — %w", err)
+			}
+		}
+	}()
 	cfg, sec, e := p.TunnelConfig()
 	if e != nil {
 		return e
@@ -104,7 +114,7 @@ func RunTunnel(ctx context.Context, p Profile, c *Controller) error {
 	if e != nil {
 		return e
 	}
-	ep, e := netip.ParseAddrPort(p.Nodes[p.Selected].Endpoint)
+	ep, e := netip.ParseAddrPort(fmt.Sprintf("%s:%d", cfg.Peers[0].Endpoint, cfg.Peers[0].EndpointPort))
 	if e != nil {
 		return e
 	}
@@ -115,12 +125,16 @@ func RunTunnel(ctx context.Context, p Profile, c *Controller) error {
 	if p.Policy.Mode != "" {
 		return runApps(ctx, c, p, cfg, sec, dev, uint64(luid), exe, ep)
 	}
+	plan := firewallPlan(p.Policy, ep, exe, cfg.Provider, cfg.DNS, routes)
+	if e = persist(crashPlan(plan, p.Policy.Kill)); e != nil {
+		return fmt.Errorf("постоянная защита WFP — %w", e)
+	}
 	fw, e := wf.New(&wf.Options{Name: "xsteer", Dynamic: true})
 	if e != nil {
 		return fmt.Errorf("WFP — %w", e)
 	}
 	defer fw.Close()
-	if e = install(fw, uint64(luid), firewallPlan(p.Policy, ep, exe, cfg.Provider, cfg.DNS, routes)); e != nil {
+	if e = install(fw, uint64(luid), plan, nil); e != nil {
 		return fmt.Errorf("защита WFP — %w", e)
 	}
 	c.Logf("Включена защита WFP, блокировка IPv6. Защита при обрыве — %t", p.Policy.Kill)

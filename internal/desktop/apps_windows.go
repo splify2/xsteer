@@ -45,15 +45,29 @@ func (g *appGuard) apply(up bool) error {
 		}
 	}
 	paths := g.rules.Paths(ps)
+	// Сохраняем увиденные AppID при выходе процесса. При аварии защита
+	// известного пути продолжит действовать и для следующего запуска.
+	if g.rules.Mode == appvpn.Only {
+		for _, path := range g.paths {
+			if !slices.Contains(paths, path) {
+				paths = append(paths, path)
+			}
+		}
+	}
 	slices.Sort(paths)
 	if g.fw != nil && up == g.up && slices.Equal(paths, g.paths) {
 		return nil
+	}
+	if g.fw == nil || !slices.Equal(paths, g.paths) {
+		if err = persist(appFirewall(g.rules.Mode, paths, g.ep, g.exe, g.systemHost, false)); err != nil {
+			return err
+		}
 	}
 	next, err := wf.New(&wf.Options{Name: "xsteer", Dynamic: true})
 	if err != nil {
 		return err
 	}
-	if err = install(next, g.luid, appFirewall(g.rules.Mode, paths, g.ep, g.exe, g.systemHost, up)); err != nil {
+	if err = install(next, g.luid, appFirewall(g.rules.Mode, paths, g.ep, g.exe, g.systemHost, up), nil); err != nil {
 		next.Close()
 		return err
 	}
@@ -119,29 +133,21 @@ func runApps(ctx context.Context, c *Controller, p Profile, cfg *conf.Conf, sec 
 	defer cancel(nil)
 	traffic, closeTraffic, err := appvpn.Open(ctx, dev, appvpn.Options{
 		Rules: g.rules, Address: addr, Node: ep, SystemHost: g.systemHost,
-		Query: resolver.query, Guard: g.refresh, Fail: cancel,
+		BlockDoH: policy.BlockDoH, Query: resolver.query, Guard: g.refresh, Fail: cancel,
 	})
 	if err != nil {
 		return fmt.Errorf("WinDivert недоступен. Выберите SOCKS5 в разделе «Туннель». Причина — %w", err)
 	}
-	stopDNS, err := startDNS(ctx, "127.0.0.1:53", resolver)
-	if err != nil {
-		closeTraffic()
-		return fmt.Errorf("xdns или порт 53 — %w", err)
-	}
-	defer stopDNS()
+	defer resolver.close()
 	closeTraffic = sync.OnceFunc(closeTraffic)
 	defer closeTraffic()
 	defer tun.TeardownRoutes(dev.Name())
-	if err = tun.SetDNS(dev.Name(), []string{"127.0.0.1"}); err != nil {
-		return fmt.Errorf("системный DNS — %w", err)
-	}
 	if g.dynamic {
 		var wg sync.WaitGroup
 		wg.Go(func() { g.watch(ctx, cancel) })
 		defer wg.Wait()
 	}
-	c.Logf("WinDivert включён. TCP и UDP, блокировка IPv6 и защита при обрыве для приложений VPN. Системный DNS через xdns")
+	c.Logf("WinDivert включён. TCP и UDP, блокировка IPv6 и защита при обрыве для приложений VPN. Собственные запросы приложений VPN по TCP/UDP 53 идут через xdns")
 	err = c.runClient(live, cfg, sec, traffic, false, true, physical)
 	if ctx.Err() == nil {
 		if cause := context.Cause(live); cause != nil {

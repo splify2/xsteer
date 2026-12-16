@@ -26,6 +26,7 @@ type batch struct {
 // Запись в Wintun означала бы вход с сети в стек Windows. Для ответа
 // восстанавливаем адрес и индекс той карты, на которой сокет их ждёт.
 type Device struct {
+	tcpDNS func([]byte)
 	tun.Device
 	table       *Table
 	queue       chan frame
@@ -182,6 +183,12 @@ func (d *Device) dispatch(b *batch, count int, resolve func(Key, int64), dns cha
 		case Tunnel:
 			d.enqueue(p, state)
 		case DNS:
+			if k.Proto == TCP {
+				if d.tcpDNS != nil {
+					d.tcpDNS(p)
+				}
+				continue
+			}
 			query := p[int(p[0]&15)*4+8:]
 			if len(query) > 4096 {
 				continue

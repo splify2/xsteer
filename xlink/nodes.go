@@ -6,32 +6,58 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/splify2/xsteer/provider"
 )
 
-const MaxNodes = 8
-const DirectoryMax = 20 + 48*MaxNodes + 64
+const MaxNodes = 256
+const DirectoryMax = 38 + 128*MaxSNI + 84 + 1 + 247 + (48+1+63+24)*MaxNodes
 
 type Node struct {
+	Name        string
+	IPv4        [4]byte
+	IPv6        [16]byte
+	Tunnel      [4]byte
 	Key         [32]byte
 	Addr        netip.AddrPort
 	Modes, Load byte
 	Rate, RTT   uint32
 }
 type Directory struct {
+	SNI        []string
+	CAHash     [32]byte
+	Pool       netip.Prefix
 	Start, End uint64
 	Nodes      []Node
 }
 
 func (d Directory) Sign(sk ed25519.PrivateKey) ([]byte, error) {
-	if len(sk) != 64 || len(d.Nodes) > MaxNodes {
+	if len(sk) != 64 || len(d.Nodes) == 0 || len(d.Nodes) > MaxNodes {
 		return nil, provider.ErrCert
 	}
 	b := be.AppendUint64([]byte("XSN2"), d.Start)
 	b = be.AppendUint64(b, d.End)
+	_, domain, named := provider.SplitName(d.Nodes[0].Name)
+	if len(d.SNI) > 0 {
+		if !named || !d.validPolicy() {
+			return nil, provider.ErrCert
+		}
+		b[3] = '4'
+		b = append(b, d.CAHash[:]...)
+		b = append(b, d.Pool.Addr().AsSlice()...)
+		b = append(b, byte(d.Pool.Bits()), byte(len(d.SNI)))
+		for _, name := range d.SNI {
+			b = append(b, byte(len(name)))
+			b = append(b, name...)
+		}
+	} else if named {
+		b[3] = '3'
+	}
+	if named {
+		b = append(b, byte(len(domain)))
+		b = append(b, domain...)
+	}
 	for _, n := range d.Nodes {
 		if !n.Addr.Addr().Is4() {
 			return nil, provider.ErrCert
@@ -42,6 +68,19 @@ func (d Directory) Sign(sk ed25519.PrivateKey) ([]byte, error) {
 		b = append(b, n.Modes, n.Load)
 		b = be.AppendUint32(b, n.Rate)
 		b = be.AppendUint32(b, n.RTT)
+		if named {
+			l, zone, ok := provider.SplitName(n.Name)
+			if !ok || zone != domain {
+				return nil, provider.ErrCert
+			}
+			b = append(b, byte(len(l)))
+			b = append(b, l...)
+			b = append(b, n.IPv4[:]...)
+			b = append(b, n.IPv6[:]...)
+			b = append(b, n.Tunnel[:]...)
+		} else if n.Name != "" || n.IPv4 != [4]byte{} || n.IPv6 != [16]byte{} || n.Tunnel != [4]byte{} {
+			return nil, provider.ErrCert
+		}
 	}
 	b = append(b, ed25519.Sign(sk, b)...)
 	_, e := Verify(b, provider.Trust{Root: [32]byte(sk[32:])}, d.Start)
@@ -49,29 +88,99 @@ func (d Directory) Sign(sk ed25519.PrivateKey) ([]byte, error) {
 }
 func Verify(b []byte, t provider.Trust, now uint64) (Directory, error) {
 	var d Directory
-	if len(b) < 132 || len(b) > DirectoryMax || (len(b)-84)%48 != 0 || string(b[:4]) != "XSN2" || t.Root == [32]byte{} || slices.Contains(t.Revoked, t.Root) || !ed25519.Verify(t.Root[:], b[:len(b)-64], b[len(b)-64:]) {
+	if len(b) < 132 || len(b) > DirectoryMax || (string(b[:4]) != "XSN4" && string(b[:4]) != "XSN3" && string(b[:4]) != "XSN2") || t.Root == [32]byte{} || t.IsRevoked(t.Root) || !ed25519.Verify(t.Root[:], b[:len(b)-64], b[len(b)-64:]) {
 		return d, provider.ErrCert
 	}
 	d.Start, d.End = be.Uint64(b[4:]), be.Uint64(b[12:])
 	if now < d.Start || now >= d.End {
 		return Directory{}, provider.ErrCert
 	}
-	for p := b[20 : len(b)-64]; len(p) > 0; p = p[48:] {
-		n := Node{[32]byte(p), netip.AddrPortFrom(netip.AddrFrom4([4]byte(p[32:])), be.Uint16(p[36:])), p[38], p[39], be.Uint32(p[40:]), be.Uint32(p[44:])}
+	p := b[20 : len(b)-64]
+	domain := ""
+	if b[3] == '4' {
+		d.CAHash = [32]byte(p)
+		d.Pool = netip.PrefixFrom(netip.AddrFrom4([4]byte(p[32:])), int(p[36]))
+		count := int(p[37])
+		p = p[38:]
+		for range count {
+			if len(p) < 2 || int(p[0])+1 >= len(p) {
+				return Directory{}, provider.ErrCert
+			}
+			d.SNI = append(d.SNI, string(p[1:1+int(p[0])]))
+			p = p[1+int(p[0]):]
+		}
+		if !d.validPolicy() {
+			return Directory{}, provider.ErrCert
+		}
+	}
+	if b[3] != '2' {
+		size := int(p[0])
+		if len(p) <= size+1 {
+			return Directory{}, provider.ErrCert
+		}
+		domain = string(p[1 : 1+size])
+		p = p[1+size:]
+		if !provider.Domain(domain) {
+			return Directory{}, provider.ErrCert
+		}
+	}
+	addresses := make(map[netip.AddrPort]bool)
+	names := make(map[string]bool)
+	keys := make(map[[32]byte]bool)
+	for len(p) > 0 {
+		if len(p) < 48 || len(addresses) >= MaxNodes {
+			return Directory{}, provider.ErrCert
+		}
+		n := Node{Key: [32]byte(p), Addr: netip.AddrPortFrom(netip.AddrFrom4([4]byte(p[32:])), be.Uint16(p[36:])), Modes: p[38], Load: p[39], Rate: be.Uint32(p[40:]), RTT: be.Uint32(p[44:])}
+		p = p[48:]
+		if domain != "" {
+			if len(p) < 25 || len(p) < 25+int(p[0]) {
+				return Directory{}, provider.ErrCert
+			}
+			size := int(p[0])
+			label := string(p[1 : 1+size])
+			if !provider.Label(label) {
+				return Directory{}, provider.ErrCert
+			}
+			n.Name = label + "." + domain + ".xst"
+			if _, _, ok := provider.SplitName(n.Name); !ok || names[n.Name] || keys[n.Key] {
+				return Directory{}, provider.ErrCert
+			}
+			names[n.Name] = true
+			keys[n.Key] = true
+			p = p[1+size:]
+			n.IPv4 = [4]byte(p)
+			n.IPv6 = [16]byte(p[4:])
+			n.Tunnel = [4]byte(p[20:])
+			p = p[24:]
+		}
 		if n.Key == [32]byte{} || n.Addr.Port() == 0 || n.Addr.Addr().IsUnspecified() || n.Addr.Addr().IsMulticast() || n.Load > 100 || n.Modes < 1 || n.Modes > 3 {
 			return Directory{}, provider.ErrCert
 		}
-		for _, prev := range d.Nodes {
-			if prev.Addr == n.Addr {
-				return Directory{}, provider.ErrCert
-			}
+		if addresses[n.Addr] {
+			return Directory{}, provider.ErrCert
 		}
-		if !slices.Contains(t.Revoked, n.Key) {
+		addresses[n.Addr] = true
+		if !t.IsRevoked(n.Key) {
 			d.Nodes = append(d.Nodes, n)
 		}
 	}
+	if len(addresses) == 0 {
+		return Directory{}, provider.ErrCert
+	}
 	return d, nil
 }
+func (d Directory) Names() map[[32]byte]string {
+	if len(d.Nodes) == 0 || d.Nodes[0].Name == "" {
+		return nil
+	}
+	m := make(map[[32]byte]string, len(d.Nodes))
+	for _, n := range d.Nodes {
+		m[n.Key] = n.Name
+	}
+	return m
+}
+
 func Load(dir string, t provider.Trust) (Directory, []byte) {
 	if dir == "" {
 		return Directory{}, nil
@@ -147,6 +256,9 @@ func Choose(cur Path, paths []Path, base Quality, confirmed, home bool, shelf ui
 // UpdateDirectory добавляет замеры хаба по ключу, сохраняя исходный
 // порядок записей, включая локально отозванные. raw уже проверен Load.
 func UpdateDirectory(raw []byte, links map[ID]Report) []byte {
+	if len(raw) >= 132 && (string(raw[:4]) == "XSN3" || string(raw[:4]) == "XSN4") {
+		return raw
+	}
 	if len(raw) < 132 || len(raw) > DirectoryMax || (len(raw)-84)%48 != 0 {
 		return nil
 	}
@@ -177,7 +289,7 @@ func ReadDirectory(b []byte, t provider.Trust, now uint64) (Directory, error) {
 	}
 	raw, quality := b[6:6+n], b[6+n:]
 	d, e := Verify(raw, t, now)
-	if e != nil || len(quality) != (n-84)/48*8 {
+	if e != nil || string(raw[:4]) != "XSN2" || len(quality) != (n-84)/48*8 {
 		return Directory{}, provider.ErrCert
 	}
 	for i := 0; i < len(quality)/8; i++ {
@@ -197,4 +309,43 @@ func ReadDirectory(b []byte, t provider.Trust, now uint64) (Directory, error) {
 		}
 	}
 	return d, nil
+}
+
+// Fragment передаёт за отчёт не более одной части. Полный каталог
+// становится виден только после сборки и проверки подписи.
+func Fragment(raw []byte, round uint32) []byte {
+	if len(raw) <= 8000 {
+		return raw
+	}
+	offset := int(round%uint32((len(raw)+7999)/8000)) * 8000
+	b := be.AppendUint16([]byte("XSF3"), uint16(len(raw)))
+	b = be.AppendUint16(b, uint16(offset))
+	return append(b, raw[offset:min(offset+8000, len(raw))]...)
+}
+
+type Assembly struct {
+	data  []byte
+	total int
+}
+
+func (a *Assembly) Add(b []byte) []byte {
+	if len(b) < 8 || string(b[:4]) != "XSF3" {
+		*a = Assembly{}
+		return b
+	}
+	n, off := int(be.Uint16(b[4:])), int(be.Uint16(b[6:]))
+	if off == 0 {
+		*a = Assembly{total: n}
+	}
+	if n != a.total || n <= 8000 || n > DirectoryMax+6+8*MaxNodes || off != len(a.data) || off >= n || len(b)-8 != min(8000, n-off) {
+		*a = Assembly{}
+		return nil
+	}
+	a.data = append(a.data, b[8:]...)
+	if len(a.data) < n {
+		return nil
+	}
+	out := a.data
+	*a = Assembly{}
+	return out
 }

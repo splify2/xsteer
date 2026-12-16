@@ -4,6 +4,12 @@ services:
     build: .
     environment:
       XNODE_IP: ${XNODE_IP:?Укажите публичный IPv4}
+      XNODE_POOL: ${XNODE_POOL:-}
+      XNODE_RESOLVER: ${XNODE_RESOLVER:-0}
+      XNODE_EGRESS: ${XNODE_EGRESS:-}
+      XNODE_DOMAIN: ${XNODE_DOMAIN:-}
+      XNODE_INTERNAL4: ${XNODE_INTERNAL4:-}
+      XNODE_INTERNAL6: ${XNODE_INTERNAL6:-}
     ports:
       - "80:80/tcp"
       - "443:443/tcp"

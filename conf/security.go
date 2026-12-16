@@ -23,7 +23,7 @@ func (c *Conf) ValidateTLS(role Role) error {
 			return errors.New("TLSCA требует корневой сертификат и несовместим с TLSCAFile")
 		}
 	}
-	hub := c.TLSCertFile != "" || c.TLSKeyFile != ""
+	hub := c.GetCertificate != nil || c.TLSCertFile != "" || c.TLSKeyFile != ""
 	if !c.Provider {
 		if client || hub || c.TLSMode != "" || c.RevokedFile != "" {
 			return errors.New("внешний TLS и RevokedFile требуют ProviderRoot")
@@ -39,7 +39,7 @@ func (c *Conf) ValidateTLS(role Role) error {
 	if c.TLSMode != "" && c.TLSMode != "required" {
 		return errors.New("неизвестный TLSMode")
 	}
-	if role == RoleHub && (client || c.TLSCertFile == "" || c.TLSKeyFile == "") {
+	if role == RoleHub && (client || c.GetCertificate == nil && (c.TLSCertFile == "" || c.TLSKeyFile == "")) {
 		return errors.New("xsteer 2: хабу нужны TLSCertFile и TLSKeyFile")
 	}
 	if role == RoleSpoke && (hub || c.TLSName == "") {

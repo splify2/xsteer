@@ -29,6 +29,7 @@ import (
 	"github.com/splify2/xsteer/hub"
 	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/noise"
+	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/wire"
 )
@@ -415,6 +416,13 @@ func cmdUp(args []string) error {
 	// защиты нет вовсе, — а гарантия того, что ключ не останется в куче после остановки.
 	defer s.Wipe()
 	opt.Conf, opt.Sec = c, s
+	if runtime.GOOS == "linux" && opt.Routes && len(c.SignedNodes) > 4 && c.SignedNodes[3] == '4' {
+		for _, a := range c.Peers[0].Allowed {
+			if a.Plen == 0 {
+				opt.KillSwitch = true
+			}
+		}
+	}
 
 	// Исполнитель шифра выбирается ДО первого рукопожатия: ключи разворачиваются в нём, и менять
 	// его на живой сессии значило бы менять то, чем уже зашифрованы записи.
@@ -788,7 +796,8 @@ func cmdCheck(args []string) error {
 			if e != nil {
 				return e
 			}
-			fmt.Printf("цепочка %d, роль %d, службы 0x%04x, действует до %d Unix\n", len(c.Trust.Chain)/128, cert.Role, cert.Rights, cert.End)
+			chain, _ := provider.ParseChain(c.Trust.Chain)
+			fmt.Printf("цепочка %d, роль %d, службы 0x%04x, действует до %d Unix\n", len(chain), cert.Role, cert.Rights, cert.End)
 		}
 	}
 	fmt.Printf("%s: %s, разбор прошёл\n", path, role)
@@ -816,7 +825,9 @@ func cmdCheck(args []string) error {
 			nets = append(nets, fmt.Sprintf("%s/%d", ip4str(a.Net), a.Plen))
 		}
 		fmt.Printf("  %s  %s", conf.KeyFP(p.Pub), strings.Join(nets, ", "))
-		if p.EndpointPort > 0 {
+		if p.Name != "" {
+			fmt.Printf("  через %s", p.Name)
+		} else if p.EndpointPort > 0 {
 			fmt.Printf("  через %s:%d", p.Endpoint, p.EndpointPort)
 		}
 		if p.KeepaliveSet {

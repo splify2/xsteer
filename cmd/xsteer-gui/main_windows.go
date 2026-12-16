@@ -16,6 +16,7 @@ import (
 	"github.com/lxn/walk"
 	d "github.com/lxn/walk/declarative"
 	"github.com/splify2/xsteer/internal/desktop"
+	"github.com/splify2/xsteer/invite"
 )
 
 //go:generate go run github.com/akavel/rsrc@v0.10.2 -arch amd64 -manifest xsteer-gui.exe.manifest -ico xsteer.ico -o rsrc_windows_amd64.syso
@@ -34,9 +35,9 @@ type app struct {
 	tabs                                                  *walk.TabWidget
 	title, summary, detail, routeState, activity          *walk.Label
 	connect, stopJob                                      *walk.PushButton
-	profiles, nodes, transport                            *walk.ComboBox
+	profiles, nodes, transport, sni                       *walk.ComboBox
 	link, root, label, key, routes, host, hash, invitePIN *walk.LineEdit
-	children, kill, auto, login                           *walk.CheckBox
+	children, kill, auto, login, doh                      *walk.CheckBox
 	scope, running                                        *walk.ComboBox
 	apps                                                  *walk.ListBox
 	hint                                                  *walk.TextLabel
@@ -115,16 +116,16 @@ func (a *app) window(icon *walk.Icon) error {
 					head("Сеть и нода"),
 					row(label("Профиль"), d.ComboBox{AssignTo: &a.profiles, StretchFactor: 5}, button("Добавить", func() { a.tabs.SetCurrentIndex(1) }), button("Удалить", a.remove)),
 					row(label("Нода"), d.ComboBox{AssignTo: &a.nodes, StretchFactor: 5}, button("Сравнить", func() { a.tabs.SetCurrentIndex(3) })),
-					row(label("Транспорт"), d.ComboBox{AssignTo: &a.transport, Model: []string{"Авто · QUIC, затем TCP", "TCP", "QUIC"}}, d.HSpacer{}),
+					row(label("Транспорт"), d.ComboBox{AssignTo: &a.transport, Model: []string{"Авто · QUIC, затем TCP", "TCP", "QUIC"}}, label("SNI"), d.ComboBox{AssignTo: &a.sni, StretchFactor: 2}),
 					d.Label{AssignTo: &a.detail, Text: "Добавьте профиль в разделе «Доступ»."},
 					d.Label{AssignTo: &a.routeState, Text: "Замедление и перестроение маршрута — нет данных"},
 					d.VSpacer{},
-					row(d.CheckBox{AssignTo: &a.login, Text: "Открывать xsteer при входе в Windows", OnClicked: a.onLogin}, d.HSpacer{}),
+					row(d.CheckBox{AssignTo: &a.login, Text: "Открывать xsteer при входе в Windows", OnClicked: a.onLogin}, d.HSpacer{}, button("Снять защиту", a.unlock)),
 					row(d.CheckBox{AssignTo: &a.auto, Text: "Подключать выбранный профиль при запуске", OnClicked: a.onAuto}, d.HSpacer{})),
 				page("Доступ",
 					head("Добавить сеть"),
 					row(label("Имя"), d.LineEdit{AssignTo: &a.label, MaxLength: 48, CueBanner: "Можно оставить пустым"}),
-					row(label("Ссылка"), d.LineEdit{AssignTo: &a.link, MaxLength: 16384, PasswordMode: true, CueBanner: "xs2://2/… или старая ссылка"}, button("Добавить", a.importLink), button("Файл или QR", a.importFile)),
+					row(label("Ссылка"), d.LineEdit{AssignTo: &a.link, MaxLength: invite.MaxLength, PasswordMode: true, CueBanner: "xs2://2/… или старая ссылка"}, button("Добавить", a.importLink), button("Файл или QR", a.importFile)),
 					row(label("PIN ссылки"), d.LineEdit{AssignTo: &a.invitePIN, MaxLength: 128, PasswordMode: true, CueBanner: "Если передан отдельно"}),
 					row(label("Корень CA"), d.LineEdit{AssignTo: &a.root, MaxLength: 90, CueBanner: "Публичный ключ в base64 для сверки или импорта"}, button("Из файла", a.importRoot)),
 					head("Устройство выбранного профиля"),
@@ -182,6 +183,7 @@ func main() {
 	a.profiles.CurrentIndexChanged().Attach(a.selectProfile)
 	a.nodes.CurrentIndexChanged().Attach(a.selectNode)
 	a.transport.CurrentIndexChanged().Attach(a.selectNode)
+	a.sni.CurrentIndexChanged().Attach(a.selectNode)
 	a.refresh()
 	if len(a.vault.Profiles) == 0 {
 		a.tabs.SetCurrentIndex(1)
@@ -237,6 +239,7 @@ func (a *app) setupTray(icon *walk.Icon) {
 		ni.ContextMenu().Actions().Add(act)
 	}
 	add("Показать", show)
+	add("Снять защиту", a.unlock)
 	add("Подключить / отключить", a.toggle)
 	add("Выйти из интерфейса", func() {
 		if a.cancel != nil {
@@ -324,5 +327,6 @@ func (a *app) buttons() {
 	a.tunnelControls()
 	a.nodes.SetEnabled(ok && !active)
 	a.transport.SetEnabled(ok && !active && a.modern)
+	a.sni.SetEnabled(ok && !active && a.sni.CurrentIndex() >= 0)
 	a.stopJob.SetEnabled(a.cancel != nil)
 }

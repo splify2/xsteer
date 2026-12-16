@@ -64,7 +64,7 @@ func main() {
 	page = request(url.Values{"op": {"issue"}, "csrf": {csrf(page)}, "label": {"Орбита"}, "role": {"device"}, "days": {"2"}, "limit": {"3"}, "rights": {"1", "2"}, "pin": {code}})
 	link := find(page, `<textarea readonly>([^<]+)</textarea>`)
 	tokenID := find(page, `Орбита<br><small>([^<]+)</small>`)
-	must(len(link) == 307 && strings.HasPrefix(link, "xs2://2/") && strings.Contains(page, "data:image/png;base64,"), "QR приглашения")
+	must(len(link) == 606 && strings.HasPrefix(link, "xs2://2/") && strings.Contains(page, "data:image/png;base64,"), "QR приглашения")
 	fmt.Println("Вход в панель, закрепление сертификата, выпуск приглашения с PIN и QR прошли")
 	run := func(success bool, body string, args ...string) string {
 		cmd := exec.Command("/probe/xsteer", args...)

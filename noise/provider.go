@@ -20,8 +20,8 @@ const MeshMode = 4
 const ProbeMode = 5
 
 func SupportsPath(t provider.Trust) bool {
-	n := len(t.Chain)
-	return n >= provider.Size && t.Chain[n-provider.Size+7]&byte(provider.Link) != 0
+	a, e := provider.ParseChain(t.Chain)
+	return e == nil && a[len(a)-1].Rights&provider.Link != 0
 }
 
 // Mesh — xlink между двумя хабами с проверкой обеих ролей (XS_MESH в steer).
@@ -176,6 +176,9 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 			return nil, nil, e
 		}
 		c.Until = min(c.Until, c.Peer.End)
+		if c.Peer.Name != t.Names[hs.rs] {
+			return nil, nil, provider.ErrCert
+		}
 		ss, e = dk.Decapsulate(reply[4 : 4+mlkem.CiphertextSize768])
 		if e != nil {
 			return nil, nil, e

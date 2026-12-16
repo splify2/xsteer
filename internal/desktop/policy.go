@@ -11,6 +11,7 @@ import (
 )
 
 type Policy struct {
+	BlockDoH   bool `json:",omitempty"`
 	Full, Kill bool
 	Routes     string
 	Apps       []string

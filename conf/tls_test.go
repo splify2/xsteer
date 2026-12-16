@@ -12,7 +12,7 @@ func TestTLSProfile(t *testing.T) {
 	root := "ProviderRoot = " + k + "\n"
 	peer := "[Peer]\nPublicKey = " + k + "\nAllowedIPs = 0.0.0.0/0\n"
 	client := peer + "Endpoint = 127.0.0.1:443\n"
-	hub := "ListenPort = 443\nCertificate = " + strings.Repeat("01", 128) + "\n" + peer
+	hub := "ListenPort = 443\nCertificate = " + "585343320200001f00000000000000000000000000000002" + strings.Repeat("01", 104) + "\n" + peer
 	name, ca := "TLSName = hub.example\n", "TLSCAFile = roots.pem\n"
 	cert, key := "TLSCertFile = cert.pem\n", "TLSKeyFile = key.pem\n"
 	c, s, err := Parse([]byte(base+root+name+ca+client), RoleSpoke)

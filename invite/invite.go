@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"github.com/splify2/xsteer/provider"
 	"net/netip"
 	"strings"
 
@@ -23,13 +24,16 @@ const (
 	Device    = 2
 	Join      = 3
 	small     = 160
+	named     = 384
 	large     = 2048
-	MaxLength = len(Prefix) + (large+64)*4/3
+	extended  = 65536
+	MaxLength = len(Prefix) + ((extended+64)*4+2)/3
 )
 
 var ErrLink = errors.New("неверная ссылка xsteer 2 или PIN")
 
 type Target struct {
+	Name             string
 	Address          netip.AddrPort
 	Token, Pin, Root [32]byte
 }
@@ -41,11 +45,22 @@ func (t Target) Link(kind byte, pin string) (string, error) {
 	b := binary.BigEndian.AppendUint16(t.Address.Addr().AsSlice(), t.Address.Port())
 	b = append(b, t.Token[:]...)
 	b = append(b, t.Pin[:]...)
-	return Seal(kind, append(b, t.Root[:]...), pin)
+	b = append(b, t.Root[:]...)
+	if t.Name != "" {
+		if _, _, ok := provider.SplitName(t.Name); !ok {
+			return "", ErrLink
+		}
+		b = append(b, t.Name...)
+	}
+	return Seal(kind, b, pin)
 }
 
 func ParseTarget(b []byte) (t Target, err error) {
-	if len(b) != 102 {
+	if len(b) < 102 {
+		return t, ErrLink
+	}
+	t.Name = string(b[102:])
+	if _, _, ok := provider.SplitName(t.Name); t.Name != "" && !ok {
 		return t, ErrLink
 	}
 	t.Address = netip.AddrPortFrom(netip.AddrFrom4([4]byte(b)), binary.BigEndian.Uint16(b[4:]))
@@ -92,8 +107,14 @@ func seal(header [48]byte, kind byte, b []byte, pin string) (string, error) {
 	size := small
 	if kind == Device {
 		size = large
+		if len(b) > large-3 {
+			size = extended
+		}
 	} else if kind != Bootstrap && kind != Join {
 		return "", ErrLink
+	}
+	if kind != Device && len(b) > 102 {
+		size = named
 	}
 	if len(b) == 0 || len(b) > size-3 {
 		return "", ErrLink
@@ -116,7 +137,7 @@ func Open(link, pin string) (byte, []byte, error) {
 		return 0, nil, ErrLink
 	}
 	raw, e := base64.RawURLEncoding.Strict().DecodeString(link[len(Prefix):])
-	if e != nil || (len(raw) != 64+small && len(raw) != 64+large) {
+	if e != nil || (len(raw) != 64+small && len(raw) != 64+named && len(raw) != 64+extended && len(raw) != 64+large) {
 		return 0, nil, ErrLink
 	}
 	a, e := aead(raw[:48], pin)
@@ -128,7 +149,7 @@ func Open(link, pin string) (byte, []byte, error) {
 		return 0, nil, ErrLink
 	}
 	n := int(binary.BigEndian.Uint16(msg[1:]))
-	if n == 0 || n > len(msg)-3 || msg[0] < Bootstrap || msg[0] > Join || (msg[0] == Device) != (len(msg) == large) {
+	if n == 0 || n > len(msg)-3 || msg[0] < Bootstrap || msg[0] > Join || (msg[0] == Device) != (len(msg) == large || len(msg) == extended) || (len(msg) == extended && n <= large-3) || (len(msg) == named && n <= 102) {
 		return 0, nil, ErrLink
 	}
 	for _, v := range msg[3+n:] {

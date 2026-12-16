@@ -9,6 +9,7 @@ import (
 
 	"github.com/splify2/xsteer/bootstrap"
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/internal/desktop"
 	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/noise"
 	"github.com/splify2/xsteer/provider"
@@ -124,6 +125,24 @@ func TestUpgradeSingleNode(t *testing.T) {
 	a.data.TLSPrivate = Key{}
 	m := old.member(a.id)
 	m.TLSPublic, m.TLSCert = Key{}, nil
+	k, err := a.root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Domain, m.Name = "", ""
+	legacy := xlink.Directory{Start: uint64(now() - 10), End: uint64(now() + 3600), Nodes: []xlink.Node{{Key: m.Key, Addr: m.Address, Modes: 3}}}
+	old.Signed, err = legacy.Sign(signing(k))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Signed[24] ^= 1
+	if err := a.save(old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(cfg, "", ""); err == nil {
+		t.Fatal("перевыпуск подменённого каталога")
+	}
+	old.Signed[24] ^= 1
 	if err := a.save(old); err != nil {
 		t.Fatal(err)
 	}
@@ -150,6 +169,7 @@ func TestFullDirectoryTransfer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	small := append([]byte(nil), n.data.Network.Signed...)
 	for i := 1; i < xlink.MaxNodes; i++ {
 		addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 1, byte(i)}), 8443)
 		k := pub(random())
@@ -185,5 +205,37 @@ func TestFullDirectoryTransfer(t *testing.T) {
 	list, err := xlink.Verify(c.SignedNodes, c.Trust, uint64(now()))
 	if err != nil || len(list.Nodes) != xlink.MaxNodes || c.TokenLabel != g.Label || len(c.TLSCA) == 0 {
 		t.Fatal("перенос всех нод", err)
+	}
+
+	p, err := desktop.Import(t.Context(), move, "", nil)
+	if err != nil || len(p.Nodes) != xlink.MaxNodes {
+		t.Fatal("импорт Windows", err)
+	}
+	c.SignedNodes = small
+	text, err := conf.Render(c, sec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := p
+	old.Config = text
+	old.Nodes = p.Nodes[:1]
+	old.Selected = 0
+	p, err = old.AddNodes(p)
+	if err != nil || len(p.Nodes) != xlink.MaxNodes {
+		t.Fatal("обновление Windows", err)
+	}
+	p.Selected = xlink.MaxNodes - 1
+	selected, key, err := p.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer key.Wipe()
+	last := list.Nodes[p.Selected]
+	if selected.Peers[0].Name != last.Name || selected.TLSName != list.SNI[0] || selected.Peers[0].Pub != last.Key {
+		t.Fatal("выбор последней ноды")
+	}
+	p.Nodes[p.Selected].Endpoint = last.Addr.String()
+	if _, _, err = p.Open(); err == nil {
+		t.Fatal("подмена имени на IP")
 	}
 }
