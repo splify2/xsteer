@@ -58,19 +58,25 @@ func (a *app) update(viaHub bool) {
 	}
 	a.job("Загрузка и проверка пакета…", func(ctx context.Context) (func(), error) {
 		path, e := p.FetchUpdate(ctx, b, UpdateKey, current, filepath.Join(dir, "xsteer", "updates"), viaHub)
-		return func() {
-			if a.confirm(fmt.Sprintf("Подпись проверена. Закрыть xsteer и установить сборку %d?", m.Build)) {
-				if err := install(path, m); err != nil {
-					a.warn(err)
-					return
-				}
-				if a.tray != nil {
-					a.tray.Dispose()
-				}
-				walk.App().Exit(0)
-			}
-		}, e
+		return func() { a.offerInstall(path, m) }, e
 	})
+}
+func (a *app) offerInstall(path string, m desktop.Package) {
+	if a.state.Active {
+		a.activity.SetText("Обновление готово. Отключите туннель и повторите проверку для установки.")
+		return
+	}
+
+	if a.confirm(fmt.Sprintf("Подпись проверена. Закрыть xsteer и установить сборку %d?", m.Build)) {
+		if err := install(path, m); err != nil {
+			a.warn(err)
+			return
+		}
+		if a.tray != nil {
+			a.tray.Dispose()
+		}
+		walk.App().Exit(0)
+	}
 }
 
 // На время повторной проверки и запуска исключаем запись и замену файла.

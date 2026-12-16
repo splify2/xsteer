@@ -245,13 +245,19 @@ func (n *Node) Mesh(ctx context.Context, nc net.Conn, x *noise.Session, key Key,
 		}
 		return
 	}
-	if op == refresh || op == signMember || op == signTLS {
+	if op == refresh || op == signMember || op == signTLS || op == replicate {
 		n.mu.Lock()
 		s := n.data.Network
 		m := s.member(s.Manager)
 		ok := m != nil && m.Key == key && s.Manager != n.id
 		n.mu.Unlock()
 		if !ok {
+			return
+		}
+		if op == replicate {
+			if n.receiveReplica(ctx, *m, s, p) == nil {
+				x.Write(unchanged, 0, nil)
+			}
 			return
 		}
 		if op == signTLS {
@@ -385,6 +391,7 @@ func (n *Node) hubOptions() hub.Options {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	c := &conf.Conf{Provider: true, GetCertificate: n.certificate, Trust: n.trust(&n.data.Network), ListenPort: n.cfg.Hub, ServiceDir: n.path("objects"), Transport: "auto", Addr: be.Uint32(n.data.Network.Pool.Addr().AsSlice()) + 1, AddrPlen: n.data.Network.Pool.Bits(), ResolverPort: n.cfg.Resolver, LosslessPort: n.cfg.Lossless}
+	c.DSCP = map[string]byte{"EF": 46, "AF41": 34}[n.cfg.DSCP]
 	// Слот не переиспользуется, пока могут жить прежние сессии.
 	if addr := n.data.Network.member(n.id).Tunnel; addr != [4]byte{} {
 		c.Addr = be.Uint32(addr[:])
@@ -398,7 +405,7 @@ func (n *Node) hubOptions() hub.Options {
 		raw, _ := os.ReadFile("/etc/resolv.conf")
 		resolver = systemResolver(string(raw))
 	}
-	return hub.Options{Conf: c, Resolver: resolver, PeerCA: n.data.Network.TLSCA, Sec: &conf.Secrets{Priv: n.data.Private, HasPriv: true}, Device: tunName, NoTUN: n.cfg.Egress != "nat" && !n.cfg.TUN, Policy: n, Logf: func(string, ...any) {}}
+	return hub.Options{SetupQueue: n.setupQueue, Conf: c, Resolver: resolver, PeerCA: n.data.Network.TLSCA, Sec: &conf.Secrets{Priv: n.data.Private, HasPriv: true}, Device: tunName, NoTUN: n.cfg.Egress != "nat" && !n.cfg.TUN, Policy: n, Logf: func(string, ...any) {}}
 }
 func server(h http.Handler) *http.Server {
 	return &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384, ErrorLog: log.New(io.Discard, "", 0)}
@@ -482,10 +489,17 @@ func LoadConfig(dir string) (Config, error) {
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return c, e
 	}
-	for name, v := range map[string]*string{"EGRESS": &c.Egress, "POOL": &c.Pool, "IP": &c.IP, "DOMAIN": &c.Domain, "INTERNAL4": &c.Internal4, "INTERNAL6": &c.Internal6, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
+	for name, v := range map[string]*string{"DSCP": &c.DSCP, "QUEUE": &c.Queue, "UPDATE_KEY": &c.UpdateKey, "EGRESS": &c.Egress, "POOL": &c.Pool, "IP": &c.IP, "DOMAIN": &c.Domain, "INTERNAL4": &c.Internal4, "INTERNAL6": &c.Internal6, "DIRECTORY": &c.Directory, "TOTP": &c.TOTP} {
 		if b := os.Getenv("XNODE_" + name); b != "" {
 			*v = b
 		}
+	}
+	if b := os.Getenv("XNODE_BULK_PATHS"); b != "" {
+		v, e := strconv.Atoi(b)
+		if e != nil || v < 1 || v > 4 {
+			return c, errors.New("XNODE_BULK_PATHS должен быть от 1 до 4")
+		}
+		c.BulkPaths = v
 	}
 	for name, v := range map[string]*int{"HTTP": &c.HTTP, "HTTPS": &c.HTTPS, "HUB": &c.Hub, "RESOLVER": &c.Resolver, "LOSSLESS": &c.Lossless} {
 		if b := os.Getenv("XNODE_" + name); b != "" {
@@ -626,6 +640,7 @@ func (n *Node) Observe(key Key, r xlink.Report) {
 func (n *Node) recordReport(r xlink.Report) {
 	m := n.stats[n.id]
 	m.Measured = now()
+	m.ClientClasses = r.Classes
 	m.Rate, m.RTT, m.Loss = int(r.Rate), int(r.RTT), int(r.Loss)
 	m.Slow, m.Confidence = int(r.Class), int(r.Confidence)
 	n.stats[n.id] = m

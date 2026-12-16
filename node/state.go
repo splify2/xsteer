@@ -14,8 +14,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-
-	"github.com/splify2/xsteer/xlink"
 	"log"
 	"net/netip"
 	"os"
@@ -28,8 +26,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/splify2/xsteer/internal/qos"
 	"github.com/splify2/xsteer/invite"
 	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/xlink"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -38,6 +38,9 @@ var be = binary.BigEndian
 
 type Key = [32]byte
 type Config struct {
+	DSCP, Queue                          string
+	BulkPaths                            int
+	UpdateKey                            string
 	Egress, Pool                         string
 	Internal4, Internal6                 string
 	Dir                                  string `json:"-"`
@@ -66,6 +69,7 @@ type Member struct {
 	Address, Panel netip.AddrPort
 }
 type Metrics struct {
+	Classes, ClientClasses                           qos.Stats
 	Seen, Measured                                   int64
 	Load, SyncRTT, RTT, Rate, Loss, Slow, Confidence int
 }
@@ -102,6 +106,7 @@ type Event struct {
 	Source        []byte
 }
 type Network struct {
+	Traffic       []qos.Rule
 	SNI           []string
 	Pool          netip.Prefix
 	index         index
@@ -124,21 +129,22 @@ type local struct {
 	Network                         Network
 }
 type Node struct {
-	routes   routing
-	traffic  map[string]usage
-	leaves   atomic.Pointer[serverLeaves]
-	packed   *snapshot
-	cached   provider.Trust
-	syncMu   sync.Mutex
-	active   int
-	mu       sync.Mutex
-	cfg      Config
-	id       string
-	data     local
-	tls      *Certificates
-	stats    map[string]Metrics
-	lastSync time.Time
-	web      *panel
+	routes     routing
+	traffic    map[string]usage
+	leaves     atomic.Pointer[serverLeaves]
+	classRules atomic.Pointer[[]qos.Rule]
+	packed     *snapshot
+	cached     provider.Trust
+	syncMu     sync.Mutex
+	active     int
+	mu         sync.Mutex
+	cfg        Config
+	id         string
+	data       local
+	tls        *Certificates
+	stats      map[string]Metrics
+	lastSync   time.Time
+	web        *panel
 }
 
 func random() (k Key)                  { rand.Read(k[:]); return }
@@ -297,6 +303,8 @@ func (n *Node) save(s Network) error {
 	}
 	if e == nil {
 		n.data = d
+		rules := s.Traffic
+		n.classRules.Store(&rules)
 		if leaves != nil {
 			n.leaves.Store(leaves)
 		}
@@ -504,6 +512,8 @@ func Open(c Config, join, pin string) (*Node, error) {
 		}
 	}
 	n.web = newPanel(n)
+	rules := s.Traffic
+	n.classRules.Store(&rules)
 	return n, nil
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"net"
 	"net/netip"
@@ -175,12 +176,15 @@ func (p Profile) BlockLocal() (Profile, error) {
 }
 
 func (p Profile) Download(ctx context.Context, id [32]byte, path string) error {
-	x, e := p.connect(ctx, noise.Channel{Mask: provider.Down, Mode: 2}, nil)
+	return p.Down(ctx, hex.EncodeToString(id[:]), path, service.Options{})
+}
+func (p Profile) Down(ctx context.Context, target, path string, opt service.Options) error {
+	c, k, e := p.Open()
 	if e != nil {
 		return e
 	}
-	defer x.close()
-	return service.Download(x.Session, id, path)
+	defer k.Wipe()
+	return service.Down(ctx, c, k, target, path, opt)
 }
 
 func (p Profile) TunnelConfig() (*conf.Conf, *conf.Secrets, error) {

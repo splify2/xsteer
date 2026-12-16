@@ -12,6 +12,7 @@ type Vault struct {
 	Profiles    []Profile
 	Current     int
 	AutoConnect bool
+	AutoUpdate  bool
 }
 
 type Store struct {

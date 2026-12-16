@@ -52,7 +52,7 @@ for arch in amd64 arm64; do
  mkdir -p "$dir"
  go build -trimpath -ldflags "-s -w -H=windowsgui -X main.Build=$build -X main.UpdateKey=${UPDATE_PUBLIC_KEY:-}" -o "$dir/xsteer-gui.exe" ./cmd/xsteer-gui
  go build -trimpath -ldflags "-s -w" -o "$dir/xsteer-service.exe" ./cmd/xsteer-service
- go build -trimpath -ldflags "-s -w" -o "$dir/xsteer.exe" ./cmd/xsteer
+ go build -trimpath -ldflags "-s -w -X main.Build=$build -X main.UpdateKey=${UPDATE_PUBLIC_KEY:-}" -o "$dir/xsteer.exe" ./cmd/xsteer
  for app in xsteer-gui xsteer-service xsteer; do sign "$dir/$app.exe"; done
  cp "build/windows/wintun/bin/$arch/wintun.dll" "$dir/"
  cp build/windows/wintun/LICENSE.txt "$dir/Wintun-LICENSE.txt"

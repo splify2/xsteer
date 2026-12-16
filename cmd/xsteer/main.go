@@ -20,9 +20,6 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/crypto/curve25519"
-	"golang.org/x/sys/cpu"
-
 	"github.com/skip2/go-qrcode"
 	"github.com/splify2/xsteer/client"
 	"github.com/splify2/xsteer/conf"
@@ -32,6 +29,8 @@ import (
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/transport"
 	"github.com/splify2/xsteer/wire"
+	"golang.org/x/crypto/curve25519"
+	"golang.org/x/sys/cpu"
 )
 
 // Version — версия клиента. Печатается при подъёме и в состоянии: две реализации одного протокола
@@ -58,6 +57,8 @@ func usage() {
     xsteer approve КАТАЛОГ КЛЮЧ ЦЕПОЧКА АДРЕС/ПРЕФИКС
     xsteer revocations ПРОФИЛЬ НОВЫЙ получить список отзыва через xlink
     xsteer publish КАТАЛОГ ФАЙЛ      опубликовать для xdown
+    xsteer update ПРОФИЛЬ [УСТАНОВЩИК]  обновление по подписанному манифесту
+    xsteer down URL|SHA256 [-o ФАЙЛ] [-j N] [-c ПРОФИЛЬ] [-auth]  загрузка через xdown
     xsteer fetch ПРОФИЛЬ SHA256 НОВЫЙ  скачать опубликованный файл
     xsteer genkey                    приватный ключ в base64 (на диск не пишет)
     xsteer pubkey                    публичный ключ из приватного на входе
@@ -124,6 +125,10 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "update":
+		err = cmdUpdate(os.Args[2:])
+	case "down":
+		err = cmdDown(os.Args[2:])
 	case "probe", "approve", "publish", "fetch", "enroll", "revocations", "dns", "lossless":
 		err = cmdService(os.Args[1:])
 	case "ca":
