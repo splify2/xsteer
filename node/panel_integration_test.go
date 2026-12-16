@@ -23,6 +23,9 @@ func checkPanelTabs(t *testing.T, n *Node, active bool) {
 	if strings.Contains(body, "<script") || !strings.Contains(body, ":target") || !strings.Contains(body, "</html>") {
 		t.Fatal("шаблон панели")
 	}
+	if !active && !strings.Contains(body, "</a> — там отдельный вход") {
+		t.Fatal("у ссылки на управляющий сервер нет пояснения об отдельном входе")
+	}
 	for tab, actions := range map[string][]string{
 		"nodes":    {"directory", "transfer"},
 		"settings": {"classes", "sni"},
@@ -51,10 +54,13 @@ func TestPanelPoliciesAndUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.web.sessions["test"] = session{"csrf", now() + 60}
+	login := httptest.NewRecorder()
+	n.web.startSession(login)
+	auth := panelCookie(t, login, "session")
+	csrf := panelCSRF(t, panelRequest(n, auth, nil, ""))
 	post := func(req *http.Request, code int, want string) {
 		t.Helper()
-		req.AddCookie(&http.Cookie{Name: "__Host-session", Value: "test"})
+		req.AddCookie(auth)
 		w := httptest.NewRecorder()
 		n.web.ServeHTTP(w, req)
 		if w.Code != code || (code == 303 && w.Header().Get("Location") != want) || (code == 400 && !strings.Contains(w.Body.String(), want)) {
@@ -63,7 +69,7 @@ func TestPanelPoliciesAndUpdate(t *testing.T) {
 	}
 	form := func(values url.Values, code int, want string) {
 		t.Helper()
-		values.Set("csrf", "csrf")
+		values.Set("csrf", csrf)
 		r := httptest.NewRequest("POST", "https://localhost/", strings.NewReader(values.Encode()))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		post(r, code, want)
@@ -89,7 +95,7 @@ func TestPanelPoliciesAndUpdate(t *testing.T) {
 		t.Helper()
 		var body bytes.Buffer
 		m := multipart.NewWriter(&body)
-		m.WriteField("csrf", "csrf")
+		m.WriteField("csrf", csrf)
 		m.WriteField("op", "update")
 		for name, data := range map[string][]byte{"object": file, "manifest": manifest} {
 			w, err := m.CreateFormFile(name, name)

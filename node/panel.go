@@ -33,12 +33,9 @@ import (
 //go:embed panel.html
 var html string
 
-type session struct {
-	CSRF  string
-	Until int64
-}
 type panel struct {
 	n           *Node
+	auth        sync.RWMutex // Смена пароля не должна вклиниться между проверкой пароля и выдачей сеанса.
 	mu          sync.Mutex
 	sessions    map[string]session
 	counts      map[string]int
@@ -47,9 +44,18 @@ type panel struct {
 }
 
 func newPanel(n *Node) *panel {
-	return &panel{n: n, sessions: map[string]session{}, slots: make(chan struct{}, 2)}
+	p := &panel{n: n, sessions: map[string]session{}, slots: make(chan struct{}, 2)}
+	p.loadSessions()
+	return p
 }
 func secret() string { v := random(); return base64.RawURLEncoding.EncodeToString(v[:]) }
+func validSecret(s string) bool {
+	if len(s) != base64.RawURLEncoding.EncodedLen(32) {
+		return false
+	}
+	b, err := base64.RawURLEncoding.Strict().DecodeString(s)
+	return err == nil && len(b) == 32
+}
 func (p *panel) limit(key string, max int) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -138,20 +144,28 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	sid := value(r, "session")
-	p.mu.Lock()
-	s := p.sessions[sid]
-	p.mu.Unlock()
-	logged := s.Until > now()
-	if r.Method == "GET" {
-		if !logged {
-			s.CSRF = secret()
-			cookie(w, "login", s.CSRF, 600)
+	s, logged := p.lookupSession(sid)
+	csrf := s.CSRF
+	if !logged {
+		csrf = value(r, "login")
+		if !validSecret(csrf) {
+			csrf = secret()
+			cookie(w, "login", csrf, 600)
 		}
-		p.render(w, logged, s.CSRF, "", "", r.URL.Query())
+	}
+	if r.Method == "GET" {
+		if logged {
+			p.renewSession(w, sid, s)
+		}
+		p.render(w, logged, csrf, "", "", r.URL.Query())
 		return
 	}
+	stale := func() {
+		w.WriteHeader(http.StatusForbidden)
+		p.render(w, logged, csrf, "Страница устарела — обновите её и повторите", "", nil)
+	}
 	if origin := r.Header.Get("Origin"); origin != "" && origin != "https://"+r.Host {
-		w.WriteHeader(403)
+		stale()
 		return
 	}
 	upload := strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data")
@@ -169,12 +183,8 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	csrf := s.CSRF
-	if !logged {
-		csrf = value(r, "login")
-	}
-	if csrf == "" || !hmac.Equal([]byte(csrf), []byte(r.PostForm.Get("csrf"))) {
-		w.WriteHeader(403)
+	if !hmac.Equal([]byte(csrf), []byte(r.PostForm.Get("csrf"))) {
+		stale()
 		return
 	}
 	op := r.PostForm.Get("op")
@@ -190,6 +200,8 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(429)
 			return
 		}
+		p.auth.RLock()
+		defer p.auth.RUnlock()
 		ok := p.login(r)
 		action := "Вход"
 		if !ok {
@@ -201,34 +213,26 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.render(w, false, csrf, "Вход отклонён", "", nil)
 			return
 		}
-		sid = secret()
-		p.mu.Lock()
-		for k, v := range p.sessions {
-			if v.Until <= now() {
-				delete(p.sessions, k)
-			}
-		}
-		if len(p.sessions) >= 128 {
-			p.mu.Unlock()
-			w.WriteHeader(429)
+		if !p.startSession(w) {
 			return
 		}
-		p.sessions[sid] = session{secret(), now() + 3600}
-		p.mu.Unlock()
-		cookie(w, "session", sid, 3600)
 		cookie(w, "login", "", -1)
 	} else if op == "password" {
 		if !p.limit("l"+src, 6) || !p.changePassword(r, src) {
 			w.WriteHeader(403)
+			p.render(w, true, csrf, "Не удалось сменить пароль. Проверьте текущий пароль и повторите.", "", nil)
 			return
 		}
 		cookie(w, "session", "", -1)
 	} else if op == "logout" {
-		p.mu.Lock()
-		delete(p.sessions, sid)
-		p.mu.Unlock()
+		if err := p.endSession(sid); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			p.render(w, true, csrf, "Не удалось завершить сеанс. Повторите выход.", "", nil)
+			return
+		}
 		cookie(w, "session", "", -1)
 	} else {
+		p.renewSession(w, sid, s)
 		link, e := p.action(op, src, r)
 		if e != nil {
 			w.WriteHeader(400)
@@ -675,6 +679,8 @@ func (p *panel) changePassword(r *http.Request, src string) bool {
 	default:
 		return false
 	}
+	p.auth.Lock()
+	defer p.auth.Unlock()
 	password := r.PostForm.Get("new")
 	if len([]rune(password)) < 14 || !p.login(r) {
 		return false
@@ -696,13 +702,15 @@ func (p *panel) changePassword(r *http.Request, src string) bool {
 		s.record("администратор", "Смена пароля", src)
 		s.Revision++
 	}
-	if n.save(s) != nil {
+	// После записи нового пароля старые сеансы уже не должны восстановиться
+	// даже при остановке процесса между двумя атомарными записями.
+	p.mu.Lock()
+	err := p.storeSessions(map[string]session{})
+	p.mu.Unlock()
+	if err != nil || n.save(s) != nil {
 		n.data = old
 		return false
 	}
-	p.mu.Lock()
-	clear(p.sessions)
-	p.mu.Unlock()
 	return true
 }
 

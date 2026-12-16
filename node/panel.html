@@ -93,7 +93,7 @@ details>summary{cursor:pointer;color:var(--text2)}details[open]>summary{margin-b
 {{if .Link}}<div class="card invite"><img alt="QR-код приглашения" src="{{.QR}}"><div class="stack"><h2>Приглашение готово</h2>
 <ol class="steps"><li>Установите приложение xsteer на устройство</li><li>Вставьте ссылку в приложении или отсканируйте QR-код</li><li>Нажмите «Подключиться»</li></ol>
 <textarea readonly aria-label="Ссылка-приглашение">{{.Link}}</textarea><p><small>Ссылка показывается один раз, сохраните её сейчас. Если задали PIN, сообщите его отдельно</small></p></div></div>{{end}}
-{{if not .Active}}<div class="card"><p>Этот сервер только показывает состояние. Сетью управляет сервер <a href="https://{{.Controller}}/">{{.ControllerName}}</a></p>
+{{if not .Active}}<div class="card"><p>Этот сервер только показывает состояние. Сетью управляет сервер <a href="https://{{.Controller}}/">{{.ControllerName}}</a> — там отдельный вход со своим паролем.</p>
 {{if .Offline}}<p class="note">Управляющий сервер недоступен. Прежде чем передать управление сюда, отключите его, чтобы изменения не разошлись</p>
 <form method="post" class="row">{{template "csrf" .}}<label class="check"><input required type="checkbox" name="confirm" value="yes">Прежний сервер отключён</label><select name="id" aria-label="Новый управляющий сервер" style="width:auto">{{range .Members}}{{if ne .ID $.Manager}}<option value="{{.ID}}">{{.Title}}{{if eq .ID $.ID}} · этот{{end}}</option>{{end}}{{end}}</select>
 <button class="warn" name="op" value="promote">Сделать управляющим</button></form>{{end}}</div>{{end}}

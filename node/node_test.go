@@ -490,7 +490,8 @@ func TestJoin(t *testing.T) {
 	}
 
 }
-func TestPanel(t *testing.T) {
+func openTestPanel(t *testing.T) (*Node, string) {
+	t.Helper()
 	var buf bytes.Buffer
 	old := log.Writer()
 	log.SetOutput(&buf)
@@ -500,38 +501,36 @@ func TestPanel(t *testing.T) {
 		t.Fatal(e)
 	}
 	parts := strings.Fields(buf.String())
-	password := parts[len(parts)-1]
+	return n, parts[len(parts)-1]
+}
+
+func TestPanel(t *testing.T) {
+	n, password := openTestPanel(t)
 	req := func(v url.Values, c *http.Cookie) *httptest.ResponseRecorder {
-		r := httptest.NewRequest("GET", "https://localhost/", nil)
-		if v != nil {
-			r = httptest.NewRequest("POST", "https://localhost/", strings.NewReader(v.Encode()))
-			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		}
-		if c != nil {
-			r.AddCookie(c)
-		}
-		w := httptest.NewRecorder()
-		n.web.ServeHTTP(w, r)
-		return w
+		return panelRequest(n, c, v, "")
 	}
 	first := req(nil, nil)
-	cookie := first.Result().Cookies()[0]
+	cookie := panelCookie(t, first, "login")
+	second := req(nil, cookie)
+	if len(second.Result().Cookies()) != 0 || panelCSRF(t, second) != panelCSRF(t, first) {
+		t.Fatal("вторая вкладка заменила CSRF первой")
+	}
 	login := url.Values{"op": {"login"}, "password": {password}}
 	if req(login, cookie).Code != 403 {
 		t.Fatal("нет CSRF")
 	}
-	login.Set("csrf", cookie.Value)
+	login.Set("csrf", panelCSRF(t, first))
 	res := req(login, cookie)
 	if res.Code != 303 {
 		t.Fatal(res.Code)
 	}
-	auth := res.Result().Cookies()[0]
-	page := req(nil, auth).Body.String()
-	csrf := regexp.MustCompile(`name="csrf" value="([^"]+)"`).FindStringSubmatch(page)
-	if len(csrf) != 2 || !strings.Contains(page, "</html>") {
+	auth := panelCookie(t, res, "session")
+	page := req(nil, auth)
+	csrf := panelCSRF(t, page)
+	if !strings.Contains(page.Body.String(), "</html>") {
 		t.Fatal("шаблон панели")
 	}
-	v := url.Values{"op": {"issue"}, "label": {"тест"}, "csrf": {csrf[1]}, "role": {"device"}, "days": {"2"}, "limit": {"1"}, "rights": {"1", "2"}}
+	v := url.Values{"op": {"issue"}, "label": {"тест"}, "csrf": {csrf}, "role": {"device"}, "days": {"2"}, "limit": {"1"}, "rights": {"1", "2"}}
 	result := req(v, auth)
 	if result.Code != 200 || !strings.Contains(result.Body.String(), "data:image/png;base64,") || !strings.Contains(result.Body.String(), "</html>") {
 		t.Fatal("выдача и QR", result.Code)
@@ -547,7 +546,7 @@ func TestPanel(t *testing.T) {
 		t.Fatal("приглашение из панели", e)
 	}
 	act := func(op, id string, confirm bool) int {
-		form := url.Values{"op": {op}, "id": {id}, "csrf": {csrf[1]}}
+		form := url.Values{"op": {op}, "id": {id}, "csrf": {csrf}}
 		if confirm {
 			form.Set("confirm", "yes")
 		}
@@ -577,7 +576,7 @@ func TestPanel(t *testing.T) {
 	if e != nil || bytes.Contains(raw, []byte("192.0.2.1")) || bytes.Contains(raw, []byte(password)) {
 		t.Fatal("пароль или адрес источника на диске")
 	}
-	change := url.Values{"csrf": {csrf[1]}, "op": {"password"}, "password": {password}, "new": {"проверочный пароль нового администратора"}}
+	change := url.Values{"csrf": {csrf}, "op": {"password"}, "password": {password}, "new": {"проверочный пароль нового администратора"}}
 	if req(change, auth).Code != 303 || !strings.Contains(req(nil, auth).Body.String(), "Вход администратора") {
 		t.Fatal("сеанс после смены пароля")
 	}
