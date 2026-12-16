@@ -96,7 +96,7 @@ func (p Profile) Diagnostics() (Report, error) {
 	r.KeyExchange += " + ML-KEM-768"
 	t := c.Trust
 	r.Certificates = append(r.Certificates, fmt.Sprintf("Корень %s   запретов %d", conf.KeyFP(t.Root), len(t.Revoked)))
-	for chain := t.Chain; len(chain) >= provider.Size; chain = chain[provider.Size:] {
+	for chain := t.Chain; len(chain) >= provider.Size; chain = chain[provider.Size+int(chain[5]):] {
 		role := map[byte]string{1: "Устройство", 3: "Администратор", 4: "Промежуточный CA", 5: "Переход CA"}[chain[4]]
 		r.Certificates = append(r.Certificates, fmt.Sprintf("%s %s   %s — %s   права 0x%02x", role, conf.KeyFP([32]byte(chain[32:64])), date(binary.BigEndian.Uint64(chain[8:])), date(binary.BigEndian.Uint64(chain[16:])), binary.BigEndian.Uint16(chain[6:])))
 	}

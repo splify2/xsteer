@@ -107,7 +107,7 @@ func TestDirectory(t *testing.T) {
 	trust := provider.Trust{Root: [32]byte(root)}
 	key := [32]byte{9}
 	node := Node{Key: key, Modes: 3, Addr: netip.MustParseAddrPort("192.0.2.1:443")}
-	d := Directory{1, 100, []Node{node}}
+	d := Directory{Start: 1, End: 100, Nodes: []Node{node}}
 	b, e := d.Sign(sk)
 	if e != nil {
 		t.Fatal(e)
@@ -173,7 +173,7 @@ func TestFrame(t *testing.T) {
 func TestLiveQuality(t *testing.T) {
 	root, sk, _ := ed25519.GenerateKey(rand.Reader)
 	a, b := [32]byte{1}, [32]byte{2}
-	d := Directory{1, 100, []Node{
+	d := Directory{Start: 1, End: 100, Nodes: []Node{
 		{Key: a, Addr: netip.MustParseAddrPort("192.0.2.1:443"), Modes: 1},
 		{Key: b, Addr: netip.MustParseAddrPort("192.0.2.2:443"), Modes: 2, Rate: 90000, RTT: 12000},
 	}}
@@ -195,5 +195,45 @@ func TestLiveQuality(t *testing.T) {
 	w[6+20+48+32] ^= 1
 	if _, e = ReadDirectory(w, trust, 9); e == nil {
 		t.Fatal("изменённый адрес")
+	}
+}
+
+func TestNamedDirectory(t *testing.T) {
+	root, sk, _ := ed25519.GenerateKey(nil)
+	tr := provider.Trust{Root: [32]byte(root)}
+	d := Directory{Start: 1, End: 4}
+	for i := range MaxNodes {
+		d.Nodes = append(d.Nodes, Node{Name: string([]byte{'a' + byte(i/26), 'a' + byte(i%26)}) + ".net.xst", Key: [32]byte{1, byte(i)}, Addr: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(i+1)), Modes: 3, IPv4: netip.MustParseAddr("10.0.0.1"), IPv6: netip.MustParseAddr("fd00::1"), Tunnel: netip.MustParseAddr("10.0.0.2")})
+	}
+	b, e := d.Sign(sk)
+	list, err := Verify(b, tr, 2)
+	if e != nil || err != nil || len(list.Nodes) != MaxNodes || list.Nodes[255] != d.Nodes[255] {
+		t.Fatal(e, err, len(list.Nodes))
+	}
+	d.Nodes[1].Name = d.Nodes[0].Name
+	if _, e = d.Sign(sk); e == nil {
+		t.Fatal("дубль")
+	}
+	b[74] ^= 1
+	if _, e = Verify(b, tr, 2); e == nil {
+		t.Fatal("подмена")
+	}
+}
+
+func TestParts(t *testing.T) {
+	var a Assembly
+	raw := make([]byte, DirectoryMax)
+	for i := range raw {
+		raw[i] = byte(i)
+	}
+	if a.Add(Part(raw, 2)) != nil {
+		t.Fatal("пропуск первой части")
+	}
+	var b []byte
+	for i := uint32(1); i <= 5; i++ {
+		b = a.Add(Part(raw, i))
+	}
+	if string(b) != string(raw) {
+		t.Fatal("сборка каталога")
 	}
 }

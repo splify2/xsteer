@@ -255,15 +255,17 @@ type Hub struct {
 	//
 	// atomic.Pointer, а не массив под замком: читается это на КАЖДЫЙ пакет, идущий пиру, а
 	// меняется раз на рукопожатие. Замок на таком отношении частот — чистая потеря.
-	peerSess [conf.PeersMax][wire.ConnsMax]atomic.Pointer[session]
+	peerSess  [conf.PeersMax][wire.ConnsMax]atomic.Pointer[session]
+	extraSess [][wire.ConnsMax]atomic.Pointer[session]
 
 	ctl sync.Mutex
 	// lastStamp — последняя метка времени от каждого пира: защита от воспроизведения записанного
 	// msg1. Общая для всех воркеров: один и тот же пир приходит с разных портов, то есть к разным
 	// воркерам, и защита обязана быть общей. В памяти, а не на диске: перезапуск хаба и так
 	// требует нового рукопожатия.
-	lastStamp [conf.PeersMax]uint64
-	devMTU    int
+	lastStamp  [conf.PeersMax]uint64
+	extraStamp []uint64
+	devMTU     int
 
 	stats struct {
 		rxPkts, txPkts, rxBytes, txBytes, dropped, strangers atomic.Uint64
@@ -488,6 +490,19 @@ type worker struct {
 // простой) и что делать при отказе (освободить сессию или закрыть соединение), поэтому вынесены
 // именно эти три шага, а решения оставлены на месте вызова.
 
+func (h *Hub) slots(peer int) *[wire.ConnsMax]atomic.Pointer[session] {
+	if peer < conf.PeersMax {
+		return &h.peerSess[peer]
+	}
+	return &h.extraSess[peer-conf.PeersMax]
+}
+func (h *Hub) stamp(peer int) *uint64 {
+	if peer < conf.PeersMax {
+		return &h.lastStamp[peer]
+	}
+	return &h.extraStamp[peer-conf.PeersMax]
+}
+
 // findPeer — индекс пира по его статическому ключу, или -1. Линейный обход: раз на рукопожатие.
 func (h *Hub) findPeer(pub [32]byte) int {
 	for i := range h.opt.Conf.Peers {
@@ -503,7 +518,7 @@ func (h *Hub) findPeer(pub [32]byte) int {
 // стоит хабу трёх зря потраченных X25519, поэтому обрывается заранее.
 func (h *Hub) replayFresh(peer int, stamp uint64) bool {
 	h.ctl.Lock()
-	seen := h.lastStamp[peer]
+	seen := *h.stamp(peer)
 	h.ctl.Unlock()
 	return stamp == 0 || stamp >= seen
 }
@@ -514,7 +529,8 @@ func (h *Hub) replayFresh(peer int, stamp uint64) bool {
 // но младшей по времени метки иначе понизил бы порог и пропустил повтор уже виденного msg1.
 func (h *Hub) commitStamp(peer int, stamp uint64) {
 	h.ctl.Lock()
-	h.lastStamp[peer] = max(h.lastStamp[peer], stamp)
+	p := h.stamp(peer)
+	*p = max(*p, stamp)
 	h.ctl.Unlock()
 }
 
@@ -577,6 +593,13 @@ func Run(ctx context.Context, opt Options) error {
 	}
 	h := &Hub{opt: opt, router: route.NewRouter(opt.Conf.Peers), carrier: carrier, trust: store}
 
+	if extra := len(opt.Conf.Peers) - conf.PeersMax; extra > 0 {
+		if len(opt.Conf.Peers) > conf.DeviceMax {
+			return errors.New("слишком много устройств")
+		}
+		h.extraSess = make([][wire.ConnsMax]atomic.Pointer[session], extra)
+		h.extraStamp = make([]uint64, extra)
+	}
 	n := workerCount(opt)
 	if opt.StreamOnly {
 		if opt.StreamPort == 0 {
@@ -639,7 +662,11 @@ func Run(ctx context.Context, opt Options) error {
 		h.logf("%s: %s", name, offloadLine(devs[0]))
 		// Маршруты к сетям пиров: без них ядро не знает, что ответы им идут через это устройство, и
 		// выход в интернет работал бы только в одну сторону.
+		// Туннельная сеть xnode уже установлена как связный префикс.
 		for i := range opt.Conf.Peers {
+			if opt.Policy != nil {
+				break
+			}
 			for _, a := range opt.Conf.Peers[i].Allowed {
 				if a.Plen == 0 {
 					continue // 0.0.0.0/0 — не наш маршрут

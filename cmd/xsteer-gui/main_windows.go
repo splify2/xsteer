@@ -124,7 +124,7 @@ func (a *app) window(icon *walk.Icon) error {
 				page("Доступ",
 					head("Добавить сеть"),
 					row(label("Имя"), d.LineEdit{AssignTo: &a.label, MaxLength: 48, CueBanner: "Можно оставить пустым"}),
-					row(label("Ссылка"), d.LineEdit{AssignTo: &a.link, MaxLength: 16384, PasswordMode: true, CueBanner: "xs2://2/… или старая ссылка"}, button("Добавить", a.importLink), button("Файл или QR", a.importFile)),
+					row(label("Ссылка"), d.LineEdit{AssignTo: &a.link, MaxLength: 98304, PasswordMode: true, CueBanner: "xs2://2/… или старая ссылка"}, button("Добавить", a.importLink), button("Файл или QR", a.importFile)),
 					row(label("PIN ссылки"), d.LineEdit{AssignTo: &a.invitePIN, MaxLength: 128, PasswordMode: true, CueBanner: "Если передан отдельно"}),
 					row(label("Корень CA"), d.LineEdit{AssignTo: &a.root, MaxLength: 90, CueBanner: "Публичный ключ в base64 для сверки или импорта"}, button("Из файла", a.importRoot)),
 					head("Устройство выбранного профиля"),
