@@ -21,7 +21,7 @@ func main() {
 	}
 	n, e := node.Open(cfg, os.Getenv("XNODE_JOIN"), os.Getenv("XNODE_PIN"))
 	if e != nil {
-		log.Fatal("Нода не запущена. Проверьте XNODE_IP, том, приглашение и состояние сети")
+		log.Fatal("Нода не запущена. Проверьте XNODE_IP, рабочие домены XNODE_SNI, том, приглашение и состояние сети")
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

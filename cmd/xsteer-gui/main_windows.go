@@ -30,12 +30,15 @@ var UpdateKey string
 var Build = "0"
 
 type app struct {
+	servers                                               serverList
+	serverTitle                                           *walk.CustomWidget
+	latencies                                             map[string]time.Duration
 	mw                                                    *walk.MainWindow
 	tray                                                  *walk.NotifyIcon
 	tabs                                                  *walk.TabWidget
 	title, summary, detail, routeState, activity          *walk.Label
 	connect, stopJob                                      *walk.PushButton
-	profiles, nodes, transport, sni                       *walk.ComboBox
+	profiles, transport, sni                              *walk.ComboBox
 	link, root, label, key, routes, host, hash, invitePIN *walk.LineEdit
 	children, kill, auto, login, doh                      *walk.CheckBox
 	scope, running                                        *walk.ComboBox
@@ -108,18 +111,18 @@ func (a *app) window(icon *walk.Icon) error {
 		MinSize: d.Size{Width: 740, Height: 555}, Size: d.Size{Width: 825, Height: 635},
 		Layout: d.VBox{Spacing: 12, Margins: d.Margins{Left: 21, Right: 21, Top: 16, Bottom: 12}},
 		Children: []d.Widget{
-			row(d.Label{AssignTo: &a.title, Text: "xsteer", Font: d.Font{Family: "Segoe UI", PointSize: 21, Bold: true}}, d.HSpacer{},
+			row(d.Label{AssignTo: &a.title, Text: "xsteer", Font: d.Font{Family: "Segoe UI", PointSize: 21, Bold: true}},
+				d.CustomWidget{AssignTo: &a.serverTitle, PaintPixels: a.drawServer, InvalidatesOnResize: true, StretchFactor: 1, MinSize: d.Size{Height: 42}},
 				d.PushButton{AssignTo: &a.connect, Text: "Подключить", MinSize: d.Size{Width: 170, Height: 43}, OnClicked: a.toggle}),
 			d.Label{AssignTo: &a.summary, Text: "Проверяем службу…"},
 			d.TabWidget{AssignTo: &a.tabs, StretchFactor: 1, Pages: []d.TabPage{
 				page("Подключение",
-					head("Сеть и нода"),
+					head("Сеть и сервер"),
 					row(label("Профиль"), d.ComboBox{AssignTo: &a.profiles, StretchFactor: 5}, button("Добавить", func() { a.tabs.SetCurrentIndex(1) }), button("Удалить", a.remove)),
-					row(label("Нода"), d.ComboBox{AssignTo: &a.nodes, StretchFactor: 5}, button("Сравнить", func() { a.tabs.SetCurrentIndex(3) })),
+					row(label("Сервер"), d.ListBox{AssignTo: &a.servers.box, ItemStyler: &a.servers, Model: []string{}, StretchFactor: 5, MinSize: d.Size{Height: 92}}, button("Задержка", a.measureServers)),
 					row(label("Транспорт"), d.ComboBox{AssignTo: &a.transport, Model: []string{"Авто · QUIC, затем TCP", "TCP", "QUIC"}}, label("SNI"), d.ComboBox{AssignTo: &a.sni, StretchFactor: 2}),
 					d.Label{AssignTo: &a.detail, Text: "Добавьте профиль в разделе «Доступ»."},
 					d.Label{AssignTo: &a.routeState, Text: "Замедление и перестроение маршрута — нет данных"},
-					d.VSpacer{},
 					row(d.CheckBox{AssignTo: &a.login, Text: "Открывать xsteer при входе в Windows", OnClicked: a.onLogin}, d.HSpacer{}, button("Снять защиту", a.unlock)),
 					row(d.CheckBox{AssignTo: &a.auto, Text: "Подключать выбранный профиль при запуске", OnClicked: a.onAuto}, d.HSpacer{})),
 				page("Доступ",
@@ -140,7 +143,10 @@ func (a *app) window(icon *walk.Icon) error {
 					output(&a.results),
 					row(button("Проверить все ноды", a.check), d.HSpacer{}, button("Сохранить JSON", func() { a.export(true) }), button("Сохранить текст", func() { a.export(false) }))),
 				page("Журнал", output(&a.log), row(d.HSpacer{}, button("Сохранить журнал", func() { a.saveFile("xsteer.log", []byte(a.log.Text())) }))),
-				page("Обновление", head("Сборка "+Build),
+				page("О программе", head("xsteer · сборка "+Build),
+					d.TextLabel{MinSize: d.Size{Width: 580}, Text: "Флаги Twemoji © Twitter, Inc. и другие авторы, CC BY 4.0. Для Windows флаги преобразованы в PNG из Twemoji Country Flags, country-flag-emoji-polyfill 0.1.10, код © TalkJS, MIT."},
+					d.TextLabel{MinSize: d.Size{Width: 580}, Text: "https://github.com/twitter/twemoji · https://creativecommons.org/licenses/by/4.0/"},
+					head("Обновление"),
 					d.TextLabel{MinSize: d.Size{Width: 580}, Text: "Выберите манифест JSON от издателя xsteer. Подпись, версия и SHA-256 установщика проверяются для обоих способов загрузки."},
 					d.TextLabel{MinSize: d.Size{Width: 580}, Text: updateNotice()},
 					row(button("Через xdown", func() { a.update(true) }), button("Скачать по HTTPS", func() { a.update(false) }), d.HSpacer{}), d.VSpacer{}),
@@ -181,7 +187,7 @@ func main() {
 	a.autostart = a.vault.AutoConnect && len(a.vault.Profiles) > 0
 	a.scope.CurrentIndexChanged().Attach(a.modeChanged)
 	a.profiles.CurrentIndexChanged().Attach(a.selectProfile)
-	a.nodes.CurrentIndexChanged().Attach(a.selectNode)
+	a.servers.box.CurrentIndexChanged().Attach(a.selectNode)
 	a.transport.CurrentIndexChanged().Attach(a.selectNode)
 	a.sni.CurrentIndexChanged().Attach(a.selectNode)
 	a.refresh()
@@ -211,6 +217,7 @@ func main() {
 			}
 		}
 	}()
+	defer a.servers.flags.dispose()
 	a.mw.Run()
 }
 
@@ -255,6 +262,13 @@ func (a *app) display(st desktop.Status, err error) {
 	a.online = err == nil
 	if err == nil {
 		a.state = st
+		if len(st.Directory) > 0 && !bytes.Equal(st.Directory, old.Directory) {
+			if p, ok := a.selected(); ok {
+				if next, e := p.ApplyDirectory(st.Directory); e == nil && a.replace(next) {
+					a.refresh()
+				}
+			}
+		}
 	}
 	word := "Отключено"
 	color := walk.RGB(70, 80, 98)
@@ -266,12 +280,15 @@ func (a *app) display(st desktop.Status, err error) {
 		word = "Служба недоступна"
 		line = err.Error()
 	} else if st.Active {
-		line = st.Endpoint
+		line = st.DisplayName
+		if line == "" {
+			line = st.Endpoint
+		}
 		word = "Подключение…"
 		if st.Connected {
-			word = "Подключено"
+			word = "Подключено ·"
 			color = walk.RGB(23, 123, 93)
-			line += fmt.Sprintf("   ·   %s   ·   %s   ·   MTU %d   ·   ↓ %.2f   ↑ %.2f МиБ", strings.ToUpper(st.Transport), st.Cipher, st.MTU, float64(st.Received)/(1<<20), float64(st.Sent)/(1<<20))
+			line = fmt.Sprintf("%s   ·   %s   ·   MTU %d   ·   ↓ %.2f   ↑ %.2f МиБ", strings.ToUpper(st.Transport), st.Cipher, st.MTU, float64(st.Received)/(1<<20), float64(st.Sent)/(1<<20))
 		} else if st.Error != "" {
 			word = "Сбой туннеля"
 			line = st.Error
@@ -283,6 +300,17 @@ func (a *app) display(st desktop.Status, err error) {
 	}
 	a.title.SetText(word)
 	a.title.SetTextColor(color)
+	a.serverTitle.Invalidate()
+	if st.Connected && err == nil {
+		name := st.DisplayName
+		if name == "" {
+			name = st.Endpoint
+		}
+		a.serverTitle.SetToolTipText(name)
+		word += " " + name
+	} else {
+		a.serverTitle.SetToolTipText("")
+	}
 	a.summary.SetText(line)
 	if st.Path.Slowdown != "" || st.Path.Reroute != "" {
 		a.routeState.SetText("Замедление — " + st.Path.Slowdown + "   ·   Маршрут — " + st.Path.Reroute)
@@ -325,7 +353,7 @@ func (a *app) buttons() {
 	a.profiles.SetEnabled(!active)
 	a.scope.SetEnabled(!active)
 	a.tunnelControls()
-	a.nodes.SetEnabled(ok && !active)
+	a.servers.box.SetEnabled(ok && !active)
 	a.transport.SetEnabled(ok && !active && a.modern)
 	a.sni.SetEnabled(ok && !active && a.sni.CurrentIndex() >= 0)
 	a.stopJob.SetEnabled(a.cancel != nil)

@@ -35,7 +35,7 @@ const (
 	// разумный список исключений; таблица маршрутов — просто срез, платить за запас нечем.
 	AllowedMax = 64
 	// ConfMax — предел файла. Больший отвергается, а не читается частично.
-	ConfMax = 65533
+	ConfMax = (128 << 10) - 5
 	// LinkMax повторяет предел канала из пакета wire; продублирован здесь, чтобы разбор не
 	// зависел от него импортом: conf обязан собираться сам по себе, его читают утилиты.
 	LinkMax = 1500
@@ -574,7 +574,17 @@ func Parse(text []byte, role Role) (*Conf, *Secrets, error) {
 		if pe.Name != "" {
 			pe.Endpoint, pe.EndpointPort = n.Addr.Addr().String(), int(n.Addr.Port())
 			if len(d.SNI) > 0 {
-				if c.TLSName != "@node" || len(c.TLSCA) == 0 || sha256.Sum256(c.TLSCA) != d.CAHash || !slices.Contains(d.SNI, c.SNI) {
+				if c.TLSName != "@node" || len(c.TLSCA) == 0 || sha256.Sum256(c.TLSCA) != d.CAHash {
+					return nil, nil, provider.ErrCert
+				}
+				names := d.WorkingNames(c.Trust.Root)
+				if !slices.Contains(names, c.SNI) {
+					if !slices.Contains(d.SNI, c.SNI) {
+						return nil, nil, provider.ErrCert
+					}
+					c.SNI = names[0]
+				}
+				if !xlink.ValidSNI(names) {
 					return nil, nil, provider.ErrCert
 				}
 				c.TLSName = c.SNI

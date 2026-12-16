@@ -199,10 +199,20 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 	sec := &conf.Secrets{HasPriv: true, Priv: [32]byte(key.Bytes())}
 	defer sec.Wipe()
 	cfg.TokenLabel, cfg.SignedNodes = label, list
+	enrollment := hub
+	var initialIP bool
 	if r[3] == '3' && r[36]&0x20 != 0 {
 		d, err := xlink.Verify(list, cfg.Trust, uint64(time.Now().Unix()))
-		if err != nil || sniIndex >= len(d.SNI) || sha256.Sum256(ca) != d.CAHash {
+		if err != nil || !xlink.ValidSNI(d.SNI) || sniIndex >= len(d.SNI) || sha256.Sum256(ca) != d.CAHash {
 			return nil, ErrAccess
+		}
+		if d.Serial != 0 {
+			m, ok := d.Find(d.Main)
+			if !ok || m.Modes&1 == 0 {
+				return nil, ErrAccess
+			}
+			enrollment = Entry{m.Name, m.Key, m.Addr, m.Modes}
+			initialIP = true
 		}
 		cfg.SNI = d.SNI[sniIndex]
 		cfg.TLSName = cfg.SNI
@@ -212,7 +222,7 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 			cfg.Peers[0].Allowed = []conf.Allowed{{}}
 			cfg.DNS = []string{"1.1.1.1"}
 		}
-	} else if list[3] == '4' {
+	} else if list[3] >= '4' {
 		return nil, ErrAccess
 	}
 	if target.Name != "" && hub.Name == "" {
@@ -242,18 +252,22 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 		profile, err := conf.Render(cfg, sec)
 		return []byte(profile), err
 	}
-	carrier, e := transport.NewClientWithCA(cfg.TLSName, cfg.TLSCAFile, cfg.TLSCA)
+	name := cfg.TLSName
+	if initialIP {
+		name = enrollment.Address.Addr().String()
+	}
+	carrier, e := transport.NewClientWithCA(name, cfg.TLSCAFile, cfg.TLSCA)
 	if e != nil {
 		return nil, ErrAccess
 	}
-	nc, e := carrier.DialTCP(ctx, &net.Dialer{Timeout: 5 * time.Second}, hub.Address.String())
+	nc, e := carrier.DialTCP(ctx, &net.Dialer{Timeout: 5 * time.Second}, enrollment.Address.String())
 	if e != nil {
 		return nil, connectionError(e)
 	}
 	defer nc.Close()
 	stop := context.AfterFunc(ctx, func() { nc.Close() })
 	defer stop()
-	s, e := noise.Connect(nc, sec.Priv, hub.Key, "", cfg.Trust, noise.Channel{Mode: 1, Mask: provider.Link})
+	s, e := noise.Connect(nc, sec.Priv, enrollment.Key, "", cfg.Trust, noise.Channel{Mode: 1, Mask: provider.Link})
 	if e != nil {
 		return nil, ErrAccess
 	}

@@ -86,6 +86,7 @@ func readInner(s *wire.Stream, k *Keys, n uint64) ([]byte, error) {
 
 // Upgrade поглощает оба временных ключа IK даже при отказе. Маска на
 // сервере ограничивает выбор клиента только включёнными обработчиками.
+// Ненулевой Mode на сервере дополнительно требует именно этот режим.
 func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server bool, c *Channel) (*Keys, *Keys, error) {
 	defer tx.Close()
 	defer rx.Close()
@@ -108,7 +109,7 @@ func (hs *HS) Upgrade(s *wire.Stream, tx, rx *Keys, t provider.Trust, server boo
 			return nil, nil, ErrChannel
 		}
 		m := binary.BigEndian.Uint16(offer[2:])
-		if m&c.Mask != m {
+		if m&c.Mask != m || c.Mode != 0 && c.Mode != offer[1] {
 			return nil, nil, ErrChannel
 		}
 		c.Mode, c.Mask = offer[1], m

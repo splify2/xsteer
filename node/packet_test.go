@@ -11,7 +11,9 @@ import (
 	"github.com/splify2/xsteer/bootstrap"
 	"github.com/splify2/xsteer/client"
 	"github.com/splify2/xsteer/conf"
+	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/tun"
+	"github.com/splify2/xsteer/xlink"
 )
 
 // Память заменяет только устройство ОС. Хаб и оба транспорта работают на петле.
@@ -149,4 +151,57 @@ func TestMeshTwoClients(t *testing.T) {
 	}
 	send(first, second, 2, 3)
 	send(second, first, 3, 2)
+}
+
+func TestLiveDirectory(t *testing.T) {
+	cfg := config(t)
+	legacy, _, root := oldVolume(t, cfg)
+	cfg.SNI = "new.test"
+	n, err := Open(cfg, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(t, n)
+	link, err := n.issue(grant(), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := bootstrap.Import(t.Context(), link, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = legacyProfile(t, raw, legacy, cfg.IP)
+	path := t.TempDir() + "/client.conf"
+	if err = os.WriteFile(path, append(raw, []byte("# локальная пометка\n")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, k, err := conf.Load(path, conf.RoleSpoke)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Wipe()
+	if c.SNI != xlink.DefaultSNI(root) || c.TLSName != c.SNI || dial(raw, provider.Link) != nil {
+		t.Fatal("профиль XSN4 не перешёл на временное имя")
+	}
+	checkHello(t, c)
+	ctx, cancel := context.WithCancel(t.Context())
+	d := &testDevice{make(chan []byte, 1), make(chan []byte, 1)}
+	done := make(chan error, 1)
+	go func() {
+		done <- client.Run(ctx, client.Options{Managed: true, NoNetWatch: true, Conns: 1, Devs: []tun.Device{d}, Conf: c, Sec: k, Logf: t.Logf, SaveDirectory: func(b []byte) error { return conf.UpdateDirectoryFile(path, c, k.Priv, b) }})
+	}()
+	defer func() { cancel(); <-done }()
+	wait(t, func() bool { n.mu.Lock(); defer n.mu.Unlock(); return n.pending(&n.data.Network) == 0 })
+	updated, sec, err := conf.Load(path, conf.RoleSpoke)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sec.Wipe()
+	body, _ := os.ReadFile(path)
+	if !bytes.Contains(body, []byte("# локальная пометка")) || sec.Priv != k.Priv || updated.SNI != "new.test" || updated.TLSName != updated.SNI {
+		t.Fatal("не применён каталог")
+	}
+	if _, _, err = updated.WithDirectory(c.SignedNodes, updated.Trust); err == nil {
+		t.Fatal("откат каталога")
+	}
 }

@@ -363,7 +363,7 @@ func render(c *Conf, s *Secrets) (string, error) {
 		}
 		if c.TLSName != "" {
 			name := c.TLSName
-			if c.Peers[0].Name != "" && (name == c.Peers[0].Endpoint || len(c.SignedNodes) > 4 && c.SignedNodes[3] == '4') {
+			if c.Peers[0].Name != "" && (name == c.Peers[0].Endpoint || len(c.SignedNodes) > 4 && c.SignedNodes[3] >= '4') {
 				name = "@node"
 			}
 			fmt.Fprintf(&b, "TLSName = %s\n", name)

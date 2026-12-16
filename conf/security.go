@@ -2,6 +2,7 @@ package conf
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/splify2/xsteer/provider"
+	"github.com/splify2/xsteer/xlink"
 )
 
 // ValidateTLS применяется и к профилям, созданным встраивающим кодом без Parse.
@@ -29,6 +31,12 @@ func (c *Conf) ValidateTLS(role Role) error {
 			return errors.New("внешний TLS и RevokedFile требуют ProviderRoot")
 		}
 		return nil
+	}
+	if role == RoleSpoke && len(c.SignedNodes) > 4 && c.SignedNodes[3] >= '4' {
+		d, err := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+		if err != nil || c.TLSName != c.SNI || !slices.Contains(d.WorkingNames(c.Trust.Root), c.SNI) || sha256.Sum256(c.TLSCA) != d.CAHash {
+			return provider.ErrCert
+		}
 	}
 	if c.TLSMode == "legacy" {
 		if client || hub {

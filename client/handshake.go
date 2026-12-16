@@ -45,7 +45,7 @@ type helloTransport interface {
 func (c *Client) doClientHandshake(hs *noise.HS, t helloTransport, mtuSay, connID int,
 	pq bool) (*handshaken, error) {
 
-	hello, err := hs.ClientHello(c.opt.Sec.Priv, c.hub.pub, c.opt.Conf.SNI, mtuSay, connID,
+	hello, err := hs.ClientHello(c.opt.Sec.Priv, c.hub.pub, c.currentCatalog().cfg.SNI, mtuSay, connID,
 		c.opt.AESPreferred, pq, nil)
 	if err != nil {
 		return nil, fmt.Errorf("рукопожатие не собралось: %w", err)

@@ -7,34 +7,38 @@ import (
 	"strings"
 )
 
-// Load открывает файл, проверяет ПРАВА, читает и разбирает. Только эта функция обращается к
-// операционной системе — поэтому её и не проверяет тест в памяти.
+// Load проверяет права доступа и разбирает содержимое файла профиля.
 func Load(path string, role Role) (*Conf, *Secrets, error) {
+	text, err := readProfile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(text)
+	return Parse(text, role)
+}
+
+func readProfile(path string) ([]byte, error) {
 	// Lstat, а не Stat: символьная ссылка отвергается до открытия. Нацеленная на файл с
 	// чужими секретами, она положила бы его содержимое в текст ошибки разбора, то есть в
 	// журнал и в вывод диагностики.
 	st, err := os.Lstat(path)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if st.Mode()&os.ModeSymlink != 0 {
-		return nil, nil, fmt.Errorf("%s: символьная ссылка — читать конфигурацию по ссылке "+
+		return nil, fmt.Errorf("%s: символьная ссылка — читать конфигурацию по ссылке "+
 			"небезопасно: её цель может смениться между проверкой и чтением", path)
 	}
 	if !st.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("%s: не обычный файл", path)
+		return nil, fmt.Errorf("%s: не обычный файл", path)
 	}
 	if st.Size() > ConfMax {
-		return nil, nil, fmt.Errorf("%s: больше %d КиБ", path, ConfMax/1024)
+		return nil, fmt.Errorf("%s: больше %d КиБ", path, ConfMax/1024)
 	}
 	if err := checkPerm(path, st); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	text, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	return Parse(text, role)
+	return os.ReadFile(path)
 }
 
 // LoadAny принимает то, что дал человек: путь к файлу, ссылку xs:// или «-» (читать со

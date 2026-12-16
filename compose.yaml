@@ -4,6 +4,7 @@ services:
     build: .
     environment:
       XNODE_IP: ${XNODE_IP:?Укажите публичный IPv4}
+      XNODE_SNI: ${XNODE_SNI:-}
       XNODE_POOL: ${XNODE_POOL:-}
       XNODE_RESOLVER: ${XNODE_RESOLVER:-0}
       XNODE_EGRESS: ${XNODE_EGRESS:-}

@@ -416,7 +416,10 @@ func cmdUp(args []string) error {
 	// защиты нет вовсе, — а гарантия того, что ключ не останется в куче после остановки.
 	defer s.Wipe()
 	opt.Conf, opt.Sec = c, s
-	if runtime.GOOS == "linux" && opt.Routes && len(c.SignedNodes) > 4 && c.SignedNodes[3] == '4' {
+	if len(c.SignedNodes) > 0 && path != "-" && !conf.IsLink(path) {
+		opt.SaveDirectory = func(raw []byte) error { return conf.UpdateDirectoryFile(path, c, s.Priv, raw) }
+	}
+	if runtime.GOOS == "linux" && opt.Routes && len(c.SignedNodes) > 4 && c.SignedNodes[3] >= '4' {
 		for _, a := range c.Peers[0].Allowed {
 			if a.Plen == 0 {
 				opt.KillSwitch = true
