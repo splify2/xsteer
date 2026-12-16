@@ -4,46 +4,22 @@
 имени пользователя. Служба LocalSystem управляет одним туннелем на машине.
 Сетевые проверки и регистрация работают и без установки драйвера.
 
-## Сборка и установка
+## Установка
 
-На Linux нужны Go 1.25 или новее, NSIS с Unicode, nsExec и поддержкой
-`IsNativeARM64` (проверено на NSIS 3.09), Python 3, curl и sha256sum.
-Для запуска окна нужен [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download).
-Если его нет, приложение предложит открыть страницу установки Evergreen Runtime.
-Сборка обходится без CGO, Node.js и установленного WebView2.
-Для тестов с детектором гонок на Linux нужен системный компилятор C.
+Скачайте файл для архитектуры Windows из [релиза xsteer 2.0.0](https://github.com/splify2/xsteer/releases/tag/v2.0.0) и `SHA256SUMS`. В релизе 2.0.0 установщики без подписи Authenticode. Сравните SHA-256 файла с соответствующей строкой из `SHA256SUMS`.
 
-```sh
-go test -race ./...
-go vet ./...
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
-CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build ./...
-./packaging/windows/build.sh
-(cd dist && sha256sum -c windows.sha256)
+| Windows | Установщик |
+|---|---|
+| x64 | `xsteer-windows-amd64-setup.exe` |
+| ARM64 | `xsteer-windows-arm64-setup.exe` |
+
+В PowerShell для x64 выполните
+
+```powershell
+Get-FileHash .\xsteer-windows-amd64-setup.exe -Algorithm SHA256
 ```
 
-Манифест и значок для обеих архитектур уже в репозитории. После их
-изменения выполните в Windows `go generate ./cmd/xsteer-gui`.
-Go встраивает каталог `cmd/xsteer-gui/ui` через embed. Обработчик
-WebResourceRequested отдаёт страницу, стили, скрипты и шрифты
-с виртуального хоста `https://xsteer.invalid/` без локального сервера.
-Флаги берутся из [Twemoji Country Flags](../cmd/xsteer-gui/ui/fonts/LICENSE.md)
-© Twitter, Inc. и другие авторы, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-
-Скрипт загружает архив Wintun 0.14.1 и сверяет закреплённый SHA-256.
-Для сборки с уже скачанным архивом задайте `WINTUN_ZIP=/путь/wintun.zip`.
-Для x64 скрипт также проверяет ZIP WinDivert 2.2.2-A и отдельно три
-файла внутри. Готовый ZIP можно задать переменной `WINDIVERT_ZIP`.
-Хеш ZIP закреплён по совпавшим загрузкам с [сайта автора](https://reqrypt.org/windivert.html)
-и из [релиза GitHub](https://github.com/basil00/WinDivert/releases/tag/v2.2.2).
-Отдельной суммы в поле `digest` этого релиза нет.
-Обычный архив из старой схемы выпуска без службы для этого интерфейса
-не подходит. Используйте установщик для архитектуры самой Windows.
-
-| Машина | Установщик |
-|---|---|
-| x64 | `dist/xsteer-windows-amd64-setup.exe` |
-| ARM64 | `dist/xsteer-windows-arm64-setup.exe` |
+Для окна нужен [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download). Без него приложение предложит открыть страницу установки Evergreen Runtime.
 
 Закройте старое окно через трей. Запустите установщик, подтвердите UAC.
 В `%ProgramFiles%\xsteer` устанавливаются окно, служба, CLI, DLL Wintun
@@ -366,6 +342,37 @@ xdown для профиля провайдера. Если в старом хр�
 `%LOCALAPPDATA%\xsteer\updates`. После подтверждения окно заново сверяет
 хеш, запускает установщик с запросом UAC и закрывается.
 
+## Сборка на Linux
+
+На Linux нужны Go 1.25 или новее, NSIS с Unicode, nsExec и поддержкой
+`IsNativeARM64` (проверено на NSIS 3.09), Python 3, curl и sha256sum.
+Сборка обходится без CGO, Node.js и установленного WebView2.
+Для тестов с детектором гонок на Linux нужен системный компилятор C.
+
+```sh
+go test -race ./...
+go vet ./...
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
+CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build ./...
+./packaging/windows/build.sh
+(cd dist && sha256sum -c windows.sha256)
+```
+
+Манифест и значок для обеих архитектур уже в репозитории. После их
+изменения выполните в Windows `go generate ./cmd/xsteer-gui`.
+Go встраивает каталог `cmd/xsteer-gui/ui` через embed. Обработчик
+WebResourceRequested отдаёт страницу, стили, скрипты и шрифты
+с виртуального хоста `https://xsteer.invalid/` без локального сервера.
+Флаги берутся из [Twemoji Country Flags](../cmd/xsteer-gui/ui/fonts/LICENSE.md)
+© Twitter, Inc. и другие авторы, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+Скрипт загружает архив Wintun 0.14.1 и сверяет закреплённый SHA-256.
+Для сборки с уже скачанным архивом задайте `WINTUN_ZIP=/путь/wintun.zip`.
+Для x64 скрипт также проверяет ZIP WinDivert 2.2.2-A и отдельно три
+файла внутри. Готовый ZIP можно задать переменной `WINDIVERT_ZIP`.
+Хеш ZIP закреплён по совпавшим загрузкам с [сайта автора](https://reqrypt.org/windivert.html)
+и из [релиза GitHub](https://github.com/basil00/WinDivert/releases/tag/v2.2.2).
+Отдельной суммы в поле `digest` этого релиза нет.
 ## Стенд Linux
 
 Для получения тестовых сообщений моста выполните команду из корня проекта.
