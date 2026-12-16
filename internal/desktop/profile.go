@@ -46,6 +46,8 @@ type Profile struct {
 	Config          string // Содержит секрет. Только для DPAPI и канала к службе.
 	Nodes           []Node
 	Selected        int
+	AutoNode        bool   `json:",omitempty"`
+	PreferredKey    string `json:",omitempty"`
 	Policy          Policy
 	AwaitingAddress bool
 }
@@ -226,6 +228,9 @@ func ImportWithPIN(ctx context.Context, raw, root, password string, httpClient *
 	switch {
 	case strings.HasPrefix(raw, invite.Prefix):
 		body, e := xbootstrap.Import(ctx, raw, password, nil)
+		if password != "" && errors.Is(e, invite.ErrLink) {
+			return p, ErrPIN
+		}
 		if e != nil && !errors.Is(e, service.Pending) {
 			return p, e
 		}
@@ -339,7 +344,8 @@ func ImportWithPIN(ctx context.Context, raw, root, password string, httpClient *
 	if len(p.Name) > 253 || strings.ContainsAny(p.Name, "\r\n\x00") {
 		return Profile{}, errProfile
 	}
-	if !p.AwaitingAddress {
+	p.AutoNode, p.PreferredKey = true, p.Nodes[p.Selected].Key
+	if !p.AwaitingAddress || strings.HasPrefix(raw, invite.Prefix) {
 		p.Policy = DefaultPolicy(c)
 	}
 	return p.save(c, s)
@@ -439,5 +445,29 @@ func (p Profile) SetSNI(name string) (Profile, error) {
 		return p, errProfile
 	}
 	c.TLSName, c.SNI = name, name
+	return p.save(c, s)
+}
+
+func (p Profile) UpdateCredentials(u conf.Credentials) (Profile, error) {
+	c, s, e := p.Open()
+	if e != nil {
+		return p, e
+	}
+	defer s.Wipe()
+	c, e = c.WithCredentials(u, s.Priv)
+	if e != nil {
+		return p, e
+	}
+	d, e := xlink.Verify(c.SignedNodes, c.Trust, uint64(time.Now().Unix()))
+	if e != nil {
+		return p, e
+	}
+	p.Nodes = nil
+	for i, n := range d.Nodes {
+		p.Nodes = append(p.Nodes, Node{n.Name, conf.KeyEncodeURL(n.Key)})
+		if n.Key == c.Peers[0].Pub {
+			p.Selected = i
+		}
+	}
 	return p.save(c, s)
 }

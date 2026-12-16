@@ -52,20 +52,28 @@ func (c Config) address(port int) netip.AddrPort {
 }
 
 type Member struct {
-	ServerName     string
-	IPv4           [4]byte
-	IPv6           [16]byte
-	HasTunnel      bool
-	Name           string
-	Tunnel         [4]byte
-	ID             string
-	Key, Issuer    Key
-	TLSPublic      Key
-	TLSCert        []byte
-	Parent         []byte
-	Address, Panel netip.AddrPort
+	Bridge             []byte
+	Port               uint16
+	Disabled           bool
+	Load               byte
+	LinkKbps, Override uint32
+	ServerName         string
+	IPv4               [4]byte
+	IPv6               [16]byte
+	HasTunnel          bool
+	Name               string
+	Tunnel             [4]byte
+	ID                 string
+	Key, Issuer        Key
+	TLSPublic          Key
+	TLSCert            []byte
+	Parent             []byte
+	Address, Panel     netip.AddrPort
 }
 type Metrics struct {
+	LinkKbps                                         uint32
+	Probed                                           int64
+	Connections                                      int
 	Seen, Measured                                   int64
 	Load, SyncRTT, RTT, Rate, Loss, Slow, Confidence int
 }
@@ -102,6 +110,10 @@ type Event struct {
 	Source        []byte
 }
 type Network struct {
+	Previous      Key
+	Cross         []byte
+	RootUntil     uint64
+	Roster        []byte
 	SNI           []string
 	Pool          netip.Prefix
 	index         index
@@ -124,6 +136,9 @@ type local struct {
 	Network                         Network
 }
 type Node struct {
+	crl      []byte
+	pruneAt  uint64
+	renewAt  int64
 	routes   routing
 	traffic  map[string]usage
 	leaves   atomic.Pointer[serverLeaves]
@@ -178,12 +193,34 @@ func (s *Network) sign(k Key) error {
 	if verifyKey(k) != s.Root {
 		return denied
 	}
-	d := xlink.Directory{SNI: s.SNI, Pool: s.Pool, CAHash: sha256.Sum256(s.TLSCA), Start: uint64(now() - 60), End: uint64(time.Now().AddDate(1, 0, 0).Unix())}
+	start := uint64(now() - 60)
+	end := start + uint64(provider.DirectoryTTL/time.Second)
+	if s.RootUntil != 0 {
+		end = min(end, s.RootUntil)
+	}
+	if end <= uint64(now()) {
+		return denied
+	}
+	d := xlink.Directory{SNI: s.SNI, Pool: s.Pool, CAHash: sha256.Sum256(s.TLSCA), Start: start, End: end}
 	for _, m := range s.Members {
 		if !s.checkName(m) {
 			return denied
 		}
-		d.Nodes = append(d.Nodes, xlink.Node{Key: m.Key, Addr: m.Address, Modes: 3, Name: m.Name, Tunnel: m.Tunnel, IPv4: m.IPv4, IPv6: m.IPv6})
+		d.Nodes = append(d.Nodes, m.public())
+	}
+	s.Roster = nil
+	if slices.ContainsFunc(s.Members, func(m Member) bool { return m.Disabled }) {
+		b, e := d.Sign(signing(k))
+		if e != nil {
+			return e
+		}
+		s.Roster = b
+		d.Nodes = nil
+		for _, m := range s.Members {
+			if !m.Disabled {
+				d.Nodes = append(d.Nodes, m.public())
+			}
+		}
 	}
 	b, e := d.Sign(signing(k))
 	if e != nil {
@@ -199,6 +236,25 @@ func (s *Network) validateSnapshot(local bool) error {
 	}
 	d, e := xlink.Verify(s.Signed, provider.Trust{Root: s.Root}, uint64(now()))
 	list := d.Nodes
+	if len(s.Roster) > 0 {
+		roster, err := xlink.Verify(s.Roster, provider.Trust{Root: s.Root}, uint64(now()))
+		if err != nil || roster.Start != d.Start || roster.End != d.End || roster.CAHash != d.CAHash || roster.Pool != d.Pool || !slices.Equal(roster.SNI, d.SNI) {
+			return denied
+		}
+		list = roster.Nodes
+	}
+	j := 0
+	for _, m := range s.Members {
+		if !m.Disabled {
+			if j >= len(d.Nodes) || m.public() != d.Nodes[j] {
+				return denied
+			}
+			j++
+		}
+	}
+	if j != len(d.Nodes) {
+		return denied
+	}
 	if e != nil || !xlink.ValidSNI(s.SNI) || !slices.Equal(s.SNI, d.SNI) || d.Pool != s.Pool || d.CAHash != sha256.Sum256(s.TLSCA) || len(list) != len(s.Members) || s.member(s.Manager) == nil || s.member(s.Main) == nil {
 		return denied
 	}
@@ -211,7 +267,7 @@ func (s *Network) validateSnapshot(local bool) error {
 	for i, v := range list {
 		m := s.Members[i]
 		ca, err := (provider.Trust{Root: s.Root}).VerifyIssuer(m.Parent, uint64(now()))
-		if err != nil || ca.Key != m.Issuer || ca.Name != s.Domain || !s.checkName(m) || v.Name != m.Name || v.Tunnel != m.Tunnel || v.IPv4 != m.IPv4 || v.IPv6 != m.IPv6 || m.verifyTLS(roots, s.SNI, local) != nil || v.Key != m.Key || v.Addr != m.Address || m.ID != id(v.Key) {
+		if err != nil || !s.checkBridge(m) || ca.Key != m.Issuer || ca.Name != s.Domain || !s.checkName(m) || v.Name != m.Name || v.Tunnel != m.Tunnel || v.IPv4 != m.IPv4 || v.IPv6 != m.IPv6 || m.verifyTLS(roots, s.SNI, local) != nil || v.Key != m.Key || v != m.public() || m.ID != id(v.Key) {
 			return denied
 		}
 	}
@@ -220,7 +276,10 @@ func (s *Network) validateSnapshot(local bool) error {
 func (n *Node) root() (k Key, e error) {
 	b, e := os.ReadFile(n.path("root.key"))
 	if e != nil || len(b) != 32 || verifyKey(Key(b)) != n.data.Network.Root {
-		return k, denied
+		b, e = os.ReadFile(n.path("root.next"))
+		if e != nil || len(b) != 32 || verifyKey(Key(b)) != n.data.Network.Root {
+			return k, denied
+		}
 	}
 	return Key(b), nil
 }
@@ -249,7 +308,7 @@ func (s *Network) reserved(k Key) bool {
 	_, ok := s.index.devices[id(k)]
 	return ok
 }
-func (s *Network) add(m Member, k Key) error {
+func (s *Network) add(m Member, k Key, signer ...ed25519.PrivateKey) error {
 	if !m.Address.Addr().Is4() || m.Panel.Addr() != m.Address.Addr() || m.Panel.Port() == 0 || len(s.Members) >= xlink.MaxNodes || m.ID != id(m.Key) || s.member(m.ID) != nil || s.reserved(m.Key) || s.reserved(m.Issuer) || m.Key == m.Issuer {
 		return denied
 	}
@@ -271,7 +330,7 @@ func (s *Network) add(m Member, k Key) error {
 	if e != nil {
 		return e
 	}
-	if e = s.issueTLS(k, &m); e != nil {
+	if e = s.issueTLS(k, &m, signer...); e != nil {
 		return e
 	}
 	s.Members = append(s.Members, m)
@@ -297,11 +356,13 @@ func (n *Node) save(s Network) error {
 	}
 	if e == nil {
 		n.data = d
+		n.promoteKey()
 		if leaves != nil {
 			n.leaves.Store(leaves)
 		}
 		n.packed = nil
 		n.cached = provider.Trust{}
+		n.crl = nil
 	}
 	return e
 }
@@ -406,7 +467,7 @@ func Open(c Config, join, pin string) (*Node, error) {
 			if c.Domain == "" {
 				c.Domain = "local"
 			}
-			s = Network{SNI: []string{c.IP}, Pool: netip.MustParsePrefix("10.77.0.0/16"), Domain: c.Domain, Revision: 1, Root: verifyKey(k), Manager: n.id, Main: n.id, AuditKey: random()}
+			s = Network{RootUntil: provider.RootEnd(time.Now()), SNI: []string{c.IP}, Pool: netip.MustParsePrefix("10.77.0.0/16"), Domain: c.Domain, Revision: 1, Root: verifyKey(k), Manager: n.id, Main: n.id, AuditKey: random()}
 			if c.Pool != "" {
 				s.Pool = netip.MustParsePrefix(c.Pool)
 			}
@@ -498,6 +559,11 @@ func Open(c Config, join, pin string) (*Node, error) {
 		return nil, err
 	}
 	n.leaves.Store(set)
+	if s.RootUntil == 0 && s.Main == n.id && s.Manager == n.id {
+		s.RootUntil = provider.RootEnd(time.Now())
+		s.Revision++
+		upgrade = true
+	}
 	if upgrade {
 		if e = n.save(*s); e != nil {
 			return nil, e
@@ -581,13 +647,8 @@ func (n *Node) approve(s *Network, d *Device) error {
 	if t == nil || t.Until <= now() || t.Revoked || d.Revoked || len(d.Chain) > 0 {
 		return denied
 	}
-	role := byte(provider.Device)
-	if t.Role == "admin" {
-		role = provider.Admin
-	}
-	chain, e := (provider.Cert{Role: role, Key: d.Key, Rights: t.Rights, Start: uint64(now() - 300), End: uint64(t.Until)}).Issue(signing(n.data.Issuer), s.member(n.id).Parent)
+	e := n.renewDevice(s, d, t)
 	if e == nil {
-		d.Chain = chain
 		d.Egress = t.Full
 	}
 	return e
@@ -632,7 +693,11 @@ func (n *Node) register(raw, key Key, source string) ([]byte, error) {
 				s.Devices[slot] = d
 			}
 		}
-		for i, m := range s.Members {
+		i := 0
+		for _, m := range s.Members {
+			if m.Disabled {
+				continue
+			}
 			if s.allows(t, m.ID) && (m.ID == n.id || now()-n.stats[m.ID].Seen < 12) {
 				out = append([]byte("XSB3"), s.Root[:]...)
 				out = append(out, flags|0x60, byte(len(t.Label)))
@@ -643,11 +708,15 @@ func (n *Node) register(raw, key Key, source string) ([]byte, error) {
 				out = append(out, s.Signed...)
 				return nil
 			}
+			i++
 		}
 		return denied
 	})
 	return out, e
 }
-func issueParent(k, issuer Key, domain string) ([]byte, error) {
-	return (provider.Cert{Name: domain, Role: provider.Intermediate, Rights: 31, Key: issuer, Start: uint64(now() - 300), End: uint64(time.Now().AddDate(2, 0, 0).Unix())}).Sign(signing(k))
+func issueParent(k, issuer Key, domain string, until uint64) ([]byte, error) {
+	if until == 0 {
+		until = ^uint64(0)
+	}
+	return (provider.Cert{Name: domain, Role: provider.Intermediate, Rights: 31, Key: issuer, Start: uint64(now() - 300), End: min(until, uint64(time.Now().Add(provider.IssuerTTL).Unix()))}).Sign(signing(k))
 }

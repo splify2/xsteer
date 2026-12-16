@@ -32,11 +32,20 @@ func tunnelIssuer(root Key) (ed25519.PrivateKey, error) {
 	return ed25519.NewKeyFromSeed(seed), nil
 }
 
-func (s *Network) issueTLS(root Key, m *Member) error {
+func (s *Network) issueTLS(root Key, m *Member, signer ...ed25519.PrivateKey) error {
 	if m.TLSPublic == (Key{}) || verifyKey(root) != s.Root || !xlink.ValidSNI(s.SNI) {
 		return denied
 	}
-	key, err := tunnelIssuer(root)
+	var key ed25519.PrivateKey
+	var err error
+	if s.Previous != (Key{}) {
+		if len(signer) == 0 || len(signer[0]) != ed25519.PrivateKeySize {
+			return denied
+		}
+		key = slices.Clone(signer[0])
+	} else {
+		key, err = tunnelIssuer(root)
+	}
 	if err != nil {
 		return err
 	}
@@ -185,13 +194,13 @@ func (n *Node) certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error)
 	}
 	return nil, denied
 }
-func (s *Network) reissue(k Key, names []string) error {
+func (s *Network) reissue(k Key, names []string, signer ...ed25519.PrivateKey) error {
 	if !xlink.ValidSNI(names) {
 		return denied
 	}
 	s.SNI = names
 	for i := range s.Members {
-		if err := s.issueTLS(k, &s.Members[i]); err != nil {
+		if err := s.issueTLS(k, &s.Members[i], signer...); err != nil {
 			return err
 		}
 	}
@@ -209,6 +218,7 @@ func (s *Network) selectDefaults(names []string) {
 // Управляющая нода получает только открытые сертификаты и каталог.
 // Главная использует уже проверенные ключи участников своего снимка.
 type tlsUpdate struct {
+	Roster []byte
 	Certs  [][]byte
 	Signed []byte
 }
@@ -225,10 +235,10 @@ func (n *Node) signTLSRequest(s Network, msg []byte) []byte {
 		return nil
 	}
 	s = s.clone()
-	if s.reissue(k, names) != nil {
+	if s.reissue(k, names, n.tlsSigner()) != nil {
 		return nil
 	}
-	out := tlsUpdate{Signed: s.Signed}
+	out := tlsUpdate{Signed: s.Signed, Roster: s.Roster}
 	for _, m := range s.Members {
 		out.Certs = append(out.Certs, m.TLSCert)
 	}
@@ -244,7 +254,7 @@ func (n *Node) refreshTLS(s *Network, names []string) error {
 		if err != nil {
 			return err
 		}
-		return s.reissue(k, names)
+		return s.reissue(k, names, n.tlsSigner())
 	}
 	msg, _ := json.Marshal(names)
 	b, err := meshRPC(*s.member(s.Main), s.TLSCA, n.data.Private, n.trust(s), signTLS, msg)
@@ -252,7 +262,7 @@ func (n *Node) refreshTLS(s *Network, names []string) error {
 	if err != nil || json.Unmarshal(b, &update) != nil || len(update.Certs) != len(s.Members) {
 		return denied
 	}
-	s.SNI, s.Signed = names, update.Signed
+	s.SNI, s.Signed, s.Roster = names, update.Signed, update.Roster
 	for i, der := range update.Certs {
 		s.Members[i].TLSCert = der
 		s.Members[i].ServerName = names[0]

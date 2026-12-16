@@ -11,7 +11,6 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
-	"github.com/splify2/xsteer/xlink"
 	"io"
 	"net"
 	"net/http"
@@ -26,9 +25,11 @@ import (
 	"github.com/splify2/xsteer/provider"
 	"github.com/splify2/xsteer/service"
 	"github.com/splify2/xsteer/transport"
+	"github.com/splify2/xsteer/xlink"
 )
 
 var (
+	ErrClock       = errors.New("срок действия подписанного списка нод ещё не начался")
 	ErrAccess      = errors.New("нода не подтвердила параметры сети")
 	ErrCertificate = errors.New("не удалось проверить сертификат ноды")
 	ErrToken       = errors.New("приглашение недействительно, израсходовано или отозвано")
@@ -53,8 +54,18 @@ type Entry struct {
 }
 
 func Verify(root [32]byte, b []byte, now uint64) ([]Entry, error) {
-	d, e := xlink.Verify(b, provider.Trust{Root: root}, now)
+	trust := provider.Trust{Root: root}
+	d, e := xlink.Verify(b, trust, now)
 	if e != nil {
+		// Время начала XSN учитываем только для сообщения об отказе
+		// и только если подпись и все поля списка корректны.
+		if len(b) >= 12 {
+			if start := be.Uint64(b[4:]); start > now {
+				if _, err := xlink.Verify(b, trust, start); err == nil {
+					return nil, ErrClock
+				}
+			}
+		}
 		return nil, ErrAccess
 	}
 	var out []Entry
@@ -186,8 +197,10 @@ func Import(ctx context.Context, link, pin string, roots *x509.CertPool) ([]byte
 		ca, list = list[2:2+size], list[2+size:]
 	}
 	nodes, e := Verify(target.Root, list, uint64(time.Now().Unix()))
-
-	if e != nil || int(index) >= len(nodes) {
+	if e != nil {
+		return nil, e
+	}
+	if int(index) >= len(nodes) {
 		return nil, ErrAccess
 	}
 	hub := nodes[index]

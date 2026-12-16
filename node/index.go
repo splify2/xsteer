@@ -144,7 +144,10 @@ func (s *Network) provision(k Key, m *Member) error {
 		return denied
 	}
 	var err error
-	m.Parent, err = issueParent(k, m.Issuer, s.Domain)
+	m.Parent, err = issueParent(k, m.Issuer, s.Domain, s.RootUntil)
+	if err == nil && s.cross() != nil {
+		m.Bridge, err = (provider.Cert{Name: s.Domain, Key: m.Issuer, Role: provider.Intermediate, Rights: 31, Start: be.Uint64(s.Cross[8:]), End: be.Uint64(s.Cross[16:])}).Sign(signing(k))
+	}
 	return err
 }
 func (s *Network) assignDomain(k Key, d string) error {

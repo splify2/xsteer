@@ -344,6 +344,15 @@ func (t *Tunnel) start(makeDev func(mtu int) (tun.Device, error), conns int) err
 	t.dev, t.cancel, t.done, t.runErr = dev, cancel, done, nil
 
 	opt := client.Options{
+		Credentials: func(u conf.Credentials) error {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			next, e := t.cfg.WithCredentials(u, t.sec.Priv)
+			if e == nil {
+				t.cfg = next
+			}
+			return e
+		},
 		Conf: t.cfg,
 		Sec:  t.sec,
 		// Устройство отдаётся готовым: своего открыть на iOS нельзя, /dev/net/tun там нет.

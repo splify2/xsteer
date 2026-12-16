@@ -197,7 +197,7 @@ func (v *Result) dns(ctx context.Context, p Profile, host string) error {
 	return nil
 }
 
-func objectID(s string) ([32]byte, error) {
+func ObjectID(s string) ([32]byte, error) {
 	b, e := hex.DecodeString(strings.TrimSpace(s))
 	if e != nil || len(b) != 32 {
 		return [32]byte{}, errors.New("укажите SHA-256 объекта из 64 знаков")
@@ -206,7 +206,7 @@ func objectID(s string) ([32]byte, error) {
 }
 
 func (v *Result) download(ctx context.Context, p Profile, hash string) error {
-	id, e := objectID(hash)
+	id, e := ObjectID(hash)
 	if e != nil {
 		return e
 	}

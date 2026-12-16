@@ -25,11 +25,13 @@ type Command struct {
 }
 
 type PathState struct {
+	RTTUS    uint32 `json:",omitempty"`
 	Slowdown string
 	Reroute  string
 }
 
 type Status struct {
+	Credentials                        *conf.Credentials `json:",omitempty"`
 	Active, Connected, Stopping        bool
 	Endpoint, Transport, Cipher, Error string
 	Path                               PathState
@@ -94,6 +96,7 @@ func (c *Controller) Snapshot() Status {
 		st.MTU, st.Sent, st.Received = live.MTU, live.TXBytes, live.RXBytes
 		if len(live.Paths) > 0 {
 			r := live.Paths[0].Local
+			st.Path.RTTUS = r.RTT
 			switch r.Class {
 			case xlink.Plateau:
 				st.Path.Slowdown = fmt.Sprintf("полка %.1f Мбит/с (%d%%)", float64(r.Shelf)/1000, r.Confidence)
@@ -234,6 +237,12 @@ func (c *Controller) runClient(ctx context.Context, cfg *conf.Conf, sec *conf.Se
 		streamState = d.StreamState
 	}
 	return client.Run(ctx, client.Options{
+		Credentials: func(u conf.Credentials) error {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.status.Credentials = &u
+			return nil
+		},
 		StreamState: streamState,
 		Conf:        cfg, Sec: sec, Stream: true, Managed: true, GuardDefault: full, KeepDefaultRoute: kill, FixedEndpoint: true,
 		Conns: 1, Devs: []tun.Device{dev}, ExternalDeviceOwner: true, AESPreferred: true,

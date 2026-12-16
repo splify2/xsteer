@@ -37,3 +37,24 @@ func TestIssuerBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestRootLifetime(t *testing.T) {
+	dir := t.TempDir()
+	first, second := dir+"/old", dir+"/new"
+	if err := cmdCA([]string{"init", first, "example"}); err != nil {
+		t.Fatal(err)
+	}
+	_, name, end, err := readCA(first)
+	if err != nil || name != "example" || end+2 < provider.RootEnd(time.Now()) {
+		t.Fatal(name, end, err)
+	}
+	if err = cmdCA([]string{"rotate-root", first, second}); err != nil {
+		t.Fatal(err)
+	}
+	if err = cmdCA([]string{"hub", second, conf.KeyEncode([32]byte{1}), "31", "aa.example.xst"}); err != nil {
+		t.Fatal(err)
+	}
+	if cmdCA([]string{"rotate-root", first, second}) == nil {
+		t.Fatal("перезапись ключа")
+	}
+}

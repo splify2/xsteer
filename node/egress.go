@@ -59,19 +59,6 @@ func capable() bool {
 
 var legacyPool = netip.MustParsePrefix("10.76.0.0/15")
 
-func systemResolver(config string) *net.UDPAddr {
-	for line := range strings.SplitSeq(config, "\n") {
-		f := strings.Fields(line)
-		if len(f) < 2 || f[0] != "nameserver" {
-			continue
-		}
-		if ip, err := netip.ParseAddr(f[1]); err == nil && ip.Is4() && !ip.IsUnspecified() && !ip.IsMulticast() {
-			return &net.UDPAddr{IP: ip.AsSlice(), Port: 53}
-		}
-	}
-	return nil
-}
-
 func (s *Network) capacity() int {
 	if !s.Pool.Addr().Is4() || s.Pool.Bits() < 8 || s.Pool.Bits() > 29 {
 		return 0

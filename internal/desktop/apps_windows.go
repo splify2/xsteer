@@ -100,7 +100,7 @@ func (g *appGuard) watch(ctx context.Context, fail func(error)) {
 
 func runApps(ctx context.Context, c *Controller, p Profile, cfg *conf.Conf, sec *conf.Secrets, dev tun.Device, luid uint64, exe string, ep netip.AddrPort) error {
 	if runtime.GOARCH != "amd64" {
-		return errors.New("для ARM64 нет подписанного WinDivert 2.2.2. Выберите SOCKS5 в разделе «Туннель»")
+		return errors.New("для ARM64 нет подписанного WinDivert 2.2.2. Выберите SOCKS5 в разделе «Дополнительно»")
 	}
 	system, err := windows.GetSystemDirectory()
 	if err != nil {
@@ -136,7 +136,7 @@ func runApps(ctx context.Context, c *Controller, p Profile, cfg *conf.Conf, sec 
 		BlockDoH: policy.BlockDoH, Query: resolver.query, Guard: g.refresh, Fail: cancel,
 	})
 	if err != nil {
-		return fmt.Errorf("WinDivert недоступен. Выберите SOCKS5 в разделе «Туннель». Причина — %w", err)
+		return fmt.Errorf("WinDivert недоступен. Выберите SOCKS5 в разделе «Дополнительно». Причина — %w", err)
 	}
 	defer resolver.close()
 	closeTraffic = sync.OnceFunc(closeTraffic)

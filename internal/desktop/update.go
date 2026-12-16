@@ -38,7 +38,7 @@ func ParsePackage(data []byte, pin string, current uint64) (Package, error) {
 	if len(data) > 8192 || json.Unmarshal(data, &m) != nil || m.Arch != runtime.GOARCH || m.Build <= current || strings.ContainsAny(m.URL, "\r\n") {
 		return m, errors.New("проверьте версию и архитектуру пакета")
 	}
-	if _, e = objectID(m.SHA256); e != nil {
+	if _, e = ObjectID(m.SHA256); e != nil {
 		return m, e
 	}
 	sig, e := base64.StdEncoding.DecodeString(m.Signature)
@@ -51,7 +51,7 @@ func ParsePackage(data []byte, pin string, current uint64) (Package, error) {
 func (m Package) Verify(r io.Reader) error {
 	h := sha256.New()
 	n, e := io.Copy(h, io.LimitReader(r, service.Limit+1))
-	id, err := objectID(m.SHA256)
+	id, err := ObjectID(m.SHA256)
 	if e != nil || err != nil || n < 1 || n > service.Limit || id != [32]byte(h.Sum(nil)) {
 		return errors.New("пакет повреждён или превышает ограничение размера")
 	}
@@ -65,7 +65,7 @@ func (p Profile) FetchUpdate(ctx context.Context, data []byte, pin string, curre
 	if e != nil {
 		return "", e
 	}
-	id, _ := objectID(m.SHA256)
+	id, _ := ObjectID(m.SHA256)
 	if e = os.MkdirAll(dir, 0700); e != nil {
 		return "", e
 	}
