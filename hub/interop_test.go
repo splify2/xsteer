@@ -447,3 +447,97 @@ func TestInterop(t *testing.T) {
 		}
 	}
 }
+
+// Настоящий C-хаб без внешнего резолвера. Оба транспорта используют один
+// подписанный каталог и смешанную цепочку устройства XSC3 + XSC2.
+func TestInteropNamedDNS(t *testing.T) {
+	bin := os.Getenv("XSTEER_C")
+	if bin == "" {
+		t.Skip("запускается tests/xsinterop.sh из steer")
+	}
+	for _, proto := range []string{"tcp", "quic"} {
+		t.Run(proto, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			h, d := identities(t, 0)
+			pub, sk, _ := ed25519.GenerateKey(rand.Reader)
+			issuer, ik, _ := ed25519.GenerateKey(rand.Reader)
+			now := uint64(time.Now().Unix())
+			issue := func(role byte, key [32]byte, name string, signer ed25519.PrivateKey, parent []byte) []byte {
+				raw, e := (provider.Cert{Role: role, Key: key, Name: name, Start: now - 5, End: now + 60, Rights: 31}).Issue(signer, parent)
+				if e != nil {
+					t.Fatal(e)
+				}
+				return raw
+			}
+			ca := issue(provider.Intermediate, [32]byte(issuer), "lab.xst", sk, nil)
+			const name = "aa.lab.xst"
+			cert := issue(provider.Hub, h.pub, name, ik, ca)
+			trust := provider.Trust{Root: [32]byte(pub), Chain: issue(provider.Device, d.pub, "", ik, ca)}
+			dir := t.TempDir()
+			cfg := fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = 10.77.0.1/14\nProviderRoot = %s\nCertificate = %x\nServiceDir = %s\nListenPort = 12345\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.77.0.2/32\n", conf.KeyEncode(h.priv), conf.KeyEncode(trust.Root), cert, dir, conf.KeyEncode(d.pub))
+			if e := os.WriteFile(dir+"/hub.conf", []byte(cfg), 0600); e != nil {
+				t.Fatal(e)
+			}
+			cmd := exec.CommandContext(ctx, bin, "hub", proto, "0", dir+"/hub.conf", "dns", "unused")
+			out, _ := cmd.StdoutPipe()
+			cmd.Stderr = os.Stderr
+			if e := cmd.Start(); e != nil {
+				t.Fatal(e)
+			}
+			defer func() {
+				cancel()
+				if cmd.ProcessState == nil {
+					cmd.Wait()
+				}
+			}()
+			var port uint16
+			if _, e := fmt.Fscan(bufio.NewReader(out), &port); e != nil {
+				t.Fatal(e)
+			}
+			node := xlink.Node{Name: name, Key: h.pub, Modes: 3, Addr: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port), IPv4: netip.MustParseAddr("10.2.3.4"), IPv6: netip.MustParseAddr("fd00::7"), Tunnel: netip.MustParseAddr("10.77.0.1")}
+			raw, e := (xlink.Directory{Start: now - 1, End: now + 60, Nodes: []xlink.Node{node}}).Sign(sk)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if e = os.WriteFile(dir+"/nodes.xsn", raw, 0600); e != nil {
+				t.Fatal(e)
+			}
+			list, e := xlink.Verify(raw, trust, now)
+			if e != nil {
+				t.Fatal(e)
+			}
+			list.Bind(&trust)
+			var nc net.Conn
+			if proto == "tcp" {
+				nc, e = net.Dial("tcp", list.Nodes[0].Addr.String())
+			} else {
+				nc, e = transport.Dial(ctx, list.Nodes[0].Addr.String(), nil, 0)
+			}
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer nc.Close()
+			s, e := noise.Connect(nc, d.priv, h.pub, "localhost", trust, noise.Channel{Mask: provider.DNS})
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer s.Close()
+			nc.SetDeadline(time.Now().Add(4 * time.Second))
+			for _, test := range []struct{ first, kind byte }{{'a', 1}, {'a', 28}, {'z', 1}} {
+				q := []byte{12, 34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2, test.first, 'a', 3, 'l', 'a', 'b', 3, 'x', 's', 't', 0, 0, test.kind, 0, 1}
+				q[11] = 1
+				q = append(q, 0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0)
+				want := service.LocalDNS(q, func() xlink.Directory { return list })
+				got, e := service.Query(s, q)
+				if e != nil || !bytes.Equal(got, want) {
+					t.Fatalf("ответ C xdns %x, ожидалось %x, ошибка %v", got, want, e)
+				}
+			}
+			nc.Close()
+			if e := cmd.Wait(); e != nil {
+				t.Fatal(e)
+			}
+		})
+	}
+}

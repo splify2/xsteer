@@ -1,8 +1,10 @@
 package conf
 
 import (
+	"crypto/ed25519"
+	"encoding/hex"
+	"github.com/splify2/xsteer/provider"
 	"os"
-	"strings"
 	"testing"
 )
 
@@ -12,7 +14,9 @@ func TestTLSProfile(t *testing.T) {
 	root := "ProviderRoot = " + k + "\n"
 	peer := "[Peer]\nPublicKey = " + k + "\nAllowedIPs = 0.0.0.0/0\n"
 	client := peer + "Endpoint = 127.0.0.1:443\n"
-	hub := "ListenPort = 443\nCertificate = " + strings.Repeat("01", 128) + "\n" + peer
+	_, sk, _ := ed25519.GenerateKey(nil)
+	leaf, _ := (provider.Cert{Role: provider.Hub, Rights: 1, End: 10, Key: [32]byte{1}}).Sign(sk)
+	hub := "ListenPort = 443\nCertificate = " + hex.EncodeToString(leaf) + "\n" + peer
 	name, ca := "TLSName = hub.example\n", "TLSCAFile = roots.pem\n"
 	cert, key := "TLSCertFile = cert.pem\n", "TLSKeyFile = key.pem\n"
 	c, s, err := Parse([]byte(base+root+name+ca+client), RoleSpoke)

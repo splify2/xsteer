@@ -346,8 +346,8 @@ func render(c *Conf, s *Secrets) (string, error) {
 		if c.TokenLabel != "" && !strings.ContainsAny(c.TokenLabel, "\r\n") {
 			fmt.Fprintf(&b, "# XToken %s\n", c.TokenLabel)
 		}
-		// В ссылке устройства всего 2045 байт на профиль вместе с двумя цепочками.
-		if len(c.TLSCA) != 0 && len(c.SignedNodes) > 84+4*48 {
+		// Компактная запись большого каталога.
+		if len(c.SignedNodes) > 84+4*48 || c.Trust.Names != nil {
 			fmt.Fprintf(&b, "# XNodes64 %s\n", base64.StdEncoding.EncodeToString(c.SignedNodes))
 		} else if len(c.SignedNodes) > 0 {
 			fmt.Fprintf(&b, "# XNodesHex %x\n", c.SignedNodes)
@@ -362,7 +362,11 @@ func render(c *Conf, s *Secrets) (string, error) {
 			fmt.Fprintf(&b, "RevokedFile = %s\n", c.RevokedFile)
 		}
 		if c.TLSName != "" {
-			fmt.Fprintf(&b, "TLSName = %s\n", c.TLSName)
+			name := c.TLSName
+			if x := c.Trust.Names[c.Peers[0].Pub]; x != "" && name == c.Peers[0].Endpoint {
+				name = x
+			}
+			fmt.Fprintf(&b, "TLSName = %s\n", name)
 		}
 		if len(c.TLSCA) > 0 {
 			fmt.Fprintf(&b, "TLSCA = %s\n", base64.StdEncoding.EncodeToString(c.TLSCA))
@@ -405,7 +409,11 @@ func render(c *Conf, s *Secrets) (string, error) {
 		return "", fmt.Errorf("в ссылке нет ни одного префикса allowed")
 	}
 	b.WriteString("AllowedIPs = " + strings.Join(al, ", ") + "\n")
-	fmt.Fprintf(&b, "Endpoint = %s:%d\n", pe.Endpoint, pe.EndpointPort)
+	if name := c.Trust.Names[pe.Pub]; name != "" {
+		fmt.Fprintf(&b, "Endpoint = %s\n", name)
+	} else {
+		fmt.Fprintf(&b, "Endpoint = %s:%d\n", pe.Endpoint, pe.EndpointPort)
+	}
 	if pe.KeepaliveSet {
 		fmt.Fprintf(&b, "PersistentKeepalive = %d\n", pe.Keepalive)
 	}

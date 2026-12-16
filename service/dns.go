@@ -3,7 +3,10 @@ package service
 import (
 	"bytes"
 	"encoding/binary"
+	"github.com/splify2/xsteer/xlink"
 	"net"
+	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/splify2/xsteer/noise"
@@ -35,8 +38,8 @@ func Answer(q, r []byte) bool {
 	n := Question(q)
 	return n != 0 && len(r) >= n && len(r) <= 4096 && r[2]&0xf8 == 0x80 && bytes.Equal(q[:2], r[:2]) && bytes.Equal(q[4:6], r[4:6]) && bytes.Equal(q[12:n], r[12:n])
 }
-func ServeDNS(s *noise.Session, port int) error {
-	if port <= 0 || s.Channel.Mode != 0 {
+func ServeDNS(s *noise.Session, port int, directory func() xlink.Directory) error {
+	if s.Channel.Mode != 0 {
 		return noise.ErrChannel
 	}
 	select {
@@ -45,11 +48,15 @@ func ServeDNS(s *noise.Session, port int) error {
 	default:
 		return noise.ErrChannel
 	}
-	sock, e := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
-	if e != nil {
-		return e
+	var sock *net.UDPConn
+	if port > 0 {
+		var e error
+		sock, e = net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+		if e != nil {
+			return e
+		}
+		defer sock.Close()
 	}
-	defer sock.Close()
 	var buf [4097]byte
 	for i := 0; i < 256; i++ {
 		f, q, e := s.Read()
@@ -57,6 +64,15 @@ func ServeDNS(s *noise.Session, port int) error {
 			return e
 		}
 		if f.Op != 1 || Question(q) == 0 {
+			return noise.ErrChannel
+		}
+		if reply := LocalDNS(q, directory); reply != nil {
+			if e = s.Write(2, f.ID, reply); e != nil {
+				return e
+			}
+			continue
+		}
+		if sock == nil {
 			return noise.ErrChannel
 		}
 		sock.SetDeadline(time.Now().Add(2 * time.Second))
@@ -135,5 +151,51 @@ func (c Cache) Lookup(q []byte, now time.Time) []byte {
 	r := bytes.Clone(item.reply)
 	copy(r, q[:2])
 	binary.BigEndian.PutUint32(r[item.ttl:], uint32(item.until.Sub(now)/time.Second))
+	return r
+}
+
+// LocalDNS никогда не передаёт зону .xst во внешний резолвер.
+// Для отсутствующего имени возвращает NXDOMAIN, для другого типа NODATA.
+func LocalDNS(q []byte, directory func() xlink.Directory) []byte {
+	end := Question(q)
+	if end == 0 {
+		return nil
+	}
+	var labels []string
+	bad := false
+	for i := 12; q[i] != 0; {
+		l := int(q[i])
+		v := string(q[i+1 : i+l+1])
+		i += l + 1
+		if strings.Contains(v, ".") {
+			bad = true
+		}
+		labels = append(labels, strings.ToLower(v))
+	}
+	if len(labels) == 0 || labels[len(labels)-1] != "xst" {
+		return nil
+	}
+	r := bytes.Clone(q[:end])
+	// Ответ содержит только вопрос и локальные записи, без дополнительного OPT.
+	r[10], r[11] = 0, 0
+	r[2] = 0x84 | q[2]&1
+	r[3] = 3
+	if bad || directory == nil {
+		return r
+	}
+	d := directory()
+	n, ok := d.Named(strings.Join(labels, "."))
+	if !ok {
+		return r
+	}
+	r[3] = 0
+	typ := binary.BigEndian.Uint16(q[end-4:])
+	for _, addr := range []netip.Addr{n.IPv4, n.IPv6, n.Tunnel} {
+		if typ == 1 && addr.Is4() || typ == 28 && addr.Is6() {
+			r = append(r, 0xc0, 12, 0, byte(typ), 0, 1, 0, 0, 0, 0, 0, byte(addr.BitLen()/8))
+			r = append(r, addr.AsSlice()...)
+			r[7]++
+		}
+	}
 	return r
 }

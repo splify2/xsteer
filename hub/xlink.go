@@ -150,6 +150,7 @@ func (h *Hub) pathLoop(ctx context.Context) {
 			next = now.Add(time.Minute)
 			trust := h.pathTrust()
 			d, _ := h.directory(trust)
+			d.Bind(&trust)
 			if len(d.Nodes) == 0 {
 				continue
 			}
@@ -223,12 +224,12 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 		_ = xlink.ServeProbe(s, local)
 		return
 	}
-	if nested || f.Op != xlink.RelayOp || len(p) != 32 || s.Channel.Peer.Rights&provider.Tun == 0 {
+	if nested || f.Op != xlink.RelayOp || len(p) < 32 || s.Channel.Peer.Rights&provider.Tun == 0 {
 		return
 	}
 	exit := [32]byte(p)
 	target, ok := d.Find(exit)
-	if !ok {
+	if !ok || target.Name != string(p[32:]) {
 		return
 	}
 	me, err := trust.Local(h.opt.Sec.Priv, true, provider.Tun|provider.Link, uint64(time.Now().Unix()))
@@ -246,6 +247,7 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 	if exit == me.Key {
 		return
 	}
+	d.Bind(&trust)
 	dial, e := h.pathDialer(exit, target.Addr, trust)
 	if e != nil {
 		return
@@ -263,7 +265,7 @@ func (h *Hub) servePath(ctx context.Context, nc net.Conn, s *noise.Session, key 
 	}
 	defer session.Close()
 	upstream.SetDeadline(time.Now().Add(5 * time.Second))
-	if xlink.Open(session, exit) != nil || s.Write(xlink.ReadyOp, 0, nil) != nil {
+	if xlink.Open(session, exit, target.Name) != nil || s.Write(xlink.ReadyOp, 0, nil) != nil {
 		return
 	}
 	until := time.Unix(int64(min(s.Channel.Until, session.Channel.Until, d.End)), 0)
@@ -304,9 +306,9 @@ func (h *Hub) replyPath(s *session, key [32]byte, m *xlink.Meter, req xlink.Repo
 	r.Class, r.Confidence, r.Shelf = m.Push(xlink.Sample{Rate: r.Rate, RTT: max(r.RTT, req.RTT), Loss: max(r.Loss, req.Loss)}, r.Capacity, req.Capacity)
 	h.paths.local.Update(now, xlink.ID{Key: key, Conn: s.connID}, 0, r)
 	b := r.Encode()
-	if id%15 == 1 {
+	if (id-1)%15 < 5 {
 		_, list := h.directory(h.pathTrust())
-		b = append(b, xlink.UpdateDirectory(list, h.paths.links.Snapshot())...)
+		b = append(b, xlink.Part(xlink.UpdateDirectory(list, h.paths.links.Snapshot()), id)...)
 	}
 	return s.tx.WriteLink(s.st, xlink.ReplyOp, id, b)
 }
