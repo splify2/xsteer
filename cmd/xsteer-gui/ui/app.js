@@ -73,6 +73,14 @@ function renderHome() {
   $("tx").innerHTML = on ? rate(S.tx) : "—";
   const c = $("connect");
   c.textContent = S.conn === "off" ? "Подключить" : S.conn === "wait" ? "Отменить" : "Отключить";
+  if (S.profile.pending) {
+    st.textContent = S.conn === "wait" ? "Ждём одобрения" : "Нужно одобрение";
+    if (S.conn === "off") c.textContent = "Проверить одобрение";
+  } else if (S.profile.guest) {
+    st.textContent = "Гостевой доступ";
+    c.textContent = "Открыть загрузки";
+  }
+  c.disabled = !!S.stopping;
   c.classList.toggle("on", S.conn !== "off");
 
   $("core-dot").className = "sr-dot" + (S.error ? " bad" : on ? " ok" : "");
@@ -98,7 +106,7 @@ function renderHome() {
   $("servers-count").textContent = real.length;
 }
 $("servers").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) xs.send("server", { id: b.dataset.id }); });
-$("connect").addEventListener("click", () => xs.send("connect"));
+$("connect").addEventListener("click", () => S.profile.guest ? (view = "down", render()) : xs.send("connect"));
 
 const hints = {
   all: "Весь трафик компьютера идёт через VPN",
@@ -107,7 +115,7 @@ const hints = {
 };
 function renderApps() {
   for (const b of document.querySelectorAll("#mode button")) b.setAttribute("aria-pressed", String(b.dataset.mode === S.mode));
-  $("mode-hint").textContent = hints[S.mode];
+  $("mode-hint").textContent = S.modeHint || hints[S.mode];
   $("apps-block").hidden = S.mode === "all";
   $("apps-system").setAttribute("aria-checked", String(showSystem));
   const q = $("apps-search").value.trim().toLowerCase();
@@ -126,6 +134,8 @@ $("apps-add").addEventListener("click", () => xs.send("addApp"));
 function renderDown() {
   $("update-text").textContent = S.update ? `Доступна версия ${S.update}` : `Установлена версия ${S.version}`;
   $("update-check").textContent = S.update ? "Обновить" : "Проверить";
+  if (S.updating || S.updateNote) $("update-text").textContent = S.updating || S.updateNote;
+  $("update-check").disabled = !!S.updating || !!(S.locked && S.update);
   $("downloads").innerHTML = S.downloads.map((d) => {
     const meta = d.state === "run"
       ? `${Math.round(d.done * 100)}% из ${size(d.size)} · ${rateText(d.speed)} · ${d.streams} ${plural(d.streams, "поток", "потока", "потоков")}`
@@ -139,6 +149,9 @@ $("update-check").addEventListener("click", () => xs.send(S.update ? "install" :
 
 function renderMore() {
   for (const b of document.querySelectorAll("[data-opt]")) b.setAttribute("aria-checked", String(!!S.opts[b.dataset.opt]));
+  document.querySelector('[data-opt="kill"]').disabled = !!(S.locked || S.opts.lockKill);
+  document.querySelector('[data-opt="v6"]').disabled = !!(S.locked || S.opts.lockV6);
+  $("opt-rate").disabled = $("opt-transport").disabled = $("prof-new").disabled = !!S.locked;
   $("opt-rate").value = S.opts.rate;
   $("opt-transport").value = S.opts.transport;
   $("prof-name").textContent = S.profile.network;
@@ -161,7 +174,21 @@ function render() {
   show();
   $("notice").hidden = !S.error;
   if (S.error) $("notice-text").textContent = S.error.text;
-  if (!S.profile) { $("join-pin-row").hidden = !S.join.pin; return; }
+  if (!S.profile) {
+    $("join-pin-row").hidden = !S.join.pin;
+    $("join-go").disabled = $("join-qr").disabled = !!S.join.busy;
+    if (S.join.qr) $("join-link").value = "";
+    if (S.join.busy) $("join-pin").value = "";
+    return;
+  }
   renderHome(); renderApps(); renderDown(); renderMore();
+  for (const b of document.querySelectorAll("#servers button, #mode button, #apps button, #apps-add")) b.disabled = !!S.locked;
 }
-xs.on((s) => { S = s; render(); });
+xs.on((s) => {
+  if (s.profile && !S?.profile) {
+    $("join-link").value = $("join-pin").value = "";
+    view = s.profile.guest ? "down" : "home";
+  }
+  S = s;
+  render();
+});
